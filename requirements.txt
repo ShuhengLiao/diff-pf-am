@@ -1,0 +1,15 @@
+# Resolved versions in conda env `lpbf` (GPU: RTX 5090, CUDA). Reproduced 2026-06-17.
+# Install (conda recommended for neper/gmsh):
+#   mamba install -n lpbf -c conda-forge meshio pyvista orix neper gmsh python-gmsh
+#   pip install "numpy==2.4.6" -U numba          # repair numpy/numba after conda solve
+jax==0.10.1
+jaxlib==0.10.1
+numpy==2.4.6
+scipy==1.17.1
+optax==0.2.8
+matplotlib==3.10.9
+meshio==5.3.5
+pyvista==0.48.4
+orix==0.14.3
+numba==0.65.1
+# external (conda-forge): neper==4.1.2, gmsh==4.12.2

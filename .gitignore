@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# OS / editor / tooling
+.DS_Store
+.nepertmp
+.claude/
+.vscode/
+.idea/
+
+# Large presentation source (the PDF is kept)
+diff_PF.pptx
+
+# Generated outputs — recreated by running the code
+data/neper/
+data/figures/
+data/numpy/
+data/vtk/
+data/*.log
+
+# Large raw EBSD data — only the top-level EBSD/{0-4}.tif are used (ex1_step2_grain figure)
+data/ambench/EBSD/L-01/
+data/ambench/EBSD/L211/
+data/ambench/EBSD/L222/
+data/ambench/EBSD/L311/
+data/ambench/EBSD/L321/
+
+# Local-only appendix files (NOT shared with students)
+src/example2_backends.py
+src/example2_visualize.py
+src/example2_studies.py
+src/example2_stats_design.py
+src/example2_stats_target.py
+src/example2_stats_ablation.py
+src/microstructure_stats.py
+src/ml_similarity.py
+src/verify_gradient.py
