@@ -3,6 +3,14 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+build/
+dist/
 
 # OS / editor / tooling
 .DS_Store
@@ -10,23 +18,57 @@ __pycache__/
 .claude/
 .vscode/
 .idea/
+*.swp
+*.swo
+
+# Virtual environments / local config
+.venv/
+venv/
+env/
+.env
+.env.*
 
 # Large presentation source (the PDF is kept)
 diff_PF.pptx
 
-# Generated outputs — recreated by running the code
-data/neper/
-data/figures/
-data/numpy/
-data/vtk/
-data/*.log
+# Data / generated outputs
+data/
+logs/
+log/
+results/
+result/
+outputs/
+output/
+runs/
+run/
+tmp/
+temp/
+*.log
+*.out
+*.err
 
-# Large raw EBSD data — only the top-level EBSD/{0-4}.tif are used (ex1_step2_grain figure)
-data/ambench/EBSD/L-01/
-data/ambench/EBSD/L211/
-data/ambench/EBSD/L222/
-data/ambench/EBSD/L311/
-data/ambench/EBSD/L321/
+# Experiment tracking / model artifacts
+wandb/
+mlruns/
+lightning_logs/
+tensorboard/
+checkpoints/
+*.ckpt
+*.pt
+*.pth
+*.h5
+*.hdf5
+*.onnx
+*.npy
+*.npz
+
+# Archives / packaged artifacts
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.7z
 
 # Local-only appendix files (NOT shared with students)
 src/example2_backends.py
@@ -38,3 +80,8 @@ src/example2_stats_ablation.py
 src/microstructure_stats.py
 src/ml_similarity.py
 src/verify_gradient.py
+
+# Agents
+CLAUDE.md
+AGENTS.md
+*.md

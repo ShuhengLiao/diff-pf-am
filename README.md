@@ -14,11 +14,12 @@ powder-bed-fusion additive manufacturing:
 
 ## Setup
 ```bash
-pip install -r requirements.txt          # jax, numpy, scipy, optax, matplotlib, meshio, pyvista, orix
-# Neper (polycrystal mesh generator) must be on PATH — conda-forge is easiest:
-#   mamba install -c conda-forge neper
+uv venv
+uv pip install -r requirements.txt       # jax, numpy, scipy, optax, matplotlib, meshio, pyvista, orix
+# Neper (polycrystal mesh generator) must be on PATH. If it is not installed in the uv-managed
+# environment, install/provide it externally and set NEPER_BIN below.
 ```
-Run everything **from the repo root** so the `src` package resolves:
+Run everything through `uv run` **from the repo root** so the `src` package resolves:
 ```bash
 export PYTHONPATH=$(pwd)
 export CUDA_VISIBLE_DEVICES=0            # pick a GPU (JAX otherwise uses all visible devices)
@@ -52,20 +53,24 @@ export NEPER_BIN=/path/to/neper
   `(η,φ1,φ2)` + time-varying power) → Allen–Cahn grains; softmax cross-entropy loss, gradients via
   `checkpoint.remat_scan`. `design` mode optimizes + renders; `forward` mode runs the full-mesh forward.
 
-## Run (from repo root, `python -m src.<name>`)
+## Run (from repo root, `uv run python -m src.<name>`)
 ```bash
 # Example 1
-python -m src.ex1_step1_thermal               # step 1: melt-pool calibration
-python -m src.ex1_step2_grain                 # step 2: grain mean-AGI calibration (full-scale, ~75 min)
-python -m src.ex1_step2_grain figure          # step 2: slide-15 grid + data/vtk/case{0-4}_calibrated.vtk
-python -m src.ex1_step3_todo compare-baseline # step 3: initial vs step-2 calibrated vs real grain.jpg
-python -m src.ex1_step3_todo calibrate-dist   # step 3: calibrate to grain-size distribution (~45 min)
-python -m src.ex1_step3_todo compare-dist     # step 3: same comparison with distribution params
+uv run python -m src.ex1_step1_thermal               # step 1: melt-pool calibration
+uv run python -m src.ex1_step2_grain                 # step 2: grain mean-AGI calibration (full-scale, ~75 min)
+uv run python -m src.ex1_step2_grain figure          # step 2: slide-15 grid + data/vtk/case{0-4}_calibrated.vtk
+uv run python -m src.ex1_step3_todo compare-baseline # step 3: initial vs step-2 calibrated vs real grain.jpg
+uv run python -m src.ex1_step3_todo calibrate-dist   # step 3: calibrate to grain-size distribution (~45 min)
+uv run python -m src.ex1_step3_todo compare-dist     # step 3: same comparison with distribution params
+uv run python -m src.ex1_step3_todo soft-boundary    # step 4: soft-boundary map and gradient diagnostics
 
 # Example 2  (full run is 300x100x50 = 1.5M cells; EX2_ITERS=N sets iterations)
-python -m src.ex2_design                      # NN P(t) design at full resolution → data/figures/ex2_*.png
-python -m src.ex2_design forward              # full-mesh forward under the ground-truth P_gt(t)
-python -m src.ex2_design design reduced       # quick coarse-mesh sanity run
+uv run python -m src.ex2_design                      # NN P(t) design at full resolution → data/figures/ex2_*.png
+uv run python -m src.ex2_design forward              # full-mesh forward under the ground-truth P_gt(t)
+uv run python -m src.ex2_design design reduced       # quick coarse-mesh sanity run
+
+# Quick soft-boundary smoke test
+uv run python -m src.ex1_step3_todo soft-boundary --n-steps 1 --overwrite
 ```
 The step-3 comparisons read the calibrated parameters written by `ex1_step2_grain`
 (`data/numpy/grain_params.npy`) and `calibrate-dist` (`data/numpy/grain_real_lineal_params.npy`), so run

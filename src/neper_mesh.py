@@ -58,10 +58,17 @@ def parse_tesr(path):
     assert dim == 3, f'expected 3D tesr, got dim={dim}'
     Nx, Ny, Nz = (int(toks[gi + 2]), int(toks[gi + 3]), int(toks[gi + 4]))
 
-    # **data ... ***end : flat list of grain ids
+    # **data ... ***end : flat list of grain ids. Newer Neper writes a
+    # format token such as "ascii" after **data, so keep only integer tokens.
     di = toks.index('**data')
     ei = toks.index('***end')
-    grain_ids = onp.array([int(t) for t in toks[di + 1:ei]], dtype=onp.int64)
+    data = []
+    for t in toks[di + 1:ei]:
+        try:
+            data.append(int(t))
+        except ValueError:
+            pass
+    grain_ids = onp.array(data, dtype=onp.int64)
     assert grain_ids.size == Nx * Ny * Nz, \
         f'tesr data size {grain_ids.size} != {Nx*Ny*Nz}'
     return (Nx, Ny, Nz), grain_ids
