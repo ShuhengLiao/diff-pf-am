@@ -1,0 +1,554 @@
+'''
+Staged JAX-PyTorch bridge verification for SAM feature loss.
+
+This module exposes a scalar JAX API:
+
+    sam_feature_loss(B_sim_100x100)
+
+and a staged verifier:
+
+    python -m src.sam_bridge verify --overwrite
+
+The verifier deliberately separates forward callbacks, local PyTorch gradients,
+fake custom-VJP plumbing, and the real SAM custom-VJP bridge.
+'''
+import argparse
+import json
+import os
+from dataclasses import dataclass
+
+os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+
+import jax
+import jax.numpy as jnp
+import numpy as onp
+
+import src.sam_softmax50_grad as G
+
+
+DEFAULT_JSON = 'data/figures/sam_bridge_verify.json'
+DEFAULT_PNG = 'data/figures/sam_bridge_verify.png'
+DEFAULT_TOP_FRAC = 0.05
+DEFAULT_FD_SAMPLES = 16
+DEFAULT_FD_EPS = 1e-3
+COSINE_GATE = 0.95
+SIGN_GATE = 0.95
+TOPK_GATE = 0.50
+
+
+@dataclass
+class BridgeConfig:
+    sam_checkpoint: str = G.DEFAULT_CHECKPOINT
+    device: str = 'auto'
+    bbox: tuple = G.DEFAULT_BBOX
+    image_size: int = 512
+    bands: int = 8
+
+
+class SamFeatureExtractor:
+    def __init__(self, torch, sam):
+        self.torch = torch
+        self.sam = sam
+
+    def extract_features(self, image):
+        return G.encode_features(self.torch, self.sam, image)
+
+
+class DepthBandMeanLoss:
+    def __init__(self, torch, bands):
+        self.torch = torch
+        self.bands = bands
+
+    def loss(self, sim_feat, real_feat, feature_mask):
+        return G.band_feature_loss(self.torch, sim_feat, real_feat, feature_mask, self.bands)
+
+
+_CONFIG = BridgeConfig()
+_CACHE = None
+
+
+def configure(
+    sam_checkpoint=None,
+    device='auto',
+    bbox=G.DEFAULT_BBOX,
+    image_size=512,
+    bands=8,
+    clear_cache=True,
+):
+    '''Configure the module-level bridge cache.'''
+    global _CONFIG, _CACHE
+    _CONFIG = BridgeConfig(
+        sam_checkpoint=sam_checkpoint or os.environ.get('SAM_CHECKPOINT', G.DEFAULT_CHECKPOINT),
+        device=device,
+        bbox=tuple(bbox),
+        image_size=int(image_size),
+        bands=int(bands),
+    )
+    if clear_cache:
+        _CACHE = None
+
+
+def _ensure_cache():
+    global _CACHE
+    if _CACHE is not None:
+        return _CACHE
+
+    sam, device, torch = G.load_sam(_CONFIG.sam_checkpoint, _CONFIG.device)
+    real_full, exp0, mask_roi, mask_inner = G.load_real_and_mask(_CONFIG.bbox)
+    mask_sim_full = onp.asarray(exp0) > 0.5
+    if onp.asarray(exp0)[0].sum() < onp.asarray(exp0)[-1].sum():
+        mask_sim_full = mask_sim_full[::-1]
+    real_roi_np, real_image = G.prepare_real(
+        torch, real_full, mask_roi, _CONFIG.bbox, _CONFIG.image_size, device
+    )
+    backend = SamFeatureExtractor(torch, sam)
+    loss_head = DepthBandMeanLoss(torch, _CONFIG.bands)
+    with torch.no_grad():
+        real_feat = backend.extract_features(real_image).detach()
+    feature_shape = tuple(int(x) for x in real_feat.shape[:2])
+    feature_mask = G.feature_mask(torch, mask_roi, feature_shape, device)
+
+    _CACHE = {
+        'torch': torch,
+        'sam': sam,
+        'device': device,
+        'backend': backend,
+        'loss_head': loss_head,
+        'real_feat': real_feat,
+        'real_roi_np': real_roi_np,
+        'exp0': exp0,
+        'mask_sim_full': mask_sim_full,
+        'mask_roi': mask_roi,
+        'mask_inner': mask_inner,
+        'feature_mask': feature_mask,
+        'feature_shape': feature_shape,
+        'encoder_size': int(sam.image_encoder.img_size),
+    }
+    return _CACHE
+
+
+def _torch_loss_and_grad(b_sim_np, need_grad=True):
+    cache = _ensure_cache()
+    torch = cache['torch']
+    device = cache['device']
+    b_sim_np = onp.array(b_sim_np, dtype=onp.float32, copy=True)
+    b = torch.as_tensor(b_sim_np, dtype=torch.float32, device=device)
+    if need_grad:
+        b = b.clone().detach().requires_grad_(True)
+    else:
+        b = b.clone().detach()
+
+    _, sim_image, mask_sim_full = G.prepare_sim(
+        torch, b, cache['exp0'], cache['mask_roi'], _CONFIG.bbox, _CONFIG.image_size, device
+    )
+    sim_feat = cache['backend'].extract_features(sim_image)
+    loss, counts, unstable = cache['loss_head'].loss(
+        sim_feat, cache['real_feat'], cache['feature_mask']
+    )
+
+    grad_np = None
+    if need_grad:
+        loss.backward()
+        grad_np = b.grad.detach().cpu().numpy().astype(onp.float32)
+    return {
+        'loss': float(loss.detach().cpu().item()),
+        'grad': grad_np,
+        'band_counts': [int(x) for x in counts],
+        'unstable_bands': [int(x) for x in unstable],
+        'feature_grid': cache['feature_shape'],
+        'mask_sim_full': mask_sim_full,
+    }
+
+
+def _callback_loss_and_grad(b_sim_np):
+    out = _torch_loss_and_grad(onp.asarray(b_sim_np, dtype=onp.float32), need_grad=True)
+    return onp.asarray(out['loss'], dtype=onp.float32), out['grad'].astype(onp.float32)
+
+
+def _callback_loss_only(b_sim_np):
+    out = _torch_loss_and_grad(onp.asarray(b_sim_np, dtype=onp.float32), need_grad=False)
+    return onp.asarray(out['loss'], dtype=onp.float32)
+
+
+def _jax_loss_and_grad_callback(b_sim):
+    b_sim = jnp.asarray(b_sim, dtype=jnp.float32)
+    result_spec = (
+        jax.ShapeDtypeStruct((), jnp.float32),
+        jax.ShapeDtypeStruct(b_sim.shape, jnp.float32),
+    )
+    return jax.pure_callback(_callback_loss_and_grad, result_spec, b_sim)
+
+
+def jax_forward_loss_only(b_sim):
+    b_sim = jnp.asarray(b_sim, dtype=jnp.float32)
+    return jax.pure_callback(
+        _callback_loss_only,
+        jax.ShapeDtypeStruct((), jnp.float32),
+        b_sim,
+    )
+
+
+@jax.custom_vjp
+def sam_feature_loss(b_sim):
+    loss, _ = _jax_loss_and_grad_callback(b_sim)
+    return loss
+
+
+def _sam_feature_loss_fwd(b_sim):
+    loss, grad = _jax_loss_and_grad_callback(b_sim)
+    return loss, grad
+
+
+def _sam_feature_loss_bwd(grad_residual, cotangent):
+    return (jnp.asarray(cotangent, dtype=grad_residual.dtype) * grad_residual,)
+
+
+sam_feature_loss.defvjp(_sam_feature_loss_fwd, _sam_feature_loss_bwd)
+
+
+def _quad_callback(x_np):
+    x = onp.asarray(x_np, dtype=onp.float32)
+    return onp.asarray(0.5 * onp.sum(x * x), dtype=onp.float32), x
+
+
+def _quad_loss_and_grad(x):
+    x = jnp.asarray(x, dtype=jnp.float32)
+    result_spec = (
+        jax.ShapeDtypeStruct((), jnp.float32),
+        jax.ShapeDtypeStruct(x.shape, jnp.float32),
+    )
+    return jax.pure_callback(_quad_callback, result_spec, x)
+
+
+@jax.custom_vjp
+def _fake_quadratic_loss(x):
+    loss, _ = _quad_loss_and_grad(x)
+    return loss
+
+
+def _fake_quadratic_fwd(x):
+    loss, grad = _quad_loss_and_grad(x)
+    return loss, grad
+
+
+def _fake_quadratic_bwd(grad_residual, cotangent):
+    return (jnp.asarray(cotangent, dtype=grad_residual.dtype) * grad_residual,)
+
+
+_fake_quadratic_loss.defvjp(_fake_quadratic_fwd, _fake_quadratic_bwd)
+
+
+def _require_overwrite(paths, overwrite):
+    existing = [p for p in paths if os.path.exists(p)]
+    if existing and not overwrite:
+        raise SystemExit(
+            'Output file(s) already exist; pass --overwrite to replace them:\n'
+            + '\n'.join(existing)
+        )
+
+
+def _ensure_parent_dirs(paths):
+    for p in paths:
+        d = os.path.dirname(p)
+        if d:
+            os.makedirs(d, exist_ok=True)
+
+
+def _grad_metrics(ref, cand, top_frac=DEFAULT_TOP_FRAC):
+    ref = onp.asarray(ref, dtype=onp.float64)
+    cand = onp.asarray(cand, dtype=onp.float64)
+    diff = cand - ref
+    ref_flat = ref.reshape(-1)
+    cand_flat = cand.reshape(-1)
+    ref_norm = float(onp.linalg.norm(ref_flat))
+    cand_norm = float(onp.linalg.norm(cand_flat))
+    cosine = float(onp.dot(ref_flat, cand_flat) / max(ref_norm * cand_norm, 1e-30))
+    max_abs_err = float(onp.max(onp.abs(diff)))
+    rel_l2_err = float(onp.linalg.norm(diff.reshape(-1)) / max(ref_norm, 1e-30))
+
+    nontriv = onp.abs(ref_flat) > max(1e-8, 0.01 * float(onp.max(onp.abs(ref_flat))))
+    if nontriv.any():
+        sign_agreement = float(onp.mean(onp.sign(ref_flat[nontriv]) == onp.sign(cand_flat[nontriv])))
+        nontriv_count = int(nontriv.sum())
+    else:
+        sign_agreement = float('nan')
+        nontriv_count = 0
+
+    k = max(1, int(onp.ceil(top_frac * ref_flat.size)))
+    ref_top_idx = onp.argpartition(onp.abs(ref_flat), ref_flat.size - k)[ref_flat.size - k:]
+    cand_top_idx = onp.argpartition(onp.abs(cand_flat), cand_flat.size - k)[cand_flat.size - k:]
+    top_overlap = float(len(set(ref_top_idx.tolist()) & set(cand_top_idx.tolist())) / k)
+
+    return {
+        'ref_norm': ref_norm,
+        'candidate_norm': cand_norm,
+        'cosine_similarity': cosine,
+        'max_abs_err': max_abs_err,
+        'rel_l2_err': rel_l2_err,
+        'sign_agreement': sign_agreement,
+        'nontrivial_count': nontriv_count,
+        'topk_fraction': top_frac,
+        'topk_overlap': top_overlap,
+    }
+
+
+def _finite_diff_check(b_sim_np, grad_np, samples, eps, seed):
+    cache = _ensure_cache()
+    valid = onp.argwhere(cache['mask_sim_full'])
+    if not len(valid):
+        valid = onp.argwhere(onp.ones_like(b_sim_np, dtype=bool))
+
+    abs_grad = onp.abs(grad_np)
+    mask = onp.zeros_like(abs_grad, dtype=bool)
+    mask[tuple(valid.T)] = True
+    threshold = onp.quantile(abs_grad[mask], 0.75) if onp.any(mask) else 0.
+    candidates = onp.argwhere(mask & (abs_grad >= threshold))
+    if len(candidates) == 0:
+        candidates = valid
+
+    rng = onp.random.default_rng(seed)
+    take = min(int(samples), len(candidates))
+    pick = candidates[rng.choice(len(candidates), size=take, replace=False)]
+
+    fd_vals = []
+    ag_vals = []
+    for z, y in pick:
+        plus = onp.array(b_sim_np, dtype=onp.float32, copy=True)
+        minus = onp.array(b_sim_np, dtype=onp.float32, copy=True)
+        plus[z, y] += eps
+        minus[z, y] -= eps
+        lp = _torch_loss_and_grad(plus, need_grad=False)['loss']
+        lm = _torch_loss_and_grad(minus, need_grad=False)['loss']
+        fd = (lp - lm) / (2. * eps)
+        fd_vals.append(float(fd))
+        ag_vals.append(float(grad_np[z, y]))
+
+    fd_vals = onp.asarray(fd_vals, dtype=onp.float64)
+    ag_vals = onp.asarray(ag_vals, dtype=onp.float64)
+    diff = fd_vals - ag_vals
+    denom = max(float(onp.linalg.norm(fd_vals) * onp.linalg.norm(ag_vals)), 1e-30)
+    cosine = float(onp.dot(fd_vals, ag_vals) / denom)
+    sign_agreement = float(onp.mean(onp.sign(fd_vals) == onp.sign(ag_vals))) if len(fd_vals) else float('nan')
+    return {
+        'samples': int(take),
+        'eps': float(eps),
+        'finite_diff_norm': float(onp.linalg.norm(fd_vals)),
+        'autograd_sample_norm': float(onp.linalg.norm(ag_vals)),
+        'cosine_similarity': cosine,
+        'sign_agreement': sign_agreement,
+        'max_abs_err': float(onp.max(onp.abs(diff))) if len(diff) else float('nan'),
+        'mean_abs_err': float(onp.mean(onp.abs(diff))) if len(diff) else float('nan'),
+        'sample_indices': [[int(z), int(y)] for z, y in pick],
+    }
+
+
+def _stage_a(case_maps):
+    rows = {}
+    for label, b in case_maps.items():
+        torch_out = _torch_loss_and_grad(b, need_grad=False)
+        jax_loss = float(jax.jit(jax_forward_loss_only)(jnp.asarray(b, dtype=jnp.float32)))
+        abs_err = abs(jax_loss - torch_out['loss'])
+        rel_err = abs_err / max(abs(torch_out['loss']), 1e-30)
+        rows[label] = {
+            'torch_loss': float(torch_out['loss']),
+            'jax_callback_loss': jax_loss,
+            'abs_err': float(abs_err),
+            'rel_err': float(rel_err),
+            'feature_grid': list(torch_out['feature_grid']),
+            'band_valid_pixel_count': torch_out['band_counts'],
+            'unstable_bands': torch_out['unstable_bands'],
+            'pass': bool(onp.isfinite(jax_loss) and (abs_err <= 1e-5 or rel_err <= 1e-5)),
+        }
+    return rows
+
+
+def _stage_b(case_maps, torch_refs, samples, eps):
+    rows = {}
+    for i, (label, b) in enumerate(case_maps.items()):
+        rows[label] = _finite_diff_check(b, torch_refs[label]['grad'], samples, eps, seed=100 + i)
+        rows[label]['pass'] = bool(
+            onp.isfinite(rows[label]['cosine_similarity'])
+            and rows[label]['cosine_similarity'] > 0.90
+            and rows[label]['sign_agreement'] > 0.80
+        )
+    return rows
+
+
+def _stage_c():
+    x = jnp.linspace(-1., 1., 17, dtype=jnp.float32).reshape(17, 1)
+    value, grad = jax.jit(jax.value_and_grad(_fake_quadratic_loss))(x)
+    scaled_value, scaled_grad = jax.jit(jax.value_and_grad(lambda y: 3. * _fake_quadratic_loss(y)))(x)
+    x_np = onp.asarray(x)
+    grad_np = onp.asarray(grad)
+    scaled_grad_np = onp.asarray(scaled_grad)
+    err = float(onp.max(onp.abs(grad_np - x_np)))
+    scaled_err = float(onp.max(onp.abs(scaled_grad_np - 3. * x_np)))
+    return {
+        'loss': float(value),
+        'scaled_loss': float(scaled_value),
+        'max_abs_grad_err': err,
+        'max_abs_scaled_grad_err': scaled_err,
+        'pass': bool(err <= 1e-6 and scaled_err <= 1e-6),
+    }
+
+
+def _stage_d(case_maps, torch_refs):
+    rows = {}
+    for label, b in case_maps.items():
+        value, grad = jax.jit(jax.value_and_grad(sam_feature_loss))(jnp.asarray(b, dtype=jnp.float32))
+        jax_grad = onp.asarray(grad, dtype=onp.float32)
+        metrics = _grad_metrics(torch_refs[label]['grad'], jax_grad)
+        metrics.update({
+            'jax_loss': float(value),
+            'torch_loss': float(torch_refs[label]['loss']),
+            'loss_abs_err': float(abs(float(value) - torch_refs[label]['loss'])),
+            'finite': bool(onp.isfinite(value) and onp.all(onp.isfinite(jax_grad))),
+            'pass': bool(
+                onp.isfinite(value)
+                and onp.all(onp.isfinite(jax_grad))
+                and metrics['cosine_similarity'] > COSINE_GATE
+                and metrics['sign_agreement'] > SIGN_GATE
+                and metrics['topk_overlap'] > TOPK_GATE
+            ),
+        })
+        rows[label] = metrics
+    return rows
+
+
+def _save_png(path, case_maps, torch_refs, jax_grads):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    labels = list(case_maps.keys())
+    fig, axes = plt.subplots(len(labels), 3, figsize=(9.5, 3.0 * len(labels)), squeeze=False)
+    for r, label in enumerate(labels):
+        ref = torch_refs[label]['grad']
+        cand = jax_grads[label]
+        diff = onp.abs(cand - ref)
+        panels = [
+            ('PyTorch dL/dB', ref, 'coolwarm'),
+            ('JAX bridge dL/dB', cand, 'coolwarm'),
+            ('abs difference', diff, 'viridis'),
+        ]
+        for c, (title, img, cmap) in enumerate(panels):
+            ax = axes[r, c]
+            if cmap == 'coolwarm':
+                lim = float(onp.quantile(onp.abs(img), 0.99)) if onp.any(img) else 1.
+                ax.imshow(img, origin='upper', cmap=cmap, vmin=-max(lim, 1e-20), vmax=max(lim, 1e-20))
+            else:
+                vmax = float(onp.quantile(img, 0.99)) if onp.any(img) else 1.
+                ax.imshow(img, origin='upper', cmap=cmap, vmin=0., vmax=max(vmax, 1e-20))
+            ax.set_title(f'{label}\n{title}' if c == 0 else title, fontsize=9)
+            ax.set_xticks([])
+            ax.set_yticks([])
+    fig.tight_layout()
+    fig.savefig(path, dpi=140, bbox_inches='tight')
+    plt.close(fig)
+
+
+def verify(ns):
+    configure(
+        sam_checkpoint=ns.sam_checkpoint,
+        device=ns.device,
+        bbox=tuple(ns.bbox),
+        image_size=ns.image_size,
+        bands=ns.bands,
+    )
+    _require_overwrite([ns.json, ns.png], ns.overwrite)
+    _ensure_parent_dirs([ns.json, ns.png])
+
+    maps = onp.load(ns.maps)
+    keys = {
+        'initial': 'initial_softmax_050',
+        'mean_agi_calibrated': 'mean_agi_calibrated_softmax_050',
+    }
+    missing = [v for v in keys.values() if v not in maps.files]
+    if missing:
+        raise SystemExit(f'Missing map(s) in {ns.maps}: {missing}')
+    case_maps = {label: maps[key].astype(onp.float32) for label, key in keys.items()}
+
+    torch_refs = {label: _torch_loss_and_grad(b, need_grad=True) for label, b in case_maps.items()}
+    stage_a = _stage_a(case_maps)
+    stage_b = _stage_b(case_maps, torch_refs, ns.fd_samples, ns.fd_eps)
+    stage_c = _stage_c()
+
+    stage_d = {}
+    jax_grads = {}
+    if all(row['pass'] for row in stage_a.values()) and all(row['pass'] for row in stage_b.values()) and stage_c['pass']:
+        stage_d = _stage_d(case_maps, torch_refs)
+        for label, b in case_maps.items():
+            _, grad = jax.jit(jax.value_and_grad(sam_feature_loss))(jnp.asarray(b, dtype=jnp.float32))
+            jax_grads[label] = onp.asarray(grad, dtype=onp.float32)
+    else:
+        for label in case_maps:
+            jax_grads[label] = onp.zeros_like(case_maps[label], dtype=onp.float32)
+
+    cache = _ensure_cache()
+    report = {
+        'config': {
+            'maps': ns.maps,
+            'sam_checkpoint': ns.sam_checkpoint,
+            'device': cache['device'],
+            'bbox': list(ns.bbox),
+            'image_size': int(ns.image_size),
+            'encoder_size': int(cache['encoder_size']),
+            'feature_grid': list(cache['feature_shape']),
+            'bands': int(ns.bands),
+            'fd_samples': int(ns.fd_samples),
+            'fd_eps': float(ns.fd_eps),
+            'direction_gates': {
+                'cosine_similarity': COSINE_GATE,
+                'sign_agreement': SIGN_GATE,
+                'topk_overlap': TOPK_GATE,
+            },
+        },
+        'stage_a_forward_consistency': stage_a,
+        'stage_b_pytorch_finite_difference': stage_b,
+        'stage_c_fake_custom_vjp': stage_c,
+        'stage_d_real_sam_custom_vjp': stage_d,
+    }
+    report['pass'] = bool(
+        all(row['pass'] for row in stage_a.values())
+        and all(row['pass'] for row in stage_b.values())
+        and stage_c['pass']
+        and stage_d
+        and all(row['pass'] for row in stage_d.values())
+    )
+
+    _save_png(ns.png, case_maps, torch_refs, jax_grads)
+    with open(ns.json, 'w') as f:
+        json.dump(report, f, indent=2, sort_keys=True)
+
+    print(f'saved {ns.json}')
+    print(f'saved {ns.png}')
+    if not report['pass']:
+        raise SystemExit(1)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description='Staged SAM JAX-PyTorch bridge verifier.')
+    sub = p.add_subparsers(dest='command', required=True)
+    v = sub.add_parser('verify')
+    v.add_argument('--maps', default=G.DEFAULT_MAPS)
+    v.add_argument('--sam-checkpoint', default=os.environ.get('SAM_CHECKPOINT', G.DEFAULT_CHECKPOINT))
+    v.add_argument('--device', choices=['auto', 'cpu', 'cuda', 'mps'], default='auto')
+    v.add_argument('--bbox', type=int, nargs=4, default=G.DEFAULT_BBOX)
+    v.add_argument('--image-size', type=int, default=512)
+    v.add_argument('--bands', type=int, default=8)
+    v.add_argument('--fd-samples', type=int, default=DEFAULT_FD_SAMPLES)
+    v.add_argument('--fd-eps', type=float, default=DEFAULT_FD_EPS)
+    v.add_argument('--json', default=DEFAULT_JSON)
+    v.add_argument('--png', default=DEFAULT_PNG)
+    v.add_argument('--overwrite', action='store_true')
+    return p.parse_args()
+
+
+def main():
+    ns = parse_args()
+    if ns.command == 'verify':
+        verify(ns)
+
+
+if __name__ == '__main__':
+    main()
