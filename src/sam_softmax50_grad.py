@@ -207,20 +207,30 @@ def feature_mask(torch, mask_roi, feature_shape, device):
     return m
 
 
+def feature_band_counts(torch, fmask, bands):
+    h = fmask.shape[0]
+    edges = onp.linspace(0, h, bands + 1).round().astype(int)
+    counts = []
+    unstable = []
+    for i in range(bands):
+        lo, hi = int(edges[i]), int(edges[i + 1])
+        count = int(fmask[lo:hi].sum().detach().cpu().item())
+        counts.append(count)
+        if count < MIN_BAND_PIXELS:
+            unstable.append(i)
+    return counts, unstable
+
+
 def band_feature_loss(torch, sim_feat, real_feat, fmask, bands):
     h = sim_feat.shape[0]
     edges = onp.linspace(0, h, bands + 1).round().astype(int)
     loss = sim_feat.new_tensor(0.)
-    counts = []
-    unstable = []
+    counts, unstable = feature_band_counts(torch, fmask, bands)
     used = 0
     for i in range(bands):
         lo, hi = int(edges[i]), int(edges[i + 1])
         valid = fmask[lo:hi]
-        count = int(valid.sum().detach().cpu().item())
-        counts.append(count)
-        if count < MIN_BAND_PIXELS:
-            unstable.append(i)
+        count = counts[i]
         if count == 0:
             continue
         mean_sim = sim_feat[lo:hi][valid].mean(dim=0)
@@ -229,6 +239,21 @@ def band_feature_loss(torch, sim_feat, real_feat, fmask, bands):
         used += 1
     if used == 0:
         raise RuntimeError('All depth bands have zero valid mask pixels.')
+    return loss, counts, unstable
+
+
+def patch_feature_loss(torch, sim_feat, real_feat, fmask, bands, mode='l2'):
+    counts, unstable = feature_band_counts(torch, fmask, bands)
+    if not bool(fmask.any().detach().cpu().item()):
+        raise RuntimeError('Feature mask has zero valid pixels.')
+    sim = sim_feat[fmask]
+    real = real_feat[fmask]
+    if mode == 'l2':
+        loss = torch.sum((sim - real) ** 2, dim=-1).mean()
+    elif mode == 'cosine':
+        loss = (1. - torch.sum(sim * real, dim=-1)).mean()
+    else:
+        raise ValueError(f'unknown patch feature loss mode {mode!r}')
     return loss, counts, unstable
 
 

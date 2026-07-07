@@ -27,6 +27,7 @@ OUT_DISTANCE = 'data/figures/sam_feature_distance.png'
 OUT_CSV = 'data/figures/sam_feature_report.csv'
 OUT_NPZ = 'data/numpy/sam_feature_metrics.npz'
 OUT_FEATURES = 'data/numpy/sam_feature_features.npz'
+OUT_PCA = 'data/figures/sam_feature_pca_rgb.png'
 
 MODEL_TYPE = 'vit_b'
 DEFAULT_IMAGE_SIZE = 512
@@ -81,6 +82,7 @@ def output_paths(prefix):
         'inputs': f'data/figures/{prefix}_inputs.png',
         'alignment': f'data/figures/{prefix}_alignment_debug.png',
         'distance': f'data/figures/{prefix}_distance.png',
+        'pca': f'data/figures/{prefix}_pca_rgb.png',
         'csv': f'data/figures/{prefix}_report.csv',
         'npz': f'data/numpy/{prefix}_metrics.npz',
         'features': f'data/numpy/{prefix}_features.npz',
@@ -536,7 +538,7 @@ def save_inputs_figure(prepared, out):
             ax.text(0.5, 0.5, 'skipped', ha='center', va='center', transform=ax.transAxes)
             ax.set_title(p.label)
         else:
-            ax.imshow(1 - p.boundary_selected, cmap='gray', origin='upper')
+            ax.imshow(p.boundary_selected, cmap='gray', origin='upper', vmin=0, vmax=1)
             ax.contour(p.mask_roi.astype(float), levels=[0.5], colors='tab:red', linewidths=0.8)
             ax.set_title(f"{p.label}\ndensity={p.densities['none']:.4f}", fontsize=9)
         ax.set_xticks([])
@@ -561,7 +563,7 @@ def save_alignment_debug(cases, real_mask, bbox, out):
             ax.text(0.5, 0.5, 'skipped', ha='center', va='center', transform=ax.transAxes)
             ax.set_title(label)
         else:
-            ax.imshow(1 - c.boundary_full, cmap='gray', origin='upper')
+            ax.imshow(c.boundary_full, cmap='gray', origin='upper', vmin=0, vmax=1)
             ax.contour(real_mask.astype(float), levels=[0.5], colors='tab:red', linewidths=0.8)
             ax.contour(c.mask_full.astype(float), levels=[0.5], colors='tab:blue', linewidths=0.8)
             ax.add_patch(Rectangle((c0, r0), c1 - c0, r1 - r0, fill=False, ec='yellow', lw=1.5))
@@ -595,6 +597,54 @@ def save_distance_figure(rows, out):
     ax.legend()
     ax.grid(axis='y', alpha=0.25)
     fig.tight_layout()
+    fig.savefig(out, dpi=130, bbox_inches='tight')
+    plt.close(fig)
+
+
+def save_pca_figure(prepared, feats, out):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    shown = [
+        p for p in prepared
+        if p.label in ['real', 'initial', 'mean_agi_calibrated', 'distribution_calibrated']
+        and not p.skipped
+        and p.label in feats
+    ]
+    if not shown:
+        return
+
+    flat = onp.concatenate([feats[p.label].reshape(-1, feats[p.label].shape[-1]) for p in shown], axis=0)
+    mean = flat.mean(axis=0, keepdims=True)
+    x = flat - mean
+    _, _, vt = onp.linalg.svd(x, full_matrices=False)
+    pcs = vt[:3].T.astype(onp.float32)
+    proj = x @ pcs
+    lo = onp.percentile(proj, 1, axis=0)
+    hi = onp.percentile(proj, 99, axis=0)
+    scale = onp.maximum(hi - lo, 1e-6)
+
+    fig, axes = plt.subplots(2, len(shown), figsize=(3.7 * len(shown), 7.0))
+    if len(shown) == 1:
+        axes = axes.reshape(2, 1)
+    fig.suptitle('Dense SAM latent maps, actual SAM input', fontsize=16)
+    for j, p in enumerate(shown):
+        axes[0, j].imshow(p.boundary_selected, cmap='gray', origin='upper', vmin=0, vmax=1)
+        axes[0, j].contour(p.mask_roi.astype(float), levels=[0.5], colors='tab:red', linewidths=0.8)
+        axes[0, j].set_title(p.label)
+        axes[0, j].set_xticks([])
+        axes[0, j].set_yticks([])
+
+        f = feats[p.label]
+        h, w, c = f.shape
+        rgb = (((f.reshape(-1, c) - mean) @ pcs) - lo) / scale
+        rgb = onp.clip(rgb.reshape(h, w, 3), 0.0, 1.0)
+        axes[1, j].imshow(rgb, origin='upper')
+        axes[1, j].set_title('joint PCA-RGB')
+        axes[1, j].set_xticks([])
+        axes[1, j].set_yticks([])
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
     fig.savefig(out, dpi=130, bbox_inches='tight')
     plt.close(fig)
 
@@ -660,6 +710,7 @@ def main():
     outputs = [paths['inputs'], paths['alignment'], paths['csv'], paths['npz']]
     if ns.command == 'all':
         outputs.append(paths['distance'])
+        outputs.append(paths['pca'])
         if ns.save_features:
             outputs.append(paths['features'])
     require_overwrite(outputs, ns.overwrite)
@@ -698,6 +749,7 @@ def main():
     save_alignment_debug(cases, real_mask, bbox, paths['alignment'])
     if ns.command == 'all':
         save_distance_figure(rows, paths['distance'])
+        save_pca_figure(prepared, feats, paths['pca'])
     save_csv(rows, paths['csv'])
     save_npz(rows, prepared, bbox, config, sanity, paths['npz'])
     if ns.command == 'all' and ns.save_features:
@@ -708,6 +760,7 @@ def main():
     print(f'saved {paths["alignment"]}')
     if ns.command == 'all':
         print(f'saved {paths["distance"]}')
+        print(f'saved {paths["pca"]}')
     print(f'saved {paths["csv"]}')
     print(f'saved {paths["npz"]}')
     if ns.command == 'all' and ns.save_features:

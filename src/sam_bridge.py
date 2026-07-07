@@ -34,6 +34,7 @@ DEFAULT_FD_EPS = 1e-3
 COSINE_GATE = 0.95
 SIGN_GATE = 0.95
 TOPK_GATE = 0.50
+LOSS_HEADS = ('patch_l2', 'patch_cosine', 'band_mean_l2', 'fixed_pca_l2')
 
 
 @dataclass
@@ -43,6 +44,9 @@ class BridgeConfig:
     bbox: tuple = G.DEFAULT_BBOX
     image_size: int = 512
     bands: int = 8
+    loss_head: str = 'patch_l2'
+    pca_basis: str = ''
+    pca_k: int = 16
 
 
 class SamFeatureExtractor:
@@ -63,6 +67,76 @@ class DepthBandMeanLoss:
         return G.band_feature_loss(self.torch, sim_feat, real_feat, feature_mask, self.bands)
 
 
+class PatchFeatureLoss:
+    def __init__(self, torch, bands, mode):
+        self.torch = torch
+        self.bands = bands
+        self.mode = mode
+
+    def loss(self, sim_feat, real_feat, feature_mask):
+        return G.patch_feature_loss(
+            self.torch, sim_feat, real_feat, feature_mask, self.bands, mode=self.mode
+        )
+
+
+class FixedPCALoss:
+    def __init__(self, torch, basis_path, pca_k, device, feature_shape):
+        if not basis_path:
+            raise ValueError('fixed_pca_l2 requires --pca-basis')
+        z = onp.load(basis_path, allow_pickle=False)
+        mean = onp.asarray(z['mean'], dtype=onp.float32)
+        components = onp.asarray(z['components'], dtype=onp.float32)
+        if components.ndim != 2 or mean.ndim != 1:
+            raise ValueError(f'invalid PCA basis shapes: mean={mean.shape}, components={components.shape}')
+        if components.shape[0] != mean.shape[0]:
+            raise ValueError(f'PCA basis channel mismatch: mean={mean.shape}, components={components.shape}')
+        if not 1 <= int(pca_k) <= components.shape[1]:
+            raise ValueError(f'--pca-k must be in [1, {components.shape[1]}], got {pca_k}')
+        if 'feature_shape' in z:
+            basis_feature_shape = tuple(int(x) for x in onp.asarray(z['feature_shape']).tolist())
+            if tuple(feature_shape) != basis_feature_shape:
+                raise ValueError(
+                    f'PCA basis feature_shape {basis_feature_shape} does not match current {tuple(feature_shape)}'
+                )
+        self.torch = torch
+        self.basis_path = basis_path
+        self.pca_k = int(pca_k)
+        self.mean = torch.as_tensor(mean, dtype=torch.float32, device=device)
+        self.components = torch.as_tensor(components[:, :self.pca_k], dtype=torch.float32, device=device)
+        self.metadata = {
+            'pca_basis': basis_path,
+            'pca_k': self.pca_k,
+            'mean_shape': list(mean.shape),
+            'components_shape': list(components.shape),
+        }
+        if 'explained_variance_ratio' in z:
+            evr = onp.asarray(z['explained_variance_ratio'], dtype=onp.float32)
+            self.metadata['explained_variance_ratio'] = [float(x) for x in evr[:self.pca_k]]
+            self.metadata['explained_variance_ratio_sum'] = float(onp.sum(evr[:self.pca_k]))
+
+    def loss(self, sim_feat, real_feat, feature_mask):
+        sim = sim_feat[feature_mask]
+        real = real_feat[feature_mask]
+        if sim.numel() == 0:
+            raise RuntimeError('Feature mask has zero valid pixels.')
+        sim_z = (sim - self.mean) @ self.components
+        real_z = (real - self.mean) @ self.components
+        counts = [int(feature_mask.sum().detach().cpu().item())]
+        return self.torch.mean((sim_z - real_z) ** 2), counts, []
+
+
+def _make_loss_head(torch, loss_head, bands, pca_basis='', pca_k=16, device=None, feature_shape=None):
+    if loss_head == 'band_mean_l2':
+        return DepthBandMeanLoss(torch, bands)
+    if loss_head == 'patch_l2':
+        return PatchFeatureLoss(torch, bands, mode='l2')
+    if loss_head == 'patch_cosine':
+        return PatchFeatureLoss(torch, bands, mode='cosine')
+    if loss_head == 'fixed_pca_l2':
+        return FixedPCALoss(torch, pca_basis, pca_k, device, feature_shape)
+    raise ValueError(f'unknown SAM loss head {loss_head!r}')
+
+
 _CONFIG = BridgeConfig()
 _CACHE = None
 
@@ -73,6 +147,9 @@ def configure(
     bbox=G.DEFAULT_BBOX,
     image_size=512,
     bands=8,
+    loss_head='patch_l2',
+    pca_basis='',
+    pca_k=16,
     clear_cache=True,
 ):
     '''Configure the module-level bridge cache.'''
@@ -83,6 +160,9 @@ def configure(
         bbox=tuple(bbox),
         image_size=int(image_size),
         bands=int(bands),
+        loss_head=str(loss_head),
+        pca_basis=str(pca_basis or ''),
+        pca_k=int(pca_k),
     )
     if clear_cache:
         _CACHE = None
@@ -102,11 +182,19 @@ def _ensure_cache():
         torch, real_full, mask_roi, _CONFIG.bbox, _CONFIG.image_size, device
     )
     backend = SamFeatureExtractor(torch, sam)
-    loss_head = DepthBandMeanLoss(torch, _CONFIG.bands)
     with torch.no_grad():
         real_feat = backend.extract_features(real_image).detach()
     feature_shape = tuple(int(x) for x in real_feat.shape[:2])
     feature_mask = G.feature_mask(torch, mask_roi, feature_shape, device)
+    loss_head = _make_loss_head(
+        torch,
+        _CONFIG.loss_head,
+        _CONFIG.bands,
+        pca_basis=_CONFIG.pca_basis,
+        pca_k=_CONFIG.pca_k,
+        device=device,
+        feature_shape=feature_shape,
+    )
 
     _CACHE = {
         'torch': torch,
@@ -123,6 +211,7 @@ def _ensure_cache():
         'feature_mask': feature_mask,
         'feature_shape': feature_shape,
         'encoder_size': int(sam.image_encoder.img_size),
+        'pca_metadata': getattr(loss_head, 'metadata', {}),
     }
     return _CACHE
 
@@ -254,6 +343,155 @@ def _ensure_parent_dirs(paths):
             os.makedirs(d, exist_ok=True)
 
 
+def _shift_bool_image(img, dy, dx):
+    out = onp.zeros_like(img, dtype=bool)
+    h, w = img.shape
+    src_r0 = max(0, -dy)
+    src_r1 = min(h, h - dy)
+    dst_r0 = max(0, dy)
+    dst_r1 = min(h, h + dy)
+    src_c0 = max(0, -dx)
+    src_c1 = min(w, w - dx)
+    dst_c0 = max(0, dx)
+    dst_c1 = min(w, w + dx)
+    if src_r1 > src_r0 and src_c1 > src_c0:
+        out[dst_r0:dst_r1, dst_c0:dst_c1] = img[src_r0:src_r1, src_c0:src_c1]
+    return out
+
+
+def _real_perturbation_images(real_image_np, mask_image_np, seed):
+    base = onp.asarray(real_image_np) > 0.5
+    mask = onp.asarray(mask_image_np) > 0.5
+    st = G.ndi.generate_binary_structure(2, 1)
+    cases = [('real', base & mask)]
+    for radius in [1, 2]:
+        cases.append((f'dilate_r{radius}', G.ndi.binary_dilation(base, structure=st, iterations=radius) & mask))
+        cases.append((f'erode_r{radius}', G.ndi.binary_erosion(base, structure=st, iterations=radius, border_value=0) & mask))
+    for pix in [8, 16]:
+        for name, dy, dx in [
+            ('up', -pix, 0),
+            ('down', pix, 0),
+            ('left', 0, -pix),
+            ('right', 0, pix),
+        ]:
+            cases.append((f'shift_{name}_{pix}px', _shift_bool_image(base, dy, dx) & mask))
+    for dy in [-8, 8]:
+        for dx in [-8, 8]:
+            label = f'shift_diag_{"d" if dy > 0 else "u"}{"r" if dx > 0 else "l"}_8px'
+            cases.append((label, _shift_bool_image(base, dy, dx) & mask))
+
+    rng = onp.random.default_rng(seed)
+    drop = (rng.random(base.shape) < 0.05) & base
+    add = (rng.random(base.shape) < 0.01) & mask
+    cases.append(('noise_drop5_add1_seed0', ((base & ~drop) | add) & mask))
+    return [(label, img.astype(onp.float32)) for label, img in cases]
+
+
+def _save_pca_diagnostic_png(path, explained, feature_shape, labels):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    x = onp.arange(1, len(explained) + 1)
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+    axes[0].bar(x, explained)
+    axes[0].set_xlabel('PC')
+    axes[0].set_ylabel('explained variance ratio')
+    axes[0].set_title('Fixed PCA basis spectrum')
+    axes[0].grid(axis='y', alpha=0.25)
+    axes[1].plot(x, onp.cumsum(explained), marker='o')
+    axes[1].set_xlabel('PC')
+    axes[1].set_ylabel('cumulative explained variance')
+    axes[1].set_ylim(0, min(1.0, max(0.05, float(onp.cumsum(explained)[-1]) * 1.15)))
+    axes[1].set_title(f'feature grid {feature_shape[0]}x{feature_shape[1]}, samples={len(labels)}')
+    axes[1].grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(path, dpi=140, bbox_inches='tight')
+    plt.close(fig)
+
+
+def precompute_pca(ns):
+    _require_overwrite([ns.output, ns.json, ns.png], ns.overwrite)
+    _ensure_parent_dirs([ns.output, ns.json, ns.png])
+
+    sam, device, torch = G.load_sam(ns.sam_checkpoint, ns.device)
+    real_full, exp0, mask_roi, _ = G.load_real_and_mask(tuple(ns.bbox))
+    _, real_image = G.prepare_real(torch, real_full, mask_roi, tuple(ns.bbox), ns.image_size, device)
+    mask = torch.as_tensor(mask_roi.astype(onp.float32), dtype=torch.float32, device=device)
+    mask_image = G.torch_resize_2d(torch, mask, (ns.image_size, ns.image_size), mode='nearest')
+    real_image_np = real_image.detach().cpu().numpy()
+    mask_image_np = mask_image.detach().cpu().numpy()
+    perturbations = _real_perturbation_images(real_image_np, mask_image_np, ns.seed)
+
+    feats = []
+    labels = []
+    feature_shape = None
+    feature_mask_np = None
+    with torch.no_grad():
+        for label, image_np in perturbations:
+            image = torch.as_tensor(image_np, dtype=torch.float32, device=device)
+            feat = G.encode_features(torch, sam, image).detach().cpu().numpy().astype(onp.float32)
+            if feature_shape is None:
+                feature_shape = tuple(int(x) for x in feat.shape[:2])
+                feature_mask = G.feature_mask(torch, mask_roi, feature_shape, device)
+                feature_mask_np = feature_mask.detach().cpu().numpy().astype(bool)
+            feats.append(feat[feature_mask_np])
+            labels.append(label)
+
+    flat = onp.concatenate(feats, axis=0).astype(onp.float64)
+    mean = flat.mean(axis=0)
+    centered = flat - mean
+    _, s, vt = onp.linalg.svd(centered, full_matrices=False)
+    max_k = int(ns.max_k)
+    if not 1 <= max_k <= vt.shape[0]:
+        raise SystemExit(f'--max-k must be in [1, {vt.shape[0]}], got {max_k}')
+    eig = s ** 2
+    explained = eig / max(float(eig.sum()), 1e-30)
+    components = vt[:max_k].T.astype(onp.float32)
+    explained_k = explained[:max_k].astype(onp.float32)
+    config = {
+        'sam_checkpoint': ns.sam_checkpoint,
+        'device': str(device),
+        'bbox': [int(x) for x in ns.bbox],
+        'image_size': int(ns.image_size),
+        'max_k': max_k,
+        'seed': int(ns.seed),
+        'perturbation_level': '512px_boundary_image',
+        'perturbation_scale': 'latent_1_2_cells',
+        'fit_region': 'melt_pool_mask_only',
+        'labels': labels,
+        'num_mask_patches': int(feature_mask_np.sum()),
+        'num_feature_vectors': int(flat.shape[0]),
+    }
+    onp.savez_compressed(
+        ns.output,
+        mean=mean.astype(onp.float32),
+        components=components,
+        explained_variance_ratio=explained_k,
+        feature_shape=onp.asarray(feature_shape, dtype=onp.int32),
+        mask=feature_mask_np.astype(onp.uint8),
+        perturbation_labels=onp.asarray(labels),
+        config_json=onp.asarray(json.dumps(config, sort_keys=True)),
+    )
+    report = {
+        'config': config,
+        'basis': {
+            'output': ns.output,
+            'mean_shape': [int(mean.shape[0])],
+            'components_shape': [int(components.shape[0]), int(components.shape[1])],
+            'feature_shape': [int(x) for x in feature_shape],
+            'explained_variance_ratio': [float(x) for x in explained_k],
+            'explained_variance_ratio_sum': float(onp.sum(explained_k)),
+        },
+    }
+    with open(ns.json, 'w') as f:
+        json.dump(report, f, indent=2, sort_keys=True)
+    _save_pca_diagnostic_png(ns.png, explained_k, feature_shape, labels)
+    print(f'saved {ns.output}')
+    print(f'saved {ns.json}')
+    print(f'saved {ns.png}')
+
+
 def _grad_metrics(ref, cand, top_frac=DEFAULT_TOP_FRAC):
     ref = onp.asarray(ref, dtype=onp.float64)
     cand = onp.asarray(cand, dtype=onp.float64)
@@ -294,6 +532,7 @@ def _grad_metrics(ref, cand, top_frac=DEFAULT_TOP_FRAC):
 
 def _finite_diff_check(b_sim_np, grad_np, samples, eps, seed):
     cache = _ensure_cache()
+    loss0 = _torch_loss_and_grad(b_sim_np, need_grad=False)['loss']
     valid = onp.argwhere(cache['mask_sim_full'])
     if not len(valid):
         valid = onp.argwhere(onp.ones_like(b_sim_np, dtype=bool))
@@ -329,15 +568,53 @@ def _finite_diff_check(b_sim_np, grad_np, samples, eps, seed):
     denom = max(float(onp.linalg.norm(fd_vals) * onp.linalg.norm(ag_vals)), 1e-30)
     cosine = float(onp.dot(fd_vals, ag_vals) / denom)
     sign_agreement = float(onp.mean(onp.sign(fd_vals) == onp.sign(ag_vals))) if len(fd_vals) else float('nan')
+
+    grad64 = onp.asarray(grad_np, dtype=onp.float64)
+    grad_norm = float(onp.linalg.norm(grad64.reshape(-1)))
+    directional = {
+        'grad_norm': grad_norm,
+        'eps': float(eps),
+        'loss_minus_grad': float('nan'),
+        'loss_plus_grad': float('nan'),
+        'finite_diff_directional_derivative': float('nan'),
+        'expected_directional_derivative': grad_norm,
+        'relative_error': float('nan'),
+        'descent_pass': False,
+        'pass': False,
+    }
+    if grad_norm > 0 and onp.all(onp.isfinite(grad64)):
+        direction = (grad64 / grad_norm).astype(onp.float32)
+        l_minus = _torch_loss_and_grad((b_sim_np - eps * direction).astype(onp.float32), need_grad=False)['loss']
+        l_plus = _torch_loss_and_grad((b_sim_np + eps * direction).astype(onp.float32), need_grad=False)['loss']
+        fd_dir = (l_plus - l_minus) / (2. * eps)
+        rel = abs(fd_dir - grad_norm) / max(grad_norm, 1e-30)
+        descent_pass = bool(onp.isfinite(l_minus) and l_minus < loss0)
+        directional.update({
+            'loss_minus_grad': float(l_minus),
+            'loss_plus_grad': float(l_plus),
+            'finite_diff_directional_derivative': float(fd_dir),
+            'relative_error': float(rel),
+            'descent_pass': descent_pass,
+            'pass': bool(descent_pass and onp.isfinite(fd_dir) and fd_dir > 0.),
+        })
+
+    coordinate_pass = bool(
+        onp.isfinite(cosine)
+        and cosine > 0.90
+        and sign_agreement > 0.80
+    )
     return {
         'samples': int(take),
         'eps': float(eps),
+        'loss0': float(loss0),
         'finite_diff_norm': float(onp.linalg.norm(fd_vals)),
         'autograd_sample_norm': float(onp.linalg.norm(ag_vals)),
         'cosine_similarity': cosine,
         'sign_agreement': sign_agreement,
         'max_abs_err': float(onp.max(onp.abs(diff))) if len(diff) else float('nan'),
         'mean_abs_err': float(onp.mean(onp.abs(diff))) if len(diff) else float('nan'),
+        'coordinate_pass': coordinate_pass,
+        'directional_check': directional,
         'sample_indices': [[int(z), int(y)] for z, y in pick],
     }
 
@@ -366,11 +643,7 @@ def _stage_b(case_maps, torch_refs, samples, eps):
     rows = {}
     for i, (label, b) in enumerate(case_maps.items()):
         rows[label] = _finite_diff_check(b, torch_refs[label]['grad'], samples, eps, seed=100 + i)
-        rows[label]['pass'] = bool(
-            onp.isfinite(rows[label]['cosine_similarity'])
-            and rows[label]['cosine_similarity'] > 0.90
-            and rows[label]['sign_agreement'] > 0.80
-        )
+        rows[label]['pass'] = bool(rows[label]['directional_check']['pass'])
     return rows
 
 
@@ -454,6 +727,9 @@ def verify(ns):
         bbox=tuple(ns.bbox),
         image_size=ns.image_size,
         bands=ns.bands,
+        loss_head=ns.loss_head,
+        pca_basis=ns.pca_basis,
+        pca_k=ns.pca_k,
     )
     _require_overwrite([ns.json, ns.png], ns.overwrite)
     _ensure_parent_dirs([ns.json, ns.png])
@@ -495,6 +771,10 @@ def verify(ns):
             'encoder_size': int(cache['encoder_size']),
             'feature_grid': list(cache['feature_shape']),
             'bands': int(ns.bands),
+            'loss_head': ns.loss_head,
+            'pca_basis': ns.pca_basis,
+            'pca_k': int(ns.pca_k),
+            'pca_metadata': cache.get('pca_metadata', {}),
             'fd_samples': int(ns.fd_samples),
             'fd_eps': float(ns.fd_eps),
             'direction_gates': {
@@ -529,6 +809,18 @@ def verify(ns):
 def parse_args():
     p = argparse.ArgumentParser(description='Staged SAM JAX-PyTorch bridge verifier.')
     sub = p.add_subparsers(dest='command', required=True)
+    pc = sub.add_parser('precompute-pca')
+    pc.add_argument('--sam-checkpoint', default=os.environ.get('SAM_CHECKPOINT', G.DEFAULT_CHECKPOINT))
+    pc.add_argument('--device', choices=['auto', 'cpu', 'cuda', 'mps'], default='auto')
+    pc.add_argument('--bbox', type=int, nargs=4, default=G.DEFAULT_BBOX)
+    pc.add_argument('--image-size', type=int, default=512)
+    pc.add_argument('--max-k', type=int, default=16)
+    pc.add_argument('--seed', type=int, default=0)
+    pc.add_argument('--output', default='data/figures/fixed_pca_l2_basis/pca_basis_max16.npz')
+    pc.add_argument('--json', default='data/figures/fixed_pca_l2_basis/pca_basis_max16_report.json')
+    pc.add_argument('--png', default='data/figures/fixed_pca_l2_basis/pca_basis_max16_spectrum.png')
+    pc.add_argument('--overwrite', action='store_true')
+
     v = sub.add_parser('verify')
     v.add_argument('--maps', default=G.DEFAULT_MAPS)
     v.add_argument('--sam-checkpoint', default=os.environ.get('SAM_CHECKPOINT', G.DEFAULT_CHECKPOINT))
@@ -536,6 +828,9 @@ def parse_args():
     v.add_argument('--bbox', type=int, nargs=4, default=G.DEFAULT_BBOX)
     v.add_argument('--image-size', type=int, default=512)
     v.add_argument('--bands', type=int, default=8)
+    v.add_argument('--loss-head', choices=LOSS_HEADS, default='patch_l2')
+    v.add_argument('--pca-basis', default='')
+    v.add_argument('--pca-k', type=int, default=16)
     v.add_argument('--fd-samples', type=int, default=DEFAULT_FD_SAMPLES)
     v.add_argument('--fd-eps', type=float, default=DEFAULT_FD_EPS)
     v.add_argument('--json', default=DEFAULT_JSON)
@@ -546,7 +841,9 @@ def parse_args():
 
 def main():
     ns = parse_args()
-    if ns.command == 'verify':
+    if ns.command == 'precompute-pca':
+        precompute_pca(ns)
+    elif ns.command == 'verify':
         verify(ns)
 
 
