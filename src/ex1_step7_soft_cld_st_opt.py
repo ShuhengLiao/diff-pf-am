@@ -1,10 +1,10 @@
 '''
-Example 1 -- Step 7 ST: hard-forward / soft-backward CLD CE calibration.
+Example 1 -- Step 7 ST: hard-forward / soft-backward CLD CDF-L2 calibration.
 
 This script reproduces the paper-style ARCLD / directional chord-length
 statistics with hard argmax grain-boundary semantics in the forward CLD score
-and soft-boundary gradients in the backward pass. The objective is only CLD
-cross entropy against the AM-Bench case-0 experimental grain-boundary map. It optimizes only
+and soft-boundary gradients in the backward pass. The objective is only grouped
+CLD CDF-L2 against the AM-Bench case-0 experimental grain-boundary map. It optimizes only
 (m_g_scale, kappa_g_scale); it does not use AGI, SAM, or pixel BCE losses.
 
 Usage:
@@ -41,12 +41,12 @@ ANGLE_GROUPS = (
     (90, 91, 92, 93, 94),
 )
 
-OUT_TARGET = 'data/numpy/soft_cld_st_target.npz'
-OUT_PARAMS = 'data/numpy/soft_cld_st_params.npy'
-OUT_LOSS = 'data/numpy/soft_cld_st_loss.npy'
-OUT_REPORT = 'data/figures/soft_cld_st_report.json'
-OUT_ALIGN = 'data/figures/soft_cld_st_alignment.png'
-OUT_TREND = 'data/figures/soft_cld_st_trend.png'
+OUT_TARGET = 'data/numpy/soft_cld_st_cdf_l2_target.npz'
+OUT_PARAMS = 'data/numpy/soft_cld_st_cdf_l2_params.npy'
+OUT_LOSS = 'data/numpy/soft_cld_st_cdf_l2_loss.npy'
+OUT_REPORT = 'data/figures/soft_cld_st_cdf_l2_report.json'
+OUT_ALIGN = 'data/figures/soft_cld_st_cdf_l2_alignment.png'
+OUT_TREND = 'data/figures/soft_cld_st_cdf_l2_trend.png'
 
 
 def log(msg):
@@ -54,7 +54,7 @@ def log(msg):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description='Soft-CLD CE calibration for AM-Bench case0.')
+    p = argparse.ArgumentParser(description='ST-CLD CDF-L2 calibration for AM-Bench case0.')
     p.add_argument('command', nargs='?', default='preflight',
                    choices=['preflight', 'optimize', 'diagnose', 'target'])
     p.add_argument('--n-steps', type=int, default=7500)
@@ -105,7 +105,8 @@ def finite_float(x):
 def base_config(ns):
     return {
         'case': 'AM-Bench case0',
-        'objective': 'hard_forward_soft_backward_sample_st',
+        'objective': 'hard_forward_soft_backward_sample_st_cdf_l2',
+        'loss_type': 'cdf_l2',
         'bbox': [int(x) for x in ns.bbox],
         'pixel_size_um': 1.0,
         'lmax_um': int(ns.lmax_um),
@@ -381,6 +382,16 @@ def grouped_distributions_from_angle_hists_np(angle_hists):
     return onp.stack(grouped)
 
 
+def cdf_l2_loss_grouped(target_grouped, q_grouped):
+    target_cdf = np.cumsum(target_grouped, axis=-1)
+    q_cdf = np.cumsum(q_grouped, axis=-1)
+    cdf_delta = q_cdf - target_cdf
+    cdf_l2_groups = np.mean(cdf_delta ** 2, axis=-1)
+    cdf_abs_groups = np.mean(np.abs(cdf_delta), axis=-1)
+    loss = np.mean(cdf_l2_groups)
+    return loss, cdf_l2_groups, cdf_abs_groups, target_cdf, q_cdf
+
+
 def angle_hists_from_boundary(boundary_roi, line_data, kernel, centers, eps):
     hists = {}
     for angle, data in line_data.items():
@@ -449,7 +460,7 @@ def build_or_load_target(ns, real_roi, mask_roi, line_data, kernel, centers, con
                 f'{ns.target_out} exists but its config does not match; pass --overwrite to rebuild it.'
             )
 
-    log('building target soft-CLD distributions')
+    log('building target CLD distributions')
     angle_hists = target_angle_hists(line_data, kernel, centers, ns.eps)
     grouped = grouped_distributions_from_angle_hists_np(angle_hists)
     ensure_parent_dirs([ns.target_out])
@@ -472,7 +483,7 @@ def build_or_load_target(ns, real_roi, mask_roi, line_data, kernel, centers, con
 
 
 def setup_model(ns, real_roi, mask_roi, flip_surface_up, line_data, target_grouped, kernel, centers):
-    log(f'building Example 1 ST-CLD objective: n_steps={ns.n_steps} chunk={ns.chunk}')
+    log(f'building Example 1 ST-CLD CDF-L2 objective: n_steps={ns.n_steps} chunk={ns.chunk}')
     poly, centroids, y0, mask = G.build()
     get_T = G.make_get_T(centroids, *G.CASES[0])
     simulate = G.make_simulate(G.make_rhs(get_T), y0, ns.n_steps, ns.chunk)
@@ -514,14 +525,31 @@ def setup_model(ns, real_roi, mask_roi, flip_surface_up, line_data, target_group
             hard_roi, soft_roi, line_data, kernel, centers, ns.eps
         )
         q_grouped = grouped_distributions_from_angle_hists(angle_hists)
-        ce_groups = -np.sum(target_j * np.log(q_grouped + ns.eps), axis=1)
-        loss = np.mean(ce_groups)
+        loss, cdf_l2_groups, cdf_abs_groups, target_cdf, q_cdf = cdf_l2_loss_grouped(
+            target_j, q_grouped
+        )
+        ce_groups_monitor = -np.sum(target_j * np.log(q_grouped + ns.eps), axis=1)
+        ce_monitor = np.mean(ce_groups_monitor)
+        q_first_bin = q_grouped[:, 0]
+        target_first_bin = target_j[:, 0]
+        first_bin_ratio = q_first_bin / np.maximum(target_first_bin, ns.eps)
         agi_val, (agi_b, agi_a) = agi_loss_fn(eta)
         return loss, {
             'q_grouped': q_grouped,
             'q_sums': np.sum(q_grouped, axis=1),
             'target_sums': np.sum(target_j, axis=1),
-            'ce_groups': ce_groups,
+            'loss_cdf_l2': loss,
+            'cdf_l2_groups': cdf_l2_groups,
+            'cdf_abs_groups': cdf_abs_groups,
+            'target_cdf': target_cdf,
+            'q_cdf': q_cdf,
+            'ce_monitor': ce_monitor,
+            'ce_groups_monitor': ce_groups_monitor,
+            'q_first_bin': q_first_bin,
+            'target_first_bin': target_first_bin,
+            'first_bin_ratio': first_bin_ratio,
+            'q_first_bin_mean': np.mean(q_first_bin),
+            'target_first_bin_mean': np.mean(target_first_bin),
             'agi_loss': agi_val,
             'agi_a': agi_a,
             'agi_b': agi_b,
@@ -536,11 +564,18 @@ def setup_model(ns, real_roi, mask_roi, flip_surface_up, line_data, target_group
 
 
 def aux_to_row(iteration, loss, aux, grad_q, elapsed, label=None):
-    ce = onp.asarray(aux['ce_groups'])
+    cdf_l2 = onp.asarray(aux['cdf_l2_groups'])
+    cdf_abs = onp.asarray(aux['cdf_abs_groups'])
+    ce = onp.asarray(aux['ce_groups_monitor'])
     row = {
         'iter': int(iteration),
-        'soft_cld_ce': float(loss),
-        'ce_groups': finite_list(ce),
+        'loss': float(loss),
+        'loss_type': 'cdf_l2',
+        'loss_cdf_l2': float(loss),
+        'cdf_l2_groups': finite_list(cdf_l2),
+        'cdf_abs_groups': finite_list(cdf_abs),
+        'ce_monitor': finite_float(aux['ce_monitor']),
+        'ce_groups_monitor': finite_list(ce),
         'agi_loss': finite_float(aux['agi_loss']),
         'agi_a': finite_float(aux['agi_a']),
         'agi_b': finite_float(aux['agi_b']),
@@ -557,6 +592,11 @@ def aux_to_row(iteration, loss, aux, grad_q, elapsed, label=None):
         'hard_tn': finite_float(aux['hard_tn']),
         'q_sums': finite_list(aux['q_sums']),
         'target_sums': finite_list(aux['target_sums']),
+        'q_first_bin': finite_list(aux['q_first_bin']),
+        'target_first_bin': finite_list(aux['target_first_bin']),
+        'first_bin_ratio': finite_list(aux['first_bin_ratio']),
+        'q_first_bin_mean': finite_float(aux['q_first_bin_mean']),
+        'target_first_bin_mean': finite_float(aux['target_first_bin_mean']),
         'grad_q_norm': float(onp.linalg.norm(onp.asarray(grad_q))) if grad_q is not None else None,
         'grad_q': finite_list(grad_q) if grad_q is not None else None,
         'elapsed_s': float(elapsed),
@@ -583,7 +623,7 @@ def preflight_pass(loss, aux, grad, target_grouped, mask_roi):
 
 
 def run_preflight(vg, q0, target_grouped, mask_roi):
-    log('preflight: compiling/running initial soft-CLD CE value_and_grad at q=log([1,1])')
+    log('preflight: compiling/running initial ST-CLD CDF-L2 value_and_grad at q=log([1,1])')
     t0 = time.time()
     (loss, aux), grad = vg(q0)
     grad_np = onp.asarray(grad)
@@ -591,15 +631,25 @@ def run_preflight(vg, q0, target_grouped, mask_roi):
     out = {
         'pass': passed,
         'loss0': float(loss),
+        'loss_type': 'cdf_l2',
+        'loss_cdf_l2': float(loss),
+        'cdf_l2_groups': finite_list(aux['cdf_l2_groups']),
+        'cdf_abs_groups': finite_list(aux['cdf_abs_groups']),
+        'ce_monitor': finite_float(aux['ce_monitor']),
+        'ce_groups_monitor': finite_list(aux['ce_groups_monitor']),
         'grad_q': finite_list(grad_np),
         'grad_q_norm': float(onp.linalg.norm(grad_np)),
-        'ce_groups': finite_list(aux['ce_groups']),
         'q_sums': finite_list(aux['q_sums']),
         'target_sums': finite_list(aux['target_sums']),
+        'q_first_bin': finite_list(aux['q_first_bin']),
+        'target_first_bin': finite_list(aux['target_first_bin']),
+        'first_bin_ratio': finite_list(aux['first_bin_ratio']),
+        'q_first_bin_mean': finite_float(aux['q_first_bin_mean']),
+        'target_first_bin_mean': finite_float(aux['target_first_bin_mean']),
         'elapsed_s': float(time.time() - t0),
     }
     log(
-        f"preflight: loss={out['loss0']:.8g} grad_q={out['grad_q']} "
+        f"preflight: CDF-L2={out['loss_cdf_l2']:.8g} CE_monitor={out['ce_monitor']:.8g} grad_q={out['grad_q']} "
         f"grad_norm={out['grad_q_norm']:.8g} pass={out['pass']}"
     )
     return out, aux, grad_np
@@ -611,7 +661,7 @@ def scales_in_range(q, scale_min, scale_max):
 
 
 def run_optimization(vg, ns):
-    log(f'optimization: starting soft-CLD Adam n_iters={ns.n_iters} lr={ns.lr}')
+    log(f'optimization: starting ST-CLD CDF-L2 Adam n_iters={ns.n_iters} lr={ns.lr}')
     q = np.log(np.array([1.0, 1.0], dtype=np.float32))
     opt = optax.adam(ns.lr)
     opt_state = opt.init(q)
@@ -628,11 +678,13 @@ def run_optimization(vg, ns):
         grad_np = onp.asarray(grad)
         rows.append(aux_to_row(it, loss_f, aux, grad_np, time.time() - t0))
         log(
-            f"iter {it:03d}: L_CLD={loss_f:.8g} "
+            f"iter {it:03d}: L_CDF_L2={loss_f:.8g} "
             f"m={float(aux['m_g_scale']):.6g} k={float(aux['kappa_g_scale']):.6g} "
             f"L_AGI={float(aux['agi_loss']):.6g} "
             f"AGI_a={float(aux['agi_a']):.6g} AGI_b={float(aux['agi_b']):.6g} "
-            f"CE={onp.round(onp.asarray(aux['ce_groups']), 5).tolist()} "
+            f"CE_monitor={float(aux['ce_monitor']):.6g} "
+            f"CDF_L2_groups={onp.round(onp.asarray(aux['cdf_l2_groups']), 8).tolist()} "
+            f"q_first={onp.round(onp.asarray(aux['q_first_bin']), 5).tolist()} "
             f"grad_norm={float(onp.linalg.norm(grad_np)):.6g}"
         )
 
@@ -651,7 +703,7 @@ def run_optimization(vg, ns):
     (loss, aux), _ = vg(q)
     rows.append(aux_to_row(len(rows), float(loss), aux, None, time.time() - t0))
     log(
-        f"final: L_CLD={float(loss):.8g} "
+        f"final: L_CDF_L2={float(loss):.8g} "
         f"m={float(aux['m_g_scale']):.6g} k={float(aux['kappa_g_scale']):.6g} "
         f"L_AGI={float(aux['agi_loss']):.6g} "
         f"AGI_a={float(aux['agi_a']):.6g} AGI_b={float(aux['agi_b']):.6g}"
@@ -711,7 +763,7 @@ def save_trend_png(path, rows, real_roi, init_hard_roi, final_soft_roi, final_ha
     import matplotlib.pyplot as plt
 
     it = onp.array([r['iter'] for r in rows], dtype=float)
-    loss = onp.array([r['soft_cld_ce'] for r in rows], dtype=float)
+    loss = onp.array([r['loss_cdf_l2'] for r in rows], dtype=float)
     mg = onp.array([r['m_g_scale'] for r in rows], dtype=float)
     kg = onp.array([r['kappa_g_scale'] for r in rows], dtype=float)
     agi_a = onp.array([r.get('agi_a', onp.nan) for r in rows], dtype=float)
@@ -721,7 +773,7 @@ def save_trend_png(path, rows, real_roi, init_hard_roi, final_soft_roi, final_ha
 
     fig, axes = plt.subplots(2, 4, figsize=(15, 7))
     axes[0, 0].plot(it, loss, marker='o')
-    axes[0, 0].set_title('soft-CLD CE')
+    axes[0, 0].set_title('ST-CLD CDF-L2')
     axes[0, 0].set_xlabel('iteration')
     axes[0, 0].grid(alpha=0.25)
 
@@ -810,7 +862,7 @@ def write_report(path, report):
 def save_numpy_outputs(ns, rows):
     ensure_parent_dirs([ns.params_out, ns.loss_out])
     params = onp.array([[r['m_g_scale'], r['kappa_g_scale']] for r in rows], dtype=float)
-    losses = onp.array([r['soft_cld_ce'] for r in rows], dtype=float)
+    losses = onp.array([r['loss_cdf_l2'] for r in rows], dtype=float)
     onp.save(ns.params_out, params)
     onp.save(ns.loss_out, losses)
     log(f'saved {ns.params_out}')
@@ -928,11 +980,26 @@ def run_diagnose_command(ns):
 
     target_np = onp.asarray(target['target_grouped'], dtype=onp.float32)
     target_ce_groups = -onp.sum(target_np * onp.log(target_np + ns.eps), axis=1)
+    target_cdf = onp.cumsum(target_np, axis=-1)
+    target_cdf_delta = target_cdf - target_cdf
+    target_cdf_l2_groups = onp.mean(target_cdf_delta ** 2, axis=-1)
+    target_cdf_abs_groups = onp.mean(onp.abs(target_cdf_delta), axis=-1)
     target_aux = {
         'q_grouped': target_np,
         'q_sums': target_np.sum(axis=1),
         'target_sums': target_np.sum(axis=1),
-        'ce_groups': target_ce_groups,
+        'loss_cdf_l2': onp.float32(0.0),
+        'cdf_l2_groups': target_cdf_l2_groups,
+        'cdf_abs_groups': target_cdf_abs_groups,
+        'target_cdf': target_cdf,
+        'q_cdf': target_cdf,
+        'ce_monitor': target_ce_groups.mean(),
+        'ce_groups_monitor': target_ce_groups,
+        'q_first_bin': target_np[:, 0],
+        'target_first_bin': target_np[:, 0],
+        'first_bin_ratio': onp.ones_like(target_np[:, 0]),
+        'q_first_bin_mean': target_np[:, 0].mean(),
+        'target_first_bin_mean': target_np[:, 0].mean(),
         'agi_loss': onp.nan,
         'agi_a': onp.nan,
         'agi_b': onp.nan,
@@ -952,7 +1019,7 @@ def run_diagnose_command(ns):
     loss_i, aux_i = eval_fn(q_initial)
     loss_c, aux_c = eval_fn(q_cal)
     rows = [
-        aux_to_row(0, float(onp.mean(target_ce_groups)), target_aux, None, 0.0, label='target'),
+        aux_to_row(0, 0.0, target_aux, None, 0.0, label='target'),
         aux_to_row(1, float(loss_i), aux_i, None, 0.0, label='init'),
         aux_to_row(2, float(loss_c), aux_c, None, 0.0, label='pure_agi'),
     ]
