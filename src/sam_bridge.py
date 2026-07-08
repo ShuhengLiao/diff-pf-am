@@ -34,7 +34,8 @@ DEFAULT_FD_EPS = 1e-3
 COSINE_GATE = 0.95
 SIGN_GATE = 0.95
 TOPK_GATE = 0.50
-LOSS_HEADS = ('patch_l2', 'patch_cosine', 'band_mean_l2', 'fixed_pca_l2')
+LOSS_HEADS = ('patch_l2', 'patch_cosine', 'band_mean_l2', 'fixed_pca_l2', 'style_content')
+STYLE_CONTENT_LAYERS = ('block_0', 'block_5', 'block_11', 'neck')
 
 
 @dataclass
@@ -47,6 +48,8 @@ class BridgeConfig:
     loss_head: str = 'patch_l2'
     pca_basis: str = ''
     pca_k: int = 16
+    style_weight: float = 1.0
+    content_weight: float = 0.05
 
 
 class SamFeatureExtractor:
@@ -56,6 +59,46 @@ class SamFeatureExtractor:
 
     def extract_features(self, image):
         return G.encode_features(self.torch, self.sam, image)
+
+    def _encoder_input(self, image):
+        rgb = G.image_to_rgb_tensor(self.torch, image)
+        encoder_size = self.sam.image_encoder.img_size
+        if rgb.shape[-2:] != (encoder_size, encoder_size):
+            rgb = self.torch.nn.functional.interpolate(
+                rgb, size=(encoder_size, encoder_size), mode='bilinear', align_corners=False
+            )
+        return self.sam.preprocess(rgb)
+
+    def _to_hwc(self, name, output):
+        if isinstance(output, (tuple, list)):
+            output = output[0]
+        if name == 'neck':
+            return output[0].permute(1, 2, 0)
+        return output[0]
+
+    def extract_multi_depth_features(self, image):
+        features = {}
+        handles = []
+
+        def add_hook(name, module):
+            def hook(_module, _inputs, output):
+                features[name] = self._to_hwc(name, output)
+            handles.append(module.register_forward_hook(hook))
+
+        add_hook('block_0', self.sam.image_encoder.blocks[0])
+        add_hook('block_5', self.sam.image_encoder.blocks[5])
+        add_hook('block_11', self.sam.image_encoder.blocks[11])
+        add_hook('neck', self.sam.image_encoder.neck)
+        try:
+            _ = self.sam.image_encoder(self._encoder_input(image))
+        finally:
+            for handle in handles:
+                handle.remove()
+
+        missing = [name for name in STYLE_CONTENT_LAYERS if name not in features]
+        if missing:
+            raise RuntimeError(f'SAM feature hook(s) did not fire: {missing}')
+        return {name: features[name] for name in STYLE_CONTENT_LAYERS}
 
 
 class DepthBandMeanLoss:
@@ -125,7 +168,56 @@ class FixedPCALoss:
         return self.torch.mean((sim_z - real_z) ** 2), counts, []
 
 
-def _make_loss_head(torch, loss_head, bands, pca_basis='', pca_k=16, device=None, feature_shape=None):
+class StyleContentLoss:
+    def __init__(self, torch, style_weight=1.0, content_weight=0.05):
+        self.torch = torch
+        self.style_weight = float(style_weight)
+        self.content_weight = float(content_weight)
+        self.layers = STYLE_CONTENT_LAYERS
+        self.metadata = {
+            'loss_mode': 'sam_multi_depth_style_content',
+            'feature_layers': list(self.layers),
+            'style_weight': self.style_weight,
+            'content_weight': self.content_weight,
+            'layer_weighting': 'uniform_average',
+            'normalization': 'none',
+            'style_mode': 'masked_gram_mse',
+            'content_mode': 'masked_feature_mse',
+        }
+
+    def gram(self, vals):
+        n = max(int(vals.shape[0]), 1)
+        return (vals.T @ vals) / n
+
+    def loss(self, sim_feat, real_feat, feature_mask):
+        total = None
+        counts = []
+        for name in self.layers:
+            mask = feature_mask[name]
+            if not bool(mask.any().detach().cpu().item()):
+                raise RuntimeError(f'Feature mask has zero valid pixels at {name}.')
+            sim = sim_feat[name][mask]
+            real = real_feat[name][mask]
+            style = self.torch.mean((self.gram(sim) - self.gram(real)) ** 2)
+            content = self.torch.mean((sim - real) ** 2)
+            layer_loss = self.style_weight * style + self.content_weight * content
+            total = layer_loss if total is None else total + layer_loss
+            counts.append(int(mask.sum().detach().cpu().item()))
+        loss = total / len(self.layers)
+        return loss, counts, []
+
+
+def _make_loss_head(
+    torch,
+    loss_head,
+    bands,
+    pca_basis='',
+    pca_k=16,
+    device=None,
+    feature_shape=None,
+    style_weight=1.0,
+    content_weight=0.05,
+):
     if loss_head == 'band_mean_l2':
         return DepthBandMeanLoss(torch, bands)
     if loss_head == 'patch_l2':
@@ -134,6 +226,8 @@ def _make_loss_head(torch, loss_head, bands, pca_basis='', pca_k=16, device=None
         return PatchFeatureLoss(torch, bands, mode='cosine')
     if loss_head == 'fixed_pca_l2':
         return FixedPCALoss(torch, pca_basis, pca_k, device, feature_shape)
+    if loss_head == 'style_content':
+        return StyleContentLoss(torch, style_weight=style_weight, content_weight=content_weight)
     raise ValueError(f'unknown SAM loss head {loss_head!r}')
 
 
@@ -150,6 +244,8 @@ def configure(
     loss_head='patch_l2',
     pca_basis='',
     pca_k=16,
+    style_weight=1.0,
+    content_weight=0.05,
     clear_cache=True,
 ):
     '''Configure the module-level bridge cache.'''
@@ -163,6 +259,8 @@ def configure(
         loss_head=str(loss_head),
         pca_basis=str(pca_basis or ''),
         pca_k=int(pca_k),
+        style_weight=float(style_weight),
+        content_weight=float(content_weight),
     )
     if clear_cache:
         _CACHE = None
@@ -182,19 +280,49 @@ def _ensure_cache():
         torch, real_full, mask_roi, _CONFIG.bbox, _CONFIG.image_size, device
     )
     backend = SamFeatureExtractor(torch, sam)
-    with torch.no_grad():
-        real_feat = backend.extract_features(real_image).detach()
-    feature_shape = tuple(int(x) for x in real_feat.shape[:2])
-    feature_mask = G.feature_mask(torch, mask_roi, feature_shape, device)
-    loss_head = _make_loss_head(
-        torch,
-        _CONFIG.loss_head,
-        _CONFIG.bands,
-        pca_basis=_CONFIG.pca_basis,
-        pca_k=_CONFIG.pca_k,
-        device=device,
-        feature_shape=feature_shape,
-    )
+    if _CONFIG.loss_head == 'style_content':
+        with torch.no_grad():
+            real_feat = {
+                name: feat.detach()
+                for name, feat in backend.extract_multi_depth_features(real_image).items()
+            }
+        feature_shape = {
+            name: tuple(int(x) for x in feat.shape[:2])
+            for name, feat in real_feat.items()
+        }
+        feature_mask = {
+            name: G.feature_mask(torch, mask_roi, shape, device)
+            for name, shape in feature_shape.items()
+        }
+        feature_mask_count = {
+            name: int(mask.sum().detach().cpu().item())
+            for name, mask in feature_mask.items()
+        }
+        loss_head = _make_loss_head(
+            torch,
+            _CONFIG.loss_head,
+            _CONFIG.bands,
+            device=device,
+            style_weight=_CONFIG.style_weight,
+            content_weight=_CONFIG.content_weight,
+        )
+    else:
+        with torch.no_grad():
+            real_feat = backend.extract_features(real_image).detach()
+        feature_shape = tuple(int(x) for x in real_feat.shape[:2])
+        feature_mask = G.feature_mask(torch, mask_roi, feature_shape, device)
+        feature_mask_count = int(feature_mask.sum().detach().cpu().item())
+        loss_head = _make_loss_head(
+            torch,
+            _CONFIG.loss_head,
+            _CONFIG.bands,
+            pca_basis=_CONFIG.pca_basis,
+            pca_k=_CONFIG.pca_k,
+            device=device,
+            feature_shape=feature_shape,
+            style_weight=_CONFIG.style_weight,
+            content_weight=_CONFIG.content_weight,
+        )
 
     _CACHE = {
         'torch': torch,
@@ -210,7 +338,9 @@ def _ensure_cache():
         'mask_inner': mask_inner,
         'feature_mask': feature_mask,
         'feature_shape': feature_shape,
+        'feature_mask_count': feature_mask_count,
         'encoder_size': int(sam.image_encoder.img_size),
+        'loss_metadata': getattr(loss_head, 'metadata', {}),
         'pca_metadata': getattr(loss_head, 'metadata', {}),
     }
     return _CACHE
@@ -230,7 +360,10 @@ def _torch_loss_and_grad(b_sim_np, need_grad=True):
     _, sim_image, mask_sim_full = G.prepare_sim(
         torch, b, cache['exp0'], cache['mask_roi'], _CONFIG.bbox, _CONFIG.image_size, device
     )
-    sim_feat = cache['backend'].extract_features(sim_image)
+    if _CONFIG.loss_head == 'style_content':
+        sim_feat = cache['backend'].extract_multi_depth_features(sim_image)
+    else:
+        sim_feat = cache['backend'].extract_features(sim_image)
     loss, counts, unstable = cache['loss_head'].loss(
         sim_feat, cache['real_feat'], cache['feature_mask']
     )
