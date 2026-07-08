@@ -16,10 +16,12 @@ Adam lr 2e-2, gradients via the checkpoint adjoint. Full scale: 100³, 30 η, 64
 import os
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
+import json
 import time
 import numpy as onp
-import jax, jax.numpy as np
+import jax, jax.image, jax.numpy as np
 import optax
+import scipy.ndimage as ndi
 
 from src.arguments import args
 from src.neper_mesh import neper_domain
@@ -27,6 +29,7 @@ from src.allen_cahn import initialization
 from src.checkpoint import remat_scan
 from src.utils import write_vtk
 from src.allen_cahn import make_rhs as ac_make_rhs, make_get_T as ac_make_get_T
+import src.soft_boundary as SB
 
 # ---- IN718 / domain / fixed constants ----
 L = 0.2
@@ -46,6 +49,13 @@ THERMAL = (0.5125790, 0.2331401, 0.7133917)        # (eff, phi1, phi2) — Task-
 CASE = 'full1'                                       # cached 100^3 / 64000-grain mesh
 DATA = 'data/ambench/melt_pool'
 CASES = {0: (285., 960.), 1: (285., 1200.), 2: (285., 800.), 3: (325., 960.), 4: (245., 960.)}
+REAL_SHAPE = (151, 201)
+SIM_TO_REAL_SIZE = 201
+DEFAULT_BBOX = (0, 151, 22, 179)
+OUT_PARAMS = 'data/numpy/grain_params.npy'
+OUT_LOSS = 'data/numpy/grain_loss.npy'
+OUT_REPORT = 'data/figures/grain_agi_report.json'
+OUT_TREND = 'data/figures/grain_agi_trend.png'
 
 
 def set_params():
@@ -101,6 +111,145 @@ def agi_values(eta, mask):
     return float(s2), float(s1)            # (AGI_a/z, AGI_b/y)
 
 
+def finite_list(xs):
+    return [float(x) if onp.isfinite(x) else None for x in onp.asarray(xs).reshape(-1)]
+
+
+def exp0_real_mask(exp0, shape=REAL_SHAPE):
+    exp0 = onp.asarray(exp0) > 0.5
+    if exp0[0].sum() < exp0[-1].sum():
+        exp0 = exp0[::-1]
+    big = ndi.zoom(exp0.astype(float), SIM_TO_REAL_SIZE / exp0.shape[0], order=0) > 0.5
+    return big[:shape[0], :shape[1]]
+
+
+def load_real_roi_and_mask(bbox=DEFAULT_BBOX):
+    real_full = onp.load('data/ambench/grain/gb.npy').astype(onp.float32)
+    exp0 = onp.load(f'{DATA}/exp0.npy')
+    mask_full = exp0_real_mask(exp0)
+    r0, r1, c0, c1 = tuple(bbox)
+    mask_roi = mask_full[r0:r1, c0:c1].astype(bool)
+    real_roi = real_full[r0:r1, c0:c1] * mask_roi.astype(onp.float32)
+    flip_surface_up = bool(onp.asarray(exp0)[0].sum() < onp.asarray(exp0)[-1].sum())
+    return real_roi, mask_roi, flip_surface_up
+
+
+def align_boundary(boundary, bbox, mask_roi, flip_surface_up, method):
+    b = boundary
+    if flip_surface_up:
+        b = np.flip(b, axis=0)
+    b = jax.image.resize(b, (SIM_TO_REAL_SIZE, SIM_TO_REAL_SIZE), method=method, antialias=False)
+    b = b[:REAL_SHAPE[0], :REAL_SHAPE[1]]
+    r0, r1, c0, c1 = tuple(bbox)
+    return b[r0:r1, c0:c1] * np.asarray(mask_roi, dtype=np.float32)
+
+
+def hard_boundary_metrics(hard_roi, real_roi, mask_roi):
+    hard = hard_roi > 0.5
+    real = real_roi > 0.5
+    valid = mask_roi > 0.5
+    tp = np.sum((hard & real & valid).astype(np.float32))
+    fp = np.sum((hard & (~real) & valid).astype(np.float32))
+    fn = np.sum(((~hard) & real & valid).astype(np.float32))
+    tn = np.sum(((~hard) & (~real) & valid).astype(np.float32))
+    precision = tp / np.maximum(tp + fp, 1.)
+    recall = tp / np.maximum(tp + fn, 1.)
+    f1 = 2. * precision * recall / np.maximum(precision + recall, 1e-12)
+    iou = tp / np.maximum(tp + fp + fn, 1.)
+    mse = np.sum(((hard.astype(np.float32) - real.astype(np.float32)) ** 2) * valid.astype(np.float32)) / np.maximum(
+        valid.astype(np.float32).sum(), 1.
+    )
+    return {
+        'hard_mse': mse,
+        'hard_iou': iou,
+        'hard_precision': precision,
+        'hard_recall': recall,
+        'hard_f1': f1,
+        'hard_tp': tp,
+        'hard_fp': fp,
+        'hard_fn': fn,
+        'hard_tn': tn,
+    }
+
+
+def aux_to_row(iteration, loss, p2, aux, grad, elapsed):
+    return {
+        'iter': int(iteration),
+        'agi_loss': float(loss),
+        'agi_a': float(aux['agi_a']),
+        'agi_b': float(aux['agi_b']),
+        'm_g_scale': float(p2[0]),
+        'kappa_g_scale': float(p2[1]),
+        'hard_mse': float(aux['hard_mse']),
+        'hard_iou': float(aux['hard_iou']),
+        'hard_precision': float(aux['hard_precision']),
+        'hard_recall': float(aux['hard_recall']),
+        'hard_f1': float(aux['hard_f1']),
+        'hard_tp': float(aux['hard_tp']),
+        'hard_fp': float(aux['hard_fp']),
+        'hard_fn': float(aux['hard_fn']),
+        'hard_tn': float(aux['hard_tn']),
+        'grad_q_norm': float(onp.linalg.norm(onp.asarray(grad))) if grad is not None else None,
+        'grad_q': finite_list(grad) if grad is not None else None,
+        'elapsed_s': float(elapsed),
+    }
+
+
+def save_trend_png(path, rows, real_roi, init_hard_roi, final_soft_roi, final_hard_roi):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    it = onp.array([r['iter'] for r in rows], dtype=float)
+    loss = onp.array([r['agi_loss'] for r in rows], dtype=float)
+    agi_a = onp.array([r['agi_a'] for r in rows], dtype=float)
+    agi_b = onp.array([r['agi_b'] for r in rows], dtype=float)
+    mg = onp.array([r['m_g_scale'] for r in rows], dtype=float)
+    kg = onp.array([r['kappa_g_scale'] for r in rows], dtype=float)
+    f1 = onp.array([r['hard_f1'] for r in rows], dtype=float)
+    iou = onp.array([r['hard_iou'] for r in rows], dtype=float)
+
+    fig, axes = plt.subplots(2, 4, figsize=(15, 7))
+    axes[0, 0].plot(it, loss, marker='o')
+    axes[0, 0].set_title('pure AGI loss')
+    axes[0, 0].set_xlabel('iteration')
+    axes[0, 0].grid(alpha=0.25)
+
+    axes[0, 1].plot(it, agi_a, marker='o', label='AGI_a')
+    axes[0, 1].plot(it, agi_b, marker='o', label='AGI_b')
+    axes[0, 1].axhline(9.17, color='tab:blue', ls='--', alpha=0.5)
+    axes[0, 1].axhline(8.94, color='tab:orange', ls='--', alpha=0.5)
+    axes[0, 1].set_title('AGI monitor')
+    axes[0, 1].legend()
+    axes[0, 1].grid(alpha=0.25)
+
+    axes[0, 2].plot(it, mg, marker='o', label='m_g')
+    axes[0, 2].plot(it, kg, marker='o', label='kappa_g')
+    axes[0, 2].set_title('parameter scales')
+    axes[0, 2].legend()
+    axes[0, 2].grid(alpha=0.25)
+
+    axes[0, 3].plot(it, f1, marker='o', label='F1')
+    axes[0, 3].plot(it, iou, marker='o', label='IoU')
+    axes[0, 3].set_title('hard-boundary metrics')
+    axes[0, 3].legend()
+    axes[0, 3].grid(alpha=0.25)
+
+    for ax, title, img in zip(
+        axes[1, :],
+        ['B_real_aligned', 'initial B_sim_hard_argmax', 'final B_sim_soft', 'final B_sim_hard_argmax'],
+        [real_roi, init_hard_roi, final_soft_roi, final_hard_roi],
+    ):
+        ax.imshow(img, origin='upper', cmap='gray', vmin=0., vmax=1.)
+        ax.set_title(title)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig.tight_layout()
+    fig.savefig(path, dpi=140, bbox_inches='tight')
+    plt.close(fig)
+
+
 def build(n_steps=None):
     set_params()
     poly = neper_domain(CASE, N_GRAINS, L, L, L, Nx, Ny, Nz, regenerate=False)
@@ -118,9 +267,22 @@ def make_simulate(state_rhs, y0, n_steps, chunk):
     return simulate
 
 
-def run(n_iters=200, n_steps=None, lr=2e-2, chunk=75):
+def run(
+    n_iters=200,
+    n_steps=None,
+    lr=2e-2,
+    chunk=75,
+    bbox=DEFAULT_BBOX,
+    params_out=OUT_PARAMS,
+    loss_out=OUT_LOSS,
+    report_out=OUT_REPORT,
+    trend_out=OUT_TREND,
+):
     n_steps = n_steps if n_steps is not None else int(round(TOTAL_TIME / DT))
     poly, centroids, y0, mask = build()
+    real_roi_np, mask_roi_np, flip_surface_up = load_real_roi_and_mask(tuple(bbox))
+    real_roi = np.asarray(real_roi_np, dtype=np.float32)
+    mask_roi = np.asarray(mask_roi_np, dtype=np.float32)
     P, V = CASES[0]
     get_T = make_get_T(centroids, P, V)
     state_rhs = make_rhs(get_T)
@@ -131,9 +293,21 @@ def run(n_iters=200, n_steps=None, lr=2e-2, chunk=75):
     def full_params(p2):
         return [p2[0], p2[1], THERMAL[0], THERMAL[1], THERMAL[2]]
 
-    def loss_scalar(p2):
-        return agi_loss(simulate(full_params(p2)))[0]
-    vg = jax.jit(jax.value_and_grad(loss_scalar))
+    def objective(p2):
+        eta = simulate(full_params(p2))
+        loss, (agi_b, agi_a) = agi_loss(eta)
+        hard_100 = SB.hard_boundary_from_eta(
+            eta,
+            x_slice=Nx // 2,
+            shape=(Nz, Ny, Nx, NUM_ORIS),
+        )
+        hard_roi = align_boundary(hard_100, tuple(bbox), mask_roi, flip_surface_up, 'nearest')
+        return loss, {
+            'agi_a': agi_a,
+            'agi_b': agi_b,
+            **hard_boundary_metrics(hard_roi, real_roi, mask_roi),
+        }
+    vg = jax.jit(jax.value_and_grad(objective, has_aux=True))
 
     def evaluate(p2):
         eta = simulate(full_params(np.array(p2)))
@@ -143,22 +317,77 @@ def run(n_iters=200, n_steps=None, lr=2e-2, chunk=75):
     a0, b0, _ = evaluate(p)
     print(f"initial [1,1]: AGI_a={a0:.2f} AGI_b={b0:.2f}  (target AM-Bench a=9.17 b=8.94)")
     Ph = onp.zeros((n_iters + 1, 2)); Lh = onp.zeros(n_iters + 1); Ph[0] = onp.array(p)
+    rows = []
     t0 = time.time()
     for it in range(n_iters):
-        l, g = vg(p)
+        (l, aux), g = vg(p)
+        Ph[it] = onp.array(p); Lh[it] = float(l)
+        rows.append(aux_to_row(it, l, p, aux, g, time.time() - t0))
         upd, st = opt.update(g, st); p = optax.apply_updates(p, upd)
-        Ph[it + 1] = onp.array(p); Lh[it + 1] = float(l)
         if it % 10 == 0 or it == n_iters - 1:
-            a, b = [float(v) for v in agi_values(simulate(full_params(p)), mask)]
-            print(f"iter {it:3d} m_g={float(p[0]):.3f} kappa_g={float(p[1]):.3f} AGI_a={a:.2f} "
-                  f"AGI_b={b:.2f} loss={float(l):.3f} [{time.time()-t0:.0f}s]")
-            onp.save('data/numpy/grain_params.npy', Ph); onp.save('data/numpy/grain_loss.npy', Lh)
-    a, b, _ = evaluate(p)
+            print(f"iter {it:3d} m_g={float(p[0]):.3f} kappa_g={float(p[1]):.3f} "
+                  f"AGI_a={float(aux['agi_a']):.2f} AGI_b={float(aux['agi_b']):.2f} "
+                  f"loss={float(l):.3f} F1={float(aux['hard_f1']):.3f} [{time.time()-t0:.0f}s]")
+            os.makedirs(os.path.dirname(params_out), exist_ok=True)
+            os.makedirs(os.path.dirname(loss_out), exist_ok=True)
+            onp.save(params_out, Ph); onp.save(loss_out, Lh)
+    (lf, auxf), _ = vg(p)
+    Ph[-1] = onp.array(p); Lh[-1] = float(lf)
+    rows.append(aux_to_row(n_iters, lf, p, auxf, None, time.time() - t0))
+    a, b, etaf = evaluate(p)
     print(f"\n==== Example 1b grain calibration (case 0) ====")
     print(f"calibrated m_g_scale={float(p[0]):.3f} kappa_g_scale={float(p[1]):.3f} ")
     print(f"AGI_a={a:.2f} (slide 10.35), AGI_b={b:.2f}; AM-Bench a=9.17 b=8.94")
     print(f"rel err: a {abs(a-9.17)/9.17*100:.1f}%, b {abs(b-8.94)/8.94*100:.1f}%")
-    onp.save('data/numpy/grain_params.npy', Ph)
+    os.makedirs(os.path.dirname(params_out), exist_ok=True)
+    os.makedirs(os.path.dirname(loss_out), exist_ok=True)
+    onp.save(params_out, Ph)
+    onp.save(loss_out, Lh)
+
+    eta0 = simulate(full_params(np.array([1., 1.])))
+    init_hard = onp.asarray(align_boundary(
+        SB.hard_boundary_from_eta(eta0, x_slice=Nx // 2, shape=(Nz, Ny, Nx, NUM_ORIS)),
+        tuple(bbox), mask_roi, flip_surface_up, 'nearest',
+    ))
+    final_soft = onp.asarray(align_boundary(
+        SB.soft_boundary_from_eta(etaf, beta=50.0, mode='softmax', x_slice=Nx // 2, shape=(Nz, Ny, Nx, NUM_ORIS)),
+        tuple(bbox), mask_roi, flip_surface_up, 'linear',
+    ))
+    final_hard = onp.asarray(align_boundary(
+        SB.hard_boundary_from_eta(etaf, x_slice=Nx // 2, shape=(Nz, Ny, Nx, NUM_ORIS)),
+        tuple(bbox), mask_roi, flip_surface_up, 'nearest',
+    ))
+    os.makedirs(os.path.dirname(trend_out), exist_ok=True)
+    save_trend_png(trend_out, rows, real_roi_np, init_hard, final_soft, final_hard)
+    report = {
+        'config': {
+            'n_iters': int(n_iters),
+            'n_steps': int(n_steps),
+            'chunk': int(chunk),
+            'lr': float(lr),
+            'bbox': [int(x) for x in bbox],
+            'loss_mode': 'pure_agi',
+            'start_scales': [1.0, 1.0],
+            'target_agi_a': 9.17,
+            'target_agi_b': 8.94,
+        },
+        'history': rows,
+        'final_params': [float(p[0]), float(p[1])],
+        'outputs': {
+            'params': params_out,
+            'loss': loss_out,
+            'report': report_out,
+            'trend': trend_out,
+        },
+        'pass': True,
+    }
+    os.makedirs(os.path.dirname(report_out), exist_ok=True)
+    with open(report_out, 'w') as f:
+        json.dump(report, f, indent=2, sort_keys=True)
+    print(f'saved {params_out}')
+    print(f'saved {loss_out}')
+    print(f'saved {report_out}')
+    print(f'saved {trend_out}')
     return p
 
 

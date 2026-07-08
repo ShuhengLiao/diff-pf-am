@@ -175,6 +175,34 @@ def align_sim_boundary_np(boundary, bbox, mask_roi, flip_surface_up):
     return b * mask_roi.astype(onp.float32)
 
 
+def hard_boundary_metrics(hard_roi, real_roi, mask_roi):
+    hard = hard_roi > 0.5
+    real = real_roi > 0.5
+    valid = mask_roi > 0.5
+    tp = np.sum((hard & real & valid).astype(np.float32))
+    fp = np.sum((hard & (~real) & valid).astype(np.float32))
+    fn = np.sum(((~hard) & real & valid).astype(np.float32))
+    tn = np.sum(((~hard) & (~real) & valid).astype(np.float32))
+    precision = tp / np.maximum(tp + fp, 1.)
+    recall = tp / np.maximum(tp + fn, 1.)
+    f1 = 2. * precision * recall / np.maximum(precision + recall, 1e-12)
+    iou = tp / np.maximum(tp + fp + fn, 1.)
+    mse = np.sum(((hard.astype(np.float32) - real.astype(np.float32)) ** 2) * valid.astype(np.float32)) / np.maximum(
+        valid.astype(np.float32).sum(), 1.
+    )
+    return {
+        'hard_mse': mse,
+        'hard_iou': iou,
+        'hard_precision': precision,
+        'hard_recall': recall,
+        'hard_f1': f1,
+        'hard_tp': tp,
+        'hard_fp': fp,
+        'hard_fn': fn,
+        'hard_tn': tn,
+    }
+
+
 def line_extent_for_offset(height, width, direction, normal, offset):
     dr, dc = direction
     nr, nc = normal
@@ -443,12 +471,13 @@ def build_or_load_target(ns, real_roi, mask_roi, line_data, kernel, centers, con
     }
 
 
-def setup_model(ns, mask_roi, flip_surface_up, line_data, target_grouped, kernel, centers):
+def setup_model(ns, real_roi, mask_roi, flip_surface_up, line_data, target_grouped, kernel, centers):
     log(f'building Example 1 ST-CLD objective: n_steps={ns.n_steps} chunk={ns.chunk}')
     poly, centroids, y0, mask = G.build()
     get_T = G.make_get_T(centroids, *G.CASES[0])
     simulate = G.make_simulate(G.make_rhs(get_T), y0, ns.n_steps, ns.chunk)
     agi_loss_fn = G.make_agi_loss(mask)
+    real_j = np.asarray(real_roi, dtype=np.float32)
     mask_j = np.asarray(mask_roi, dtype=np.float32)
     target_j = np.asarray(target_grouped, dtype=np.float32)
 
@@ -500,6 +529,7 @@ def setup_model(ns, mask_roi, flip_surface_up, line_data, target_grouped, kernel
             'kappa_g_scale': p2[1],
             'b_roi': hard_roi,
             'soft_roi': soft_roi,
+            **hard_boundary_metrics(hard_roi, real_j, mask_j),
         }
 
     return objective_with_aux
@@ -516,6 +546,15 @@ def aux_to_row(iteration, loss, aux, grad_q, elapsed, label=None):
         'agi_b': finite_float(aux['agi_b']),
         'm_g_scale': finite_float(aux['m_g_scale']),
         'kappa_g_scale': finite_float(aux['kappa_g_scale']),
+        'hard_mse': finite_float(aux['hard_mse']),
+        'hard_iou': finite_float(aux['hard_iou']),
+        'hard_precision': finite_float(aux['hard_precision']),
+        'hard_recall': finite_float(aux['hard_recall']),
+        'hard_f1': finite_float(aux['hard_f1']),
+        'hard_tp': finite_float(aux['hard_tp']),
+        'hard_fp': finite_float(aux['hard_fp']),
+        'hard_fn': finite_float(aux['hard_fn']),
+        'hard_tn': finite_float(aux['hard_tn']),
         'q_sums': finite_list(aux['q_sums']),
         'target_sums': finite_list(aux['target_sums']),
         'grad_q_norm': float(onp.linalg.norm(onp.asarray(grad_q))) if grad_q is not None else None,
@@ -666,7 +705,7 @@ def save_alignment_png(path, real_roi, mask_roi, sim_roi, title_suffix=''):
     plt.close(fig)
 
 
-def save_trend_png(path, rows, target_grouped, q_initial, q_final):
+def save_trend_png(path, rows, real_roi, init_hard_roi, final_soft_roi, final_hard_roi):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -675,8 +714,10 @@ def save_trend_png(path, rows, target_grouped, q_initial, q_final):
     loss = onp.array([r['soft_cld_ce'] for r in rows], dtype=float)
     mg = onp.array([r['m_g_scale'] for r in rows], dtype=float)
     kg = onp.array([r['kappa_g_scale'] for r in rows], dtype=float)
-    agi = onp.array([r.get('agi_loss', onp.nan) for r in rows], dtype=float)
-    centers = onp.arange(1, target_grouped.shape[1] + 1)
+    agi_a = onp.array([r.get('agi_a', onp.nan) for r in rows], dtype=float)
+    agi_b = onp.array([r.get('agi_b', onp.nan) for r in rows], dtype=float)
+    f1 = onp.array([r.get('hard_f1', onp.nan) for r in rows], dtype=float)
+    iou = onp.array([r.get('hard_iou', onp.nan) for r in rows], dtype=float)
 
     fig, axes = plt.subplots(2, 4, figsize=(15, 7))
     axes[0, 0].plot(it, loss, marker='o')
@@ -684,30 +725,35 @@ def save_trend_png(path, rows, target_grouped, q_initial, q_final):
     axes[0, 0].set_xlabel('iteration')
     axes[0, 0].grid(alpha=0.25)
 
-    axes[0, 1].plot(it, mg, marker='o', label='m_g')
-    axes[0, 1].plot(it, kg, marker='o', label='kappa_g')
-    axes[0, 1].set_title('parameter scales')
+    axes[0, 1].plot(it, agi_a, marker='o', label='AGI_a')
+    axes[0, 1].plot(it, agi_b, marker='o', label='AGI_b')
+    axes[0, 1].axhline(9.17, color='tab:blue', ls='--', alpha=0.5)
+    axes[0, 1].axhline(8.94, color='tab:orange', ls='--', alpha=0.5)
+    axes[0, 1].set_title('AGI monitor')
     axes[0, 1].legend()
     axes[0, 1].grid(alpha=0.25)
 
-    for j in range(4):
-        ax = axes[(j + 2) // 4, (j + 2) % 4]
-        ax.plot(centers, target_grouped[j], 'k-', lw=2, label='target')
-        if q_initial is not None:
-            ax.plot(centers, q_initial[j], 'C0--', lw=1.5, label='initial')
-        if q_final is not None:
-            ax.plot(centers, q_final[j], 'C1-', lw=1.5, label='final')
-        ax.set_title(f'angle group {j}')
-        ax.set_xlabel('chord length (um)')
-        ax.grid(alpha=0.25)
-        if j == 0:
-            ax.legend(fontsize=8)
+    axes[0, 2].plot(it, mg, marker='o', label='m_g')
+    axes[0, 2].plot(it, kg, marker='o', label='kappa_g')
+    axes[0, 2].set_title('parameter scales')
+    axes[0, 2].legend()
+    axes[0, 2].grid(alpha=0.25)
 
-    axes[1, 2].plot(it, agi, marker='o', color='tab:red')
-    axes[1, 2].set_title('AGI monitor loss')
-    axes[1, 2].set_xlabel('iteration')
-    axes[1, 2].grid(alpha=0.25)
-    axes[1, 3].axis('off')
+    axes[0, 3].plot(it, f1, marker='o', label='F1')
+    axes[0, 3].plot(it, iou, marker='o', label='IoU')
+    axes[0, 3].set_title('hard-boundary metrics')
+    axes[0, 3].legend()
+    axes[0, 3].grid(alpha=0.25)
+
+    for ax, title, img in zip(
+        axes[1, :],
+        ['B_real_aligned', 'initial B_sim_hard_argmax', 'final B_sim_soft', 'final B_sim_hard_argmax'],
+        [real_roi, init_hard_roi, final_soft_roi, final_hard_roi],
+    ):
+        ax.imshow(img, origin='upper', cmap='gray', vmin=0., vmax=1.)
+        ax.set_title(title)
+        ax.set_xticks([])
+        ax.set_yticks([])
 
     fig.tight_layout()
     fig.savefig(path, dpi=140, bbox_inches='tight')
@@ -791,7 +837,7 @@ def run_target(ns):
     if sim_roi is None:
         log('cached initial soft boundary not found; simulating initial boundary for alignment')
         objective = setup_model(
-            ns, mask_roi, flip_surface_up, line_data, target['target_grouped'],
+            ns, real_roi, mask_roi, flip_surface_up, line_data, target['target_grouped'],
             *kernel_and_centers(ns.lmax_um, ns.sigma_um)
         )
         _, aux = objective(np.log(np.array([1.0, 1.0], dtype=np.float32)))
@@ -809,7 +855,7 @@ def run_preflight_command(ns):
     require_overwrite([ns.report_out, ns.alignment_out], ns.overwrite)
     ensure_parent_dirs([ns.report_out, ns.alignment_out])
     config, real_roi, mask_roi, flip_surface_up, line_data, kernel, centers, target = prepare(ns)
-    objective = setup_model(ns, mask_roi, flip_surface_up, line_data, target['target_grouped'], kernel, centers)
+    objective = setup_model(ns, real_roi, mask_roi, flip_surface_up, line_data, target['target_grouped'], kernel, centers)
     vg = jax.jit(jax.value_and_grad(objective, has_aux=True))
     q0 = np.log(np.array([1.0, 1.0], dtype=np.float32))
     preflight, aux, _ = run_preflight(vg, q0, target['target_grouped'], mask_roi)
@@ -829,7 +875,7 @@ def run_optimize_command(ns):
     require_overwrite(outputs, ns.overwrite)
     ensure_parent_dirs(outputs)
     config, real_roi, mask_roi, flip_surface_up, line_data, kernel, centers, target = prepare(ns)
-    objective = setup_model(ns, mask_roi, flip_surface_up, line_data, target['target_grouped'], kernel, centers)
+    objective = setup_model(ns, real_roi, mask_roi, flip_surface_up, line_data, target['target_grouped'], kernel, centers)
     vg = jax.jit(jax.value_and_grad(objective, has_aux=True))
     q0 = np.log(np.array([1.0, 1.0], dtype=np.float32))
     preflight, pre_aux, _ = run_preflight(vg, q0, target['target_grouped'], mask_roi)
@@ -850,9 +896,10 @@ def run_optimize_command(ns):
     save_trend_png(
         ns.trend_out,
         rows,
-        onp.asarray(target['target_grouped']),
-        onp.asarray(initial_aux['q_grouped']) if initial_aux is not None else onp.asarray(pre_aux['q_grouped']),
-        onp.asarray(final_aux['q_grouped']),
+        real_roi,
+        onp.asarray(initial_aux['b_roi']) if initial_aux is not None else onp.asarray(pre_aux['b_roi']),
+        onp.asarray(final_aux['soft_roi']),
+        onp.asarray(final_aux['b_roi']),
     )
     log(f'saved {ns.trend_out}')
     report = base_report(ns, config, real_roi, mask_roi, line_data, target['target_grouped'])
@@ -873,7 +920,7 @@ def run_diagnose_command(ns):
     require_overwrite(outputs, ns.overwrite)
     ensure_parent_dirs(outputs)
     config, real_roi, mask_roi, flip_surface_up, line_data, kernel, centers, target = prepare(ns)
-    objective = setup_model(ns, mask_roi, flip_surface_up, line_data, target['target_grouped'], kernel, centers)
+    objective = setup_model(ns, real_roi, mask_roi, flip_surface_up, line_data, target['target_grouped'], kernel, centers)
     eval_fn = jax.jit(objective)
     q_initial = np.log(np.array([1.0, 1.0], dtype=np.float32))
     m_cal, k_cal = G.load_calibrated()
@@ -891,6 +938,15 @@ def run_diagnose_command(ns):
         'agi_b': onp.nan,
         'm_g_scale': onp.nan,
         'kappa_g_scale': onp.nan,
+        'hard_mse': onp.nan,
+        'hard_iou': onp.nan,
+        'hard_precision': onp.nan,
+        'hard_recall': onp.nan,
+        'hard_f1': onp.nan,
+        'hard_tp': onp.nan,
+        'hard_fp': onp.nan,
+        'hard_fn': onp.nan,
+        'hard_tn': onp.nan,
     }
 
     loss_i, aux_i = eval_fn(q_initial)
@@ -905,9 +961,10 @@ def run_diagnose_command(ns):
     save_trend_png(
         ns.trend_out,
         rows,
-        onp.asarray(target['target_grouped']),
-        onp.asarray(aux_i['q_grouped']),
-        onp.asarray(aux_c['q_grouped']),
+        real_roi,
+        onp.asarray(aux_i['b_roi']),
+        onp.asarray(aux_c['soft_roi']),
+        onp.asarray(aux_c['b_roi']),
     )
     log(f'saved {ns.trend_out}')
     report = base_report(ns, config, real_roi, mask_roi, line_data, target['target_grouped'])

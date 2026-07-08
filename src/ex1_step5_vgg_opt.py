@@ -385,7 +385,7 @@ def save_outputs(ns, report, rows, eta_from_q, soft_boundary_from_eta, hard_boun
     etaf = eta_from_q(q_final)
     b0 = soft_boundary_from_eta(eta0)
     bf = soft_boundary_from_eta(etaf)
-    init_roi = onp.asarray(align_boundary(b0, 'linear'))
+    init_hard_roi = onp.asarray(align_boundary(hard_boundary_from_eta(eta0), 'nearest'))
     final_roi = onp.asarray(align_boundary(bf, 'linear'))
     final_hard_roi = onp.asarray(align_boundary(hard_boundary_from_eta(etaf), 'nearest'))
 
@@ -407,13 +407,13 @@ def save_outputs(ns, report, rows, eta_from_q, soft_boundary_from_eta, hard_boun
         ns.trend_out,
         rows,
         target['real_roi_np'],
-        init_roi,
+        init_hard_roi,
         final_roi,
         final_hard_roi,
     )
 
 
-def save_trend_png(path, rows, real_roi, init_roi, final_roi, final_hard_roi):
+def save_trend_png(path, rows, real_roi, init_hard_roi, final_roi, final_hard_roi):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -455,8 +455,8 @@ def save_trend_png(path, rows, real_roi, init_roi, final_roi, final_hard_roi):
 
     for ax, title, img in zip(
         axes[1, :],
-        ['B_real_aligned', 'initial B_sim_soft', 'final B_sim_soft', 'final B_sim_hard_argmax'],
-        [real_roi, init_roi, final_roi, final_hard_roi],
+        ['B_real_aligned', 'initial B_sim_hard_argmax', 'final B_sim_soft', 'final B_sim_hard_argmax'],
+        [real_roi, init_hard_roi, final_roi, final_hard_roi],
     ):
         ax.imshow(img, origin='upper', cmap='gray', vmin=0., vmax=1.)
         ax.set_title(title)
