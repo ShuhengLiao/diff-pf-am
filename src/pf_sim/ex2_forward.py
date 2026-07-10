@@ -5,6 +5,8 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 import argparse
 import json
 import time
+from types import SimpleNamespace
+
 import numpy as onp
 import jax
 import jax.numpy as np
@@ -13,13 +15,14 @@ import meshio
 from src.arguments import args
 from src.neper_mesh import neper_domain
 from src.pf_sim.allen_cahn import initialization, make_rhs as ac_make_rhs, make_get_T as ac_make_get_T
-from src.pf_sim.nucleation import apply_nucleation
+from src.pf_sim import core
 
 # ---- domain / process settings copied from src.ex2_design ----
 L, W, H = 0.6, 0.2, 0.1
 Nx, Ny, Nz = 300, 100, 50
 N_GRAINS = 12000
 NUM_ORIS = 20
+DEFAULT_NUM_ORIS = 20
 DT = 2e-7
 TOTAL_TIME = 7e-4
 T_OFF = 5e-4
@@ -44,19 +47,8 @@ SCALES = {
 # The local reference configuration uses this value in the same nucleation
 # formula. Its units are not self-consistent with the inherited dx**3 factor,
 # so it is treated as an effective site prefactor rather than atom density.
-N_ATOM_REFERENCE_EFFECTIVE_SITE_PREFACTOR = 1.25e12
-NUCLEATION_SOURCES = {
-    "sigma_p": "0.385 J/m2 from Yang/Wang/Yan 2021 npj Computational Materials PF model; "
-               "same value as c_pfor_am reference 0.385e-12 J/um2.",
-    "Qd": "140 kJ/mol from related PF nucleation parameter table for SS316L/nanoparticle model; "
-          "candidate value, not confirmed as IN718-specific.",
-    "theta": "4 deg from related PF nucleation parameter table; marked tunable in that source.",
-    "Lm": "1.7e9 J/m3 from IN718 latent heat 209 J/g and density 8.1 g/cm3 in Knapp et al. EBAM work; "
-          "alternate IN718 latent heat candidate: 227000 J/kg.",
-    "N_atom": "1.25e12 from local reference_codes/nc_params.yaml. That source labels N_atom as a "
-              "liquid-solid-interface quantity [number/m2], while this inherited formula multiplies dx^3; "
-              "use only as an empirical effective site prefactor, not a calibrated volume atom density.",
-}
+N_ATOM_REFERENCE_EFFECTIVE_SITE_PREFACTOR = core.N_ATOM_REFERENCE_EFFECTIVE_SITE_PREFACTOR
+NUCLEATION_SOURCES = core.NUCLEATION_SOURCES
 
 
 def set_params():
@@ -106,18 +98,7 @@ def make_rhs():
 
 
 def make_nucleation_args():
-    dx_m = min(L / Nx, W / Ny, H / Nz) * 1e-3
-    return {
-        "Tl": T_MELT,
-        "dt": DT,
-        "dx": dx_m,
-        "sigma_p": 0.385,
-        "Qd": 140e3,
-        "theta": 4.0,
-        "Lm": 1.7e9,
-        "N_atom": N_ATOM_REFERENCE_EFFECTIVE_SITE_PREFACTOR,
-        "max_undercooling": 37.0,
-    }
+    return core.make_nucleation_args(T_MELT, DT, (L / Nx, W / Ny, H / Nz))
 
 
 def build(scale):
@@ -128,6 +109,68 @@ def build(scale):
     centroids = onp.array(poly.mesh.cell_centers().points)
     y0 = initialization(poly)
     return poly, centroids, y0, make_rhs()
+
+
+def build_ex2_forward(scale="reduced", n_steps=None, chunk=None, regenerate=False,
+                      prepared=None, grid_shape=None, num_oris=None):
+    global Nx, Ny, Nz, N_GRAINS, NUM_ORIS
+    if grid_shape is None:
+        Nx, Ny, Nz, N_GRAINS = SCALES[scale]
+    else:
+        Nz, Ny, Nx = [int(v) for v in grid_shape]
+        N_GRAINS = int(Nx * Ny * Nz)
+    NUM_ORIS = DEFAULT_NUM_ORIS if num_oris is None else int(num_oris)
+    set_params()
+    n_steps = N_STEPS if n_steps is None else int(n_steps)
+    if prepared is None:
+        poly, centroids, y0 = core.build_mesh(
+            f"ex2_{scale}", N_GRAINS, L, W, H, Nx, Ny, Nz, seed=1, regenerate=regenerate,
+        )
+    else:
+        poly, centroids, y0 = core.build_mesh(
+            f"ex2_{scale}", N_GRAINS, L, W, H, Nx, Ny, Nz, prepared=prepared,
+        )
+    get_T_step = make_thermal(centroids, total_time=n_steps * DT)
+    rhs = make_rhs()
+
+    def rhs_with_T(eta, T, _inputs):
+        return rhs(eta, T)
+
+    simulate = core.make_differentiable_forward(y0, get_T_step, rhs_with_T, n_steps, DT, chunk)
+    nc_args = make_nucleation_args()
+
+    def run_nucleation(P_sched, seed=0, enable_nucleation=True):
+        return core.run_nucleation_forward(
+            y0,
+            get_T_step,
+            rhs_with_T,
+            np.asarray(P_sched),
+            n_steps,
+            DT,
+            nc_args,
+            NUM_ORIS,
+            (Nz, Ny, Nx),
+            seed=seed,
+            enable_nucleation=enable_nucleation,
+        )
+
+    return SimpleNamespace(
+        case="ex2",
+        scale=scale,
+        poly=poly,
+        centroids=centroids,
+        y0=y0,
+        simulate=simulate,
+        run_nucleation=run_nucleation,
+        get_T_step=get_T_step,
+        rhs_with_T=rhs_with_T,
+        nc_args=nc_args,
+        n_steps=n_steps,
+        dt=DT,
+        grid_shape=(Nz, Ny, Nx),
+        num_oris=NUM_ORIS,
+        spacing=(L / Nx, W / Ny, H / Nz),
+    )
 
 
 def _stat_summary(values):
@@ -212,112 +255,11 @@ def write_pvd(out_dir, entries):
 def run_forward(scale="reduced", seed=0, n_steps=None, save_vtu=False, vtu_every=1,
                 vtu_dir=None, include_eta_components=False, enable_nucleation=True, prepared=None):
     n_steps = N_STEPS if n_steps is None else int(n_steps)
-    if prepared is None:
-        poly, centroids, y0, rhs = build(scale)
-    else:
-        poly, centroids, y0, rhs = prepared
-    total_time = n_steps * DT
-    get_T_p = make_thermal(centroids, total_time=total_time)
+    forward = build_ex2_forward(scale, n_steps=n_steps, prepared=prepared)
+    poly, y0 = forward.poly, forward.y0
     t_grid = np.arange(n_steps + 1) * DT
     P_gt = P_ground_truth(t_grid)
-    nc_args = make_nucleation_args()
-    key0 = jax.random.PRNGKey(seed)
-    T_init = get_T_p(0, P_gt)[:, 0]
-    melted0 = T_init >= T_MELT
-    seed0 = np.zeros((y0.shape[0],), dtype=bool)
-    nucleus0 = np.zeros((y0.shape[0],), dtype=bool)
-    seed_step0 = -np.ones((y0.shape[0],), dtype=np.int32)
-    nucleus_step0 = -np.ones((y0.shape[0],), dtype=np.int32)
-
-    def advance(carry, step):
-        eta, T_prev, rng_key, melted_any, seed_any, nucleus_any, seed_step, nucleus_step = carry
-        T_crt = get_T_p(step + 1, P_gt)[:, 0]
-        eta_ac = eta + DT * rhs(eta, T_prev[:, None])
-        if enable_nucleation:
-            (eta_next, key_next, seed_mark, nucleus_mark, truncated_seed_mark, melted_next,
-             seed_next, nucleus_next, Pn, candidate_mark) = apply_nucleation(
-                eta_ac,
-                T_prev,
-                T_crt,
-                rng_key,
-                melted_any,
-                seed_any,
-                nucleus_any,
-                nc_args,
-                NUM_ORIS,
-                (Nz, Ny, Nx),
-            )
-        else:
-            eta_next = eta_ac
-            key_next = rng_key
-            seed_mark = np.zeros_like(seed_any)
-            nucleus_mark = np.zeros_like(nucleus_any)
-            truncated_seed_mark = np.zeros_like(seed_any)
-            melted_next = melted_any | (T_crt >= nc_args["Tl"])
-            seed_next = seed_any
-            nucleus_next = nucleus_any
-            Pn = np.zeros_like(T_crt)
-            candidate_mark = np.zeros_like(seed_any)
-        seed_step_next = np.where(seed_mark, step + 1, seed_step)
-        nucleus_step_next = np.where(nucleus_mark, step + 1, nucleus_step)
-        candidate_count = np.sum(candidate_mark.astype(np.float32))
-        seed_count = np.sum(seed_mark.astype(np.float32))
-        nucleus_count = np.sum(nucleus_mark.astype(np.float32))
-        truncated_seed_count = np.sum(truncated_seed_mark.astype(np.float32))
-        pn_candidate = np.where(candidate_mark, Pn, 0.0)
-        pn_mean = np.sum(pn_candidate) / np.maximum(candidate_count, 1.0)
-        pn_min = np.where(candidate_count > 0.0, np.min(np.where(candidate_mark, Pn, 1.0)), 0.0)
-        pn_max = np.where(candidate_count > 0.0, np.max(pn_candidate), 0.0)
-        stats = (candidate_count, seed_count, nucleus_count, truncated_seed_count, pn_min, pn_max, pn_mean)
-        return (
-            eta_next, T_crt, key_next, melted_next, seed_next, nucleus_next, seed_step_next, nucleus_step_next,
-        ), stats, (seed_mark, nucleus_mark)
-
-    def one(carry, step):
-        carry_next, stats, _ = advance(carry, step)
-        return carry_next, stats
-
-    def one_with_mark(carry, step):
-        carry_next, stats, marks = advance(carry, step)
-        return carry_next, (stats, marks)
-
-    def vtu_fields(eta, T, melted_any, seed_any, nucleus_any, seed_step, nucleus_step,
-                   seed_mark, nucleus_mark, seed_since_last_save, nucleus_since_last_save):
-        return {
-            "T": T,
-            "melted_any": melted_any,
-            "nucleated_any": seed_any,
-            "nucleated_step": seed_mark,
-            "nucleated_since_last_save": seed_since_last_save,
-            "nucleation_step": seed_step,
-            "nucleation_time_us": np.where(
-                seed_step >= 0,
-                seed_step.astype(np.float32) * (DT * 1e6),
-                -np.ones_like(T),
-            ),
-            "nucleus_any": nucleus_any,
-            "nucleus_since_last_save": nucleus_since_last_save,
-            "nucleus_step": nucleus_step,
-            "nucleus_time_us": np.where(
-                nucleus_step >= 0,
-                nucleus_step.astype(np.float32) * (DT * 1e6),
-                -np.ones_like(T),
-            ),
-            "eta_max": np.max(eta, axis=1),
-            "ori_ind": np.argmax(eta, axis=1).astype(np.int32),
-        }
-
-    step_jit = jax.jit(one_with_mark)
-    vtu_fields_jit = jax.jit(vtu_fields)
-
-    @jax.jit
-    def simulate():
-        return jax.lax.scan(
-            one,
-            (y0, T_init, key0, melted0, seed0, nucleus0, seed_step0, nucleus_step0),
-            np.arange(n_steps),
-        )
-
+    nc_args = forward.nc_args
     print(
         f"pf_sim ex2 forward: scale={scale} cells={y0.shape[0]} "
         f"({Nx}x{Ny}x{Nz}), steps={n_steps}, seed={seed}"
@@ -327,18 +269,40 @@ def run_forward(scale="reduced", seed=0, n_steps=None, save_vtu=False, vtu_every
     if save_vtu:
         if vtu_every <= 0:
             raise ValueError("--vtu-every must be positive")
-        out_dir = vtu_dir or f"data/vtu/pf_sim_ex2_nucleation_{scale}_seed{seed}_steps{n_steps}"
+        out_dir = vtu_dir or (
+            f"data/local_results/pf_sim/ex2_forward/vtk/"
+            f"pf_sim_ex2_nucleation_{scale}_seed{seed}_steps{n_steps}"
+        )
         points, hexes = structured_hex_mesh(Nx, Ny, Nz, L, W, H)
         colors = onp.asarray(poly.unique_oris_rgb[2])
         entries = []
         stats_lists = [[] for _ in range(7)]
-        carry = (y0, T_init, key0, melted0, seed0, nucleus0, seed_step0, nucleus_step0)
+        T_init = forward.get_T_step(0, P_gt)
+        carry = core.initial_nucleation_carry(y0, T_init, seed, nc_args["Tl"])
+        advance = core.make_nucleation_advance(
+            forward.get_T_step,
+            forward.rhs_with_T,
+            P_gt,
+            DT,
+            nc_args,
+            NUM_ORIS,
+            (Nz, Ny, Nx),
+            enable_nucleation,
+        )
+
+        def one_with_mark(carry, step):
+            carry_next, stats, marks = advance(carry, step)
+            return carry_next, (stats, marks)
+
+        step_jit = jax.jit(one_with_mark)
+        vtu_fields_jit = jax.jit(lambda *xs: core.vtu_fields(*xs, DT))
         interval_records = []
 
+        _, T0_init, _, melted0, seed0, nucleus0, seed_step0, nucleus_step0 = carry
         empty_seed = np.zeros_like(seed0)
         empty_nucleus = np.zeros_like(nucleus0)
         fields0 = vtu_fields_jit(
-            y0, T_init, melted0, seed0, nucleus0, seed_step0, nucleus_step0,
+            y0, T0_init, melted0, seed0, nucleus0, seed_step0, nucleus_step0,
             empty_seed, empty_nucleus, empty_seed, empty_nucleus,
         )
         entries.append(write_vtu(out_dir, 0, 0.0, points, hexes, fields0, colors,
@@ -401,8 +365,14 @@ def run_forward(scale="reduced", seed=0, n_steps=None, save_vtu=False, vtu_every
         pvd_path = write_pvd(out_dir, entries)
         stats = tuple(onp.asarray(x, dtype=onp.float32) for x in stats_lists)
     else:
-        (eta_f, _, _, melted_any, seed_any, nucleus_any, seed_step, nucleus_step), stats = simulate()
-        eta_f.block_until_ready()
+        result = forward.run_nucleation(P_gt, seed=seed, enable_nucleation=enable_nucleation)
+        eta_f = result.eta_final
+        melted_any = result.melted_any
+        seed_any = result.seed_any
+        nucleus_any = result.nucleus_any
+        seed_step = result.seed_step
+        nucleus_step = result.nucleus_step
+        stats = result.stats
         interval_records = []
     elapsed = time.time() - start
     print(
@@ -673,7 +643,7 @@ def main():
     parser.add_argument("--save-vtu", action="store_true", help="Write a VTU time series plus PVD index.")
     parser.add_argument("--vtu-every", type=int, default=1, help="Write one VTU every N steps when --save-vtu is set.")
     parser.add_argument("--vtu-dir", default=None, help="Optional output directory for VTU files.")
-    parser.add_argument("--out-dir", default=None,
+    parser.add_argument("--out-dir", default="data/local_results/pf_sim/ex2_forward",
                         help="Result root: writes figures/, reports/, and (unless --vtu-dir is set) vtu/ below it.")
     parser.add_argument("--compare-baseline", action="store_true",
                         help="Run an identical no-nucleation baseline and write comparison report/figure.")
@@ -684,8 +654,8 @@ def main():
     )
     ns = parser.parse_args()
     n_steps = N_STEPS if ns.n_steps is None else ns.n_steps
-    figure_dir = os.path.join(ns.out_dir, "figures") if ns.out_dir else "data/figures"
-    report_dir = os.path.join(ns.out_dir, "reports") if ns.out_dir else "data/figures"
+    figure_dir = os.path.join(ns.out_dir, "figures")
+    report_dir = os.path.join(ns.out_dir, "reports")
     vtu_dir = ns.vtu_dir
     if vtu_dir is None and ns.out_dir is not None and ns.save_vtu:
         vtu_dir = os.path.join(ns.out_dir, "vtu", "with_nucleation")
