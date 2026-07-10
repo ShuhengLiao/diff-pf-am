@@ -112,7 +112,8 @@ def build(scale):
 
 
 def build_ex2_forward(scale="reduced", n_steps=None, chunk=None, regenerate=False,
-                      prepared=None, grid_shape=None, num_oris=None):
+                      prepared=None, grid_shape=None, num_oris=None,
+                      diff_nucleation_seed=0, diff_nucleation_config=None):
     global Nx, Ny, Nz, N_GRAINS, NUM_ORIS
     if grid_shape is None:
         Nx, Ny, Nz, N_GRAINS = SCALES[scale]
@@ -138,6 +139,21 @@ def build_ex2_forward(scale="reduced", n_steps=None, chunk=None, regenerate=Fals
 
     simulate = core.make_differentiable_forward(y0, get_T_step, rhs_with_T, n_steps, DT, chunk)
     nc_args = make_nucleation_args()
+    simulate_diff_nucleation, diff_nucleation_noise, diff_nucleation_config = (
+        core.build_diff_nucleation_forward(
+            y0,
+            get_T_step,
+            rhs_with_T,
+            n_steps,
+            DT,
+            nc_args,
+            NUM_ORIS,
+            (Nz, Ny, Nx),
+            seed=diff_nucleation_seed,
+            chunk=chunk,
+            config=diff_nucleation_config,
+        )
+    )
 
     def run_nucleation(P_sched, seed=0, enable_nucleation=True):
         return core.run_nucleation_forward(
@@ -161,6 +177,9 @@ def build_ex2_forward(scale="reduced", n_steps=None, chunk=None, regenerate=Fals
         centroids=centroids,
         y0=y0,
         simulate=simulate,
+        simulate_diff_nucleation=simulate_diff_nucleation,
+        diff_nucleation_noise=diff_nucleation_noise,
+        diff_nucleation_config=diff_nucleation_config,
         run_nucleation=run_nucleation,
         get_T_step=get_T_step,
         rhs_with_T=rhs_with_T,

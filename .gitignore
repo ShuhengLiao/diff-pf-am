@@ -85,3 +85,5 @@ src/verify_gradient.py
 CLAUDE.md
 AGENTS.md
 *.md
+
+reference_codes

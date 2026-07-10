@@ -10,6 +10,11 @@ from src.arguments import args
 from src.checkpoint import remat_scan
 from src.neper_mesh import neper_domain
 from src.pf_sim.allen_cahn import initialization
+from src.pf_sim.diff_nucleation import (
+    DEFAULT_DIFF_NUCLEATION_CONFIG,
+    make_diff_nucleation_noise,
+    make_differentiable_nucleation_forward,
+)
 from src.pf_sim.nucleation import apply_nucleation
 
 
@@ -69,6 +74,39 @@ def make_differentiable_forward(y0, get_T_step, rhs_with_T, n_steps, dt, chunk=N
         return remat_scan(step, y0, int(n_steps), chunk)
 
     return simulate
+
+
+def build_diff_nucleation_forward(
+    y0,
+    get_T_step,
+    rhs_with_T,
+    n_steps,
+    dt,
+    nc_args,
+    num_oris,
+    grid_shape,
+    *,
+    seed=0,
+    chunk=None,
+    config=None,
+):
+    """Build a fixed-noise differentiable nucleation simulation."""
+    config = DEFAULT_DIFF_NUCLEATION_CONFIG if config is None else config
+    noise = make_diff_nucleation_noise(seed, y0, num_oris, config)
+    simulate = make_differentiable_nucleation_forward(
+        y0=y0,
+        get_T_step=get_T_step,
+        rhs_with_T=rhs_with_T,
+        n_steps=n_steps,
+        dt=dt,
+        nc_args=nc_args,
+        num_oris=num_oris,
+        grid_shape=grid_shape,
+        noise=noise,
+        chunk=chunk,
+        config=config,
+    )
+    return simulate, noise, config
 
 
 def make_nucleation_args(t_melt, dt, spacing_mm, overrides=None):
