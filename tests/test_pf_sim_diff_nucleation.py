@@ -9,6 +9,7 @@ from src.pf_sim.diff_nucleation import (
     DiffNucleationConfig,
     DiffNucleationNoise,
     apply_diff_nucleation,
+    compact_smoothstep,
     expand_soft_nuclei,
     initial_diff_nucleation_carry,
     make_diff_nucleation_noise,
@@ -80,6 +81,18 @@ class DifferentiableNucleationTest(unittest.TestCase):
             rtol=2e-6,
             atol=1e-10,
         )
+
+    def test_compact_smoothstep_has_exact_compact_support(self):
+        values = compact_smoothstep(jnp.asarray([-2.0, -1.0, 0.0, 1.0, 2.0]))
+        np.testing.assert_allclose(
+            np.asarray(values),
+            np.asarray([0.0, 0.0, 0.5, 1.0, 1.0]),
+            atol=1e-7,
+        )
+        gradient = jax.vmap(jax.grad(compact_smoothstep))(
+            jnp.asarray([-2.0, 0.0, 2.0])
+        )
+        np.testing.assert_allclose(np.asarray(gradient), [0.0, 0.75, 0.0], atol=1e-7)
 
     def test_full_soft_nucleus_uses_configured_strength(self):
         center = self.index(2, 2, 2)

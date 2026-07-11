@@ -18,7 +18,8 @@ class SoftNucleationConfig(NamedTuple):
     tau_cool: float = 1.0
     tau_window: float = 2.0
     tau_melt: float = 2.0
-    tau_hazard: float = 0.01
+    hazard_activation: str = "compact"
+    hazard_width: float = 0.02
     tau_priority: float = 0.1
     nucleus_strength: float = 5.0
     tau_phys: float = 1.0
@@ -69,7 +70,7 @@ def _validate_config(config):
         "tau_cool",
         "tau_window",
         "tau_melt",
-        "tau_hazard",
+        "hazard_width",
         "tau_priority",
         "nucleus_strength",
         "tau_phys",
@@ -82,6 +83,8 @@ def _validate_config(config):
             raise ValueError(f"{name} must be positive")
     if not 0.0 < float(config.eps_uniform) < 1.0:
         raise ValueError("eps_uniform must lie strictly between zero and one")
+    if config.hazard_activation not in ("compact", "sigmoid"):
+        raise ValueError("hazard_activation must be 'compact' or 'sigmoid'")
     return config
 
 
@@ -95,6 +98,18 @@ def smooth_min(values, upper, tau):
 
 def smooth_or(previous, current):
     return 1.0 - (1.0 - previous) * (1.0 - current)
+
+
+def compact_smoothstep(z):
+    z_clip = np.clip(z, -1.0, 1.0)
+    return 0.5 + 0.75 * z_clip - 0.25 * z_clip**3
+
+
+def hazard_activation(margin, config):
+    scaled_margin = margin / config.hazard_width
+    if config.hazard_activation == "sigmoid":
+        return jax.nn.sigmoid(scaled_margin)
+    return compact_smoothstep(scaled_margin)
 
 
 def _shift_no_wrap(values, offset, fill_value):
@@ -200,7 +215,7 @@ def initial_soft_nucleation_carry(
         raise ValueError("temperature, noise, and eta must have the same number of cells")
     zeros = np.zeros((cells,), dtype=y0.dtype)
     melted = jax.nn.sigmoid((T0 - nc_args["Tl"]) / config.tau_melt)
-    activation = jax.nn.sigmoid(-noise.event_threshold / config.tau_hazard)
+    activation = hazard_activation(-noise.event_threshold, config)
     return SoftNucleationCarry(y0, T0, zeros, activation, melted, zeros)
 
 
@@ -287,7 +302,7 @@ def apply_soft_nucleation(
     )
     hazard = carry.hazard + candidate * intensity
     threshold_margin = hazard - noise.event_threshold
-    activation = jax.nn.sigmoid(threshold_margin / config.tau_hazard)
+    activation = hazard_activation(threshold_margin, config)
     seed_event = activation - carry.activation_prev
     seed = allocate_soft_seeds(seed_event, noise.priority, grid_shape, config)
     nucleus, nucleus_orientation = expand_soft_nuclei(

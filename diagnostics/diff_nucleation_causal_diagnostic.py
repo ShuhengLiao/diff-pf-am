@@ -274,7 +274,7 @@ def analyze(forward, power, final_state, history, elapsed, seed):
         "n_steps": N_STEPS,
         "elapsed_seconds": elapsed,
         "config": {
-            name: float(value)
+            name: value if isinstance(value, str) else float(value)
             for name, value in zip(
                 DEFAULT_DIFF_NUCLEATION_CONFIG._fields,
                 DEFAULT_DIFF_NUCLEATION_CONFIG,
