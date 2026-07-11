@@ -6,8 +6,10 @@ import numpy as np
 
 from src.pf_sim.diff_nucleation import (
     DEFAULT_DIFF_NUCLEATION_CONFIG,
+    DiffNucleationConfig,
     DiffNucleationNoise,
     apply_diff_nucleation,
+    expand_soft_nuclei,
     initial_diff_nucleation_carry,
     make_diff_nucleation_noise,
     make_differentiable_nucleation_forward,
@@ -78,6 +80,21 @@ class DifferentiableNucleationTest(unittest.TestCase):
             rtol=2e-6,
             atol=1e-10,
         )
+
+    def test_full_soft_nucleus_uses_configured_strength(self):
+        center = self.index(2, 2, 2)
+        seed = jnp.zeros((self.cells,), dtype=self.y0.dtype).at[center].set(1.0)
+        config = DiffNucleationConfig(nucleus_strength=5.0)
+        nucleus, _ = expand_soft_nuclei(
+            seed,
+            jax.nn.one_hot(jnp.ones((self.cells,), dtype=jnp.int32), self.num_oris),
+            jnp.ones((self.cells,), dtype=self.y0.dtype),
+            jnp.zeros((self.cells,), dtype=self.y0.dtype),
+            self.shape,
+            config,
+        )
+        expected = 1.0 - np.exp(-config.nucleus_strength)
+        self.assertAlmostEqual(float(nucleus[center]), expected, places=6)
 
     def test_conflict_loser_is_consumed_and_does_not_retry(self):
         first = self.index(2, 2, 1)

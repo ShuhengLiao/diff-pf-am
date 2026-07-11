@@ -20,8 +20,9 @@ class DiffNucleationConfig(NamedTuple):
     tau_cool: float = 1.0
     tau_window: float = 2.0
     tau_melt: float = 2.0
-    tau_hazard: float = 0.1
+    tau_hazard: float = 0.01
     tau_priority: float = 0.1
+    nucleus_strength: float = 5.0
     tau_phys: float = 1.0
     tau_log_cap: float = 1.0
     max_log_events: float = 80.0
@@ -75,6 +76,7 @@ def _validate_config(config):
         "tau_melt",
         "tau_hazard",
         "tau_priority",
+        "nucleus_strength",
         "tau_phys",
         "tau_log_cap",
         "eps_probability",
@@ -311,7 +313,7 @@ def expand_soft_nuclei(
     contribution = contribution * eligible[..., None]
     contribution = np.reshape(contribution, (-1, num_oris))
     contribution_sum = np.sum(contribution, axis=1)
-    nucleus_soft = -np.expm1(-contribution_sum)
+    nucleus_soft = -np.expm1(-config.nucleus_strength * contribution_sum)
     orientation_soft = contribution / (contribution_sum[:, None] + config.eps_orientation)
     return nucleus_soft, orientation_soft
 
