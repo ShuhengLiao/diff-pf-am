@@ -11,6 +11,8 @@ The reproduction has two forward modes:
 ``paper_diff``
     An equivalent exponential clock in the hard forward, paired with a compact
     smooth hazard activation in the backward pass through an event-level ST map.
+``paper_soft``
+    The same smooth hazard activation in both the forward and backward passes.
 
 The model still uses the repository's multi-orientation Allen--Cahn state instead
 of Yang et al.'s separate liquid/solid order parameter.  Consequently ``q =
@@ -31,6 +33,7 @@ import jax.numpy as np
 import numpy as onp
 
 from src.checkpoint import remat_scan
+from src import allen_cahn as classic_allen_cahn
 from src.pf_sim import ex2_forward as ex2
 from src.pf_sim.nucleation import BOLTZMANN, GAS_CONST, PLANCK
 
@@ -292,8 +295,8 @@ def apply_yang2021_nucleation(
     rate_scale=None,
 ):
     """Apply one Yang-style single-cell nucleation update."""
-    if mode not in ("paper_hard", "paper_diff"):
-        raise ValueError("mode must be 'paper_hard' or 'paper_diff'")
+    if mode not in ("paper_hard", "paper_diff", "paper_soft"):
+        raise ValueError("mode must be 'paper_hard', 'paper_diff', or 'paper_soft'")
     T_crt = np.reshape(T_crt, (-1,))
     q = np.sum(eta_ac**2, axis=1)
     liquid = q <= config.liquid_q_max
@@ -349,7 +352,7 @@ def apply_yang2021_nucleation(
         hazard_hard = jax.lax.stop_gradient(
             hazard_hard_prev + candidate_hard.astype(eta_ac.dtype) * intensity_hard
         )
-        event_hard = (
+        event_hard_clock = (
             candidate_hard
             & (hazard_hard_prev < current_threshold)
             & (hazard_hard >= current_threshold)
@@ -369,9 +372,14 @@ def apply_yang2021_nucleation(
             activation_soft_prev,
         )
         event_soft = np.maximum(activation_soft - activation_soft_prev, 0.0)
-        event_st = event_soft + jax.lax.stop_gradient(
-            event_hard.astype(eta_ac.dtype) - event_soft
-        )
+        if mode == "paper_diff":
+            event_hard = event_hard_clock
+            event_st = event_soft + jax.lax.stop_gradient(
+                event_hard.astype(eta_ac.dtype) - event_soft
+            )
+        else:
+            event_hard = np.zeros_like(event_hard_clock)
+            event_st = event_soft
 
     orientation_onehot = jax.nn.one_hot(
         current_orientation, int(num_oris), dtype=eta_ac.dtype
@@ -923,11 +931,12 @@ def run_compare(ns):
     print(f"saved {report_path}")
 
 
-def _capture_ipf_stage(carry, interval_seed, step):
-    orientation_ids, event_count, interval_seed = jax.device_get((
+def _capture_ipf_stage(carry, interval_seed, melted_any, step):
+    orientation_ids, event_count, interval_seed, melted_any = jax.device_get((
         np.argmax(carry.eta, axis=1).astype(np.int32),
         carry.event_count,
         interval_seed,
+        melted_any,
     ))
     event_count = onp.asarray(event_count)
     seed_any = event_count > 0
@@ -937,6 +946,7 @@ def _capture_ipf_stage(carry, interval_seed, step):
         "seed_any": seed_any,
         "nucleus_any": seed_any,
         "interval_seed": onp.asarray(interval_seed),
+        "melted_any": onp.asarray(melted_any),
         "seed_count": int(seed_any.sum()),
         "total_seed_events": int(event_count.sum()),
         "nucleus_count": int(seed_any.sum()),
@@ -972,18 +982,24 @@ def run_yang2021_hard_ipf(stage_steps, seed, config):
     @jax.jit
     def step(carry_state, step_id):
         carry_next, diagnostics = advance(carry_state, step_id)
-        return carry_next, diagnostics.event_hard
+        return carry_next, (diagnostics.event_hard, diagnostics.liquid)
 
     interval_seed = np.zeros((y0.shape[0],), dtype=bool)
+    melted_any = np.zeros((y0.shape[0],), dtype=bool)
     records = []
     start = time.time()
     for step_id in range(n_steps):
-        carry, seed_step = step(carry, np.asarray(step_id, dtype=np.int32))
+        carry, (seed_step, liquid_step) = step(
+            carry, np.asarray(step_id, dtype=np.int32)
+        )
         interval_seed = interval_seed | seed_step
+        melted_any = melted_any | liquid_step
         step_number = step_id + 1
         if step_number in stage_steps:
             carry.eta.block_until_ready()
-            record = _capture_ipf_stage(carry, interval_seed, step_number)
+            record = _capture_ipf_stage(
+                carry, interval_seed, melted_any, step_number
+            )
             records.append(record)
             print(
                 f"stage step={step_number} t_us={step_number * ex2.DT * 1e6:.1f} "
@@ -997,6 +1013,170 @@ def run_yang2021_hard_ipf(stage_steps, seed, config):
     return poly, y0, grid_shape, records, time.time() - start
 
 
+def _render_yang2021_nucleation_sites(
+    records, grid_shape, out_path, title="Yang2021 paper-hard nucleation sites"
+):
+    """Render a Yang et al.-style composite adapted to this single-track model."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    nz, ny, nx = grid_shape
+    selected = (records[0], records[1], records[-1])
+    cyan = "#35e6ef"
+    purple = "#d400ff"
+    fig = plt.figure(figsize=(15.5, 11.0))
+    axes = onp.empty((3, 3), dtype=object)
+    for column, record in enumerate(selected):
+        melted = onp.asarray(record["melted_any"]).reshape(nz, ny, nx)
+        seeds = onp.asarray(record["seed_any"]).reshape(nz, ny, nx)
+        mz, my, mx = onp.nonzero(melted)
+        sz, sy, sx = onp.nonzero(seeds)
+        if mx.size > 18000:
+            keep = onp.linspace(0, mx.size - 1, 18000, dtype=onp.int64)
+            mz, my, mx = mz[keep], my[keep], mx[keep]
+
+        x_m = (mx + 0.5) * ex2.L / nx
+        y_m = (my + 0.5) * ex2.W / ny
+        z_m = (mz + 0.5) * ex2.H / nz
+        x_s = (sx + 0.5) * ex2.L / nx
+        y_s = (sy + 0.5) * ex2.W / ny
+        z_s = (sz + 0.5) * ex2.H / nz
+
+        ax = fig.add_subplot(3, 3, column + 1, projection="3d")
+        axes[0, column] = ax
+        ax.scatter(x_m, y_m, z_m, s=1.0, c=cyan, alpha=0.10, depthshade=False)
+        ax.scatter(x_s, y_s, z_s, s=5.0, c=purple, alpha=0.9, depthshade=False)
+        ax.set_xlim(0.0, ex2.L)
+        ax.set_ylim(0.0, ex2.W)
+        ax.set_zlim(0.0, ex2.H)
+        ax.set_box_aspect((ex2.L, ex2.W, 2.0 * ex2.H))
+        ax.view_init(elev=25, azim=-55)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_zticks([])
+        ax.set_title(
+            f"stage {column + 1}: step {record['step']}\n"
+            f"nuclei={record['seed_count']}",
+            fontsize=12,
+            fontweight="bold",
+        )
+
+        ax = fig.add_subplot(3, 3, 3 + column + 1)
+        axes[1, column] = ax
+        ax.imshow(
+            melted.any(axis=0),
+            origin="lower",
+            extent=(0.0, ex2.L, 0.0, ex2.W),
+            cmap=matplotlib.colors.ListedColormap(["white", cyan]),
+            interpolation="nearest",
+            aspect="equal",
+            alpha=0.75,
+            vmin=0,
+            vmax=1,
+        )
+        ax.scatter(x_s, y_s, s=5.0, c=purple, linewidths=0)
+        ax.set_xlabel("x (mm)")
+        ax.set_ylabel("y (mm)")
+        ax.set_title("top view (x-y)", fontsize=10)
+        ax.xaxis.label.set_size(9)
+        ax.yaxis.label.set_size(9)
+        ax.tick_params(labelsize=8)
+
+        ax = fig.add_subplot(3, 3, 6 + column + 1)
+        axes[2, column] = ax
+        ax.imshow(
+            melted.any(axis=1),
+            origin="lower",
+            extent=(0.0, ex2.L, 0.0, ex2.H),
+            cmap=matplotlib.colors.ListedColormap(["white", cyan]),
+            interpolation="nearest",
+            aspect="auto",
+            alpha=0.75,
+            vmin=0,
+            vmax=1,
+        )
+        ax.scatter(x_s, z_s, s=5.0, c=purple, linewidths=0)
+        ax.set_xlabel("x (mm)")
+        ax.set_ylabel("z (mm)")
+        ax.set_title("side view (x-z)", fontsize=10)
+        ax.xaxis.label.set_size(9)
+        ax.yaxis.label.set_size(9)
+        ax.tick_params(labelsize=8)
+
+    for y, label in zip(
+        (0.78, 0.50, 0.225),
+        ("3D view", "top projection", "side projection"),
+    ):
+        fig.text(
+            0.018,
+            y,
+            label,
+            rotation=90,
+            va="center",
+            ha="center",
+            fontsize=10,
+            fontweight="bold",
+        )
+    for x in (0.365, 0.675):
+        fig.add_artist(Line2D([x, x], [0.09, 0.91], transform=fig.transFigure,
+                              color="black", linestyle="--", linewidth=1.3))
+    for y in (0.37, 0.64):
+        fig.add_artist(Line2D([0.07, 0.96], [y, y], transform=fig.transFigure,
+                              color="#1848ff", linestyle="--", linewidth=1.3))
+    fig.suptitle(f"{title} along the simulated scan track", fontsize=16, y=0.98)
+    fig.text(
+        0.07,
+        0.012,
+        "Purple dots: nuclei. Cyan region: cells that entered the liquid state. "
+        "The repository model contains one scan track, so columns show temporal stages.",
+        fontsize=9,
+    )
+    fig.subplots_adjust(left=0.09, right=0.97, top=0.91, bottom=0.14,
+                        hspace=0.42, wspace=0.28)
+    fig.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _render_final_microstructure_ipf(
+    record, colors, grid_shape, out_path, title
+):
+    """Render the final IPF-z microstructure in longitudinal and transverse cuts."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    nz, ny, nx = grid_shape
+    ids = onp.asarray(record["orientation_ids"]).reshape(nz, ny, nx)
+    xmid = nx // 2
+    ycut = min(47, ny - 1)
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.8), constrained_layout=True)
+    axes[0].imshow(
+        colors[ids[:, ycut, :]], origin="lower", interpolation="nearest",
+        aspect="auto", extent=(0.0, ex2.L, 0.0, ex2.H),
+    )
+    axes[0].set_title(
+        f"longitudinal x-z section at y-index {ycut}\n"
+        f"y={(ycut + 0.5) * ex2.W / ny:.3f} mm"
+    )
+    axes[0].set_xlabel("x (mm)")
+    axes[0].set_ylabel("z (mm)")
+    axes[1].imshow(
+        colors[ids[:, :, xmid]], origin="lower", interpolation="nearest",
+        aspect="auto", extent=(0.0, ex2.W, 0.0, ex2.H),
+    )
+    axes[1].set_title(
+        f"transverse y-z section at x-index {xmid}\n"
+        f"x={(xmid + 0.5) * ex2.L / nx:.3f} mm"
+    )
+    axes[1].set_xlabel("y (mm)")
+    axes[1].set_ylabel("z (mm)")
+    fig.suptitle(f"{title}: final microstructure IPF-z", fontsize=14)
+    fig.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
 def render_yang2021_hard_ipf(
     poly, y0, grid_shape, records, elapsed, seed, config, out_dir, overwrite
 ):
@@ -1008,10 +1188,12 @@ def render_yang2021_hard_ipf(
     figure_dir.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
     paths = {
+        "final_microstructure": figure_dir / "pf_sim_ex2_final_microstructure_ipf.png",
         "xmid_interval": figure_dir / "pf_sim_ex2_yang2021_hard_ipf_xmid_interval_seed_yz_panel.png",
         "xmid_stage": figure_dir / "pf_sim_ex2_yang2021_hard_ipf_xmid_yz_stage_panel.png",
         "y47_interval": figure_dir / "pf_sim_ex2_yang2021_hard_ipf_y47_interval_seed_crop_panel.png",
         "y47_stage": figure_dir / "pf_sim_ex2_yang2021_hard_ipf_y47_stage_panel.png",
+        "yang2021_style": figure_dir / "pf_sim_ex2_yang2021_hard_nucleation_sites_yang2021_style.png",
     }
     report_path = report_dir / "pf_sim_ex2_yang2021_hard_ipf_report.json"
     if not overwrite:
@@ -1021,7 +1203,10 @@ def render_yang2021_hard_ipf(
 
     colors = onp.clip(onp.asarray(poly.unique_oris_rgb[2]), 0.0, 1.0)
     initial_ids = onp.asarray(np.argmax(y0, axis=1))
-    title = "Yang2021 paper_hard single-cell nucleation"
+    title = f"Yang2021 paper_hard nucleation, rate scale={config.rate_scale:g}"
+    _render_final_microstructure_ipf(
+        records[-1], colors, grid_shape, str(paths["final_microstructure"]), title
+    )
     _plot_interval_panel(
         records, initial_ids, colors, grid_shape, "xmid", str(paths["xmid_interval"]), title
     )
@@ -1033,6 +1218,9 @@ def render_yang2021_hard_ipf(
     )
     _plot_stage_panel(
         records, initial_ids, colors, grid_shape, "y47", str(paths["y47_stage"]), title
+    )
+    _render_yang2021_nucleation_sites(
+        records, grid_shape, str(paths["yang2021_style"]), title
     )
 
     report = {
@@ -1051,9 +1239,249 @@ def render_yang2021_hard_ipf(
     }
     with report_path.open("w", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)
-    print(f"saved four Yang2021 paper_hard IPF panels in {figure_dir}", flush=True)
+    print(
+        f"saved four Yang2021 paper_hard IPF panels and one Yang-style composite "
+        f"in {figure_dir}",
+        flush=True,
+    )
     print(f"saved report {report_path}", flush=True)
     return paths, report_path
+
+
+def _rate_scale_tag(rate_scale):
+    return f"{float(rate_scale):g}".replace(".", "p").replace("-", "m")
+
+
+def _capture_classic_stage(eta, melted_any, step):
+    orientation_ids, melted_any = jax.device_get((
+        np.argmax(eta, axis=1).astype(np.int32), melted_any,
+    ))
+    empty = onp.zeros((eta.shape[0],), dtype=bool)
+    return {
+        "step": int(step),
+        "orientation_ids": onp.asarray(orientation_ids),
+        "seed_any": empty,
+        "nucleus_any": empty,
+        "interval_seed": empty,
+        "melted_any": onp.asarray(melted_any),
+        "seed_count": 0,
+        "total_seed_events": 0,
+        "nucleus_count": 0,
+        "interval_seed_count": 0,
+        "secondary_nucleation_cells": 0,
+    }
+
+
+def _render_classic_baseline(
+    poly, grid_shape, records, elapsed, out_dir, overwrite
+):
+    figure_dir = out_dir / "figures"
+    report_dir = out_dir / "reports"
+    figure_dir.mkdir(parents=True, exist_ok=True)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    final_path = figure_dir / "pf_sim_ex2_final_microstructure_ipf.png"
+    yang_path = figure_dir / "pf_sim_ex2_no_nucleation_yang2021_style.png"
+    report_path = report_dir / "pf_sim_ex2_no_nucleation_report.json"
+    if not overwrite:
+        existing = [str(path) for path in (final_path, yang_path, report_path) if path.exists()]
+        if existing:
+            raise FileExistsError("refusing to overwrite: " + ", ".join(existing))
+
+    colors = onp.clip(onp.asarray(poly.unique_oris_rgb[2]), 0.0, 1.0)
+    title = "Classic Allen-Cahn (nucleation disabled)"
+    _render_final_microstructure_ipf(
+        records[-1], colors, grid_shape, str(final_path), title
+    )
+    _render_yang2021_nucleation_sites(
+        records, grid_shape, str(yang_path), title
+    )
+    report = {
+        "model": title,
+        "scale": "full",
+        "grid_shape": list(grid_shape),
+        "n_steps": int(records[-1]["step"]),
+        "elapsed_seconds": float(elapsed),
+        "nucleation_enabled": False,
+        "allen_cahn_source": "src/allen_cahn.py",
+        "stages": [
+            {key: value for key, value in record.items() if not isinstance(value, onp.ndarray)}
+            for record in records
+        ],
+        "figures": {
+            "final_microstructure": str(final_path),
+            "yang2021_style": str(yang_path),
+        },
+    }
+    with report_path.open("w", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2)
+    print(f"saved classic baseline figures in {figure_dir}", flush=True)
+    return {"final_microstructure": final_path, "yang2021_style": yang_path}, report_path
+
+
+def _render_rate_study_comparison(results, colors, grid_shape, out_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    nz, ny, nx = grid_shape
+    ycut = min(47, ny - 1)
+    fig, axes = plt.subplots(
+        1, len(results), figsize=(4.2 * len(results), 4.4), constrained_layout=True,
+        sharey=True,
+    )
+    for ax, (label, record) in zip(axes, results):
+        ids = onp.asarray(record["orientation_ids"]).reshape(nz, ny, nx)
+        ax.imshow(
+            colors[ids[:, ycut, :]], origin="lower", interpolation="nearest",
+            aspect="auto", extent=(0.0, ex2.L, 0.0, ex2.H),
+        )
+        ax.set_title(label)
+        ax.set_xlabel("x (mm)")
+    axes[0].set_ylabel("z (mm)")
+    fig.suptitle(
+        f"Final microstructure IPF-z comparison at y-index {ycut} "
+        f"(y={(ycut + 0.5) * ex2.W / ny:.3f} mm)",
+        fontsize=15,
+    )
+    fig.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
+def run_rate_study(ns):
+    """Compare four Yang2021 rates with an otherwise identical no-nucleation run."""
+    stage_steps = tuple(int(step) for step in ns.stage_steps)
+    if len(stage_steps) != 4 or sorted(stage_steps) != list(stage_steps):
+        raise ValueError("--stage-steps must contain four increasing steps")
+    n_steps = stage_steps[-1]
+    poly, _, y0, get_T_step, rhs_with_T, nc_args, grid_shape = _build_ex2(
+        "full", n_steps
+    )
+    power = ex2.P_ground_truth(np.arange(n_steps + 1) * ex2.DT)
+    base_config = DEFAULT_CONFIG._replace(
+        candidate_mode="adapted", hazard_width=ns.hazard_width,
+    )
+    @jax.jit
+    def nucleation_step(carry_state, step_id, rate_scale):
+        # Supply the rate dynamically so all four runs share one compiled step.
+        T_crt = get_T_step(step_id + 1, power)
+        eta_ac = carry_state.eta + ex2.DT * rhs_with_T(
+            carry_state.eta, carry_state.T_prev[:, None], power
+        )
+        carry_next, diagnostics = apply_yang2021_nucleation(
+            eta_ac, T_crt, carry_state, nc_args, y0.shape[1], grid_shape,
+            step_id + 1, "paper_hard", base_config, rate_scale,
+        )
+        return carry_next, (diagnostics.event_hard, diagnostics.liquid)
+
+    results = []
+    reports = {}
+    for rate_scale in ns.rate_scales:
+        carry = initial_yang2021_carry(
+            y0, get_T_step(0, power), seed=ns.seed, num_oris=y0.shape[1]
+        )
+        interval_seed = np.zeros((y0.shape[0],), dtype=bool)
+        melted_any = np.zeros((y0.shape[0],), dtype=bool)
+        records = []
+        start = time.time()
+        rate_value = np.asarray(rate_scale, dtype=y0.dtype)
+        for step_id in range(n_steps):
+            carry, (seed_step, liquid_step) = nucleation_step(
+                carry, np.asarray(step_id, dtype=np.int32), rate_value
+            )
+            interval_seed = interval_seed | seed_step
+            melted_any = melted_any | liquid_step
+            step_number = step_id + 1
+            if step_number in stage_steps:
+                carry.eta.block_until_ready()
+                records.append(
+                    _capture_ipf_stage(carry, interval_seed, melted_any, step_number)
+                )
+                print(
+                    f"rate_scale={rate_scale:g} step={step_number} "
+                    f"nuclei={records[-1]['seed_count']} "
+                    f"elapsed={time.time() - start:.1f}s",
+                    flush=True,
+                )
+                interval_seed = np.zeros_like(interval_seed)
+        elapsed = time.time() - start
+        group_dir = ns.out_dir / f"hard_ipf_rate_scale_{_rate_scale_tag(rate_scale)}"
+        config = base_config._replace(rate_scale=float(rate_scale))
+        _, report_path = render_yang2021_hard_ipf(
+            poly, y0, grid_shape, records, elapsed, ns.seed, config,
+            group_dir, ns.overwrite,
+        )
+        label = f"rate scale={rate_scale:g}"
+        results.append((label, records[-1]))
+        reports[label] = str(report_path)
+
+    eta = y0
+    T_prev = np.reshape(get_T_step(0, power), (-1,))
+    melted_any = np.zeros((y0.shape[0],), dtype=bool)
+    classic_records = []
+    classic_rhs = classic_allen_cahn.make_rhs(
+        (ex2.Nz, ex2.Ny, ex2.Nx, y0.shape[1]),
+        (ex2.L / ex2.Nx, ex2.W / ex2.Ny, ex2.H / ex2.Nz),
+        L0=ex2.L0,
+        Qg=ex2.QG,
+        gas_const=ex2.GAS,
+        T_melt=ex2.T_MELT,
+    )
+
+    @jax.jit
+    def classic_step(eta_state, T_state, step_id):
+        T_crt = np.reshape(get_T_step(step_id + 1, power), (-1,))
+        eta_next = eta_state + ex2.DT * classic_rhs(
+            eta_state, T_state[:, None], ex2.M_G, ex2.KAPPA_G
+        )
+        liquid = np.sum(eta_next**2, axis=1) <= base_config.liquid_q_max
+        return eta_next, T_crt, liquid
+
+    start = time.time()
+    for step_id in range(n_steps):
+        eta, T_prev, liquid_step = classic_step(
+            eta, T_prev, np.asarray(step_id, dtype=np.int32)
+        )
+        melted_any = melted_any | liquid_step
+        step_number = step_id + 1
+        if step_number in stage_steps:
+            eta.block_until_ready()
+            classic_records.append(
+                _capture_classic_stage(eta, melted_any, step_number)
+            )
+            print(
+                f"no_nucleation step={step_number} elapsed={time.time() - start:.1f}s",
+                flush=True,
+            )
+    elapsed = time.time() - start
+    _, report_path = _render_classic_baseline(
+        poly, grid_shape, classic_records, elapsed,
+        ns.out_dir / "no_nucleation", ns.overwrite,
+    )
+    results.append(("no nucleation", classic_records[-1]))
+    reports["no nucleation"] = str(report_path)
+
+    comparison_dir = ns.out_dir / "figures"
+    comparison_dir.mkdir(parents=True, exist_ok=True)
+    comparison_path = comparison_dir / "pf_sim_ex2_rate_scale_final_ipf_comparison.png"
+    study_report_path = ns.out_dir / "reports" / "pf_sim_ex2_rate_scale_study.json"
+    study_report_path.parent.mkdir(parents=True, exist_ok=True)
+    if not ns.overwrite:
+        existing = [str(path) for path in (comparison_path, study_report_path) if path.exists()]
+        if existing:
+            raise FileExistsError("refusing to overwrite: " + ", ".join(existing))
+    colors = onp.clip(onp.asarray(poly.unique_oris_rgb[2]), 0.0, 1.0)
+    _render_rate_study_comparison(results, colors, grid_shape, str(comparison_path))
+    study_report = {
+        "rate_scales": [float(value) for value in ns.rate_scales],
+        "includes_no_nucleation_baseline": True,
+        "seed": int(ns.seed),
+        "stage_steps": list(stage_steps),
+        "comparison_figure": str(comparison_path),
+        "group_reports": reports,
+    }
+    with study_report_path.open("w", encoding="utf-8") as stream:
+        json.dump(study_report, stream, indent=2)
+    print(f"saved five-way comparison {comparison_path}", flush=True)
 
 
 def run_ipf(ns):
@@ -1073,7 +1501,10 @@ def run_ipf(ns):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", choices=("preflight", "hard", "diff", "compare", "diagnose", "ipf")
+        "mode", choices=(
+            "preflight", "hard", "diff", "soft", "compare", "diagnose", "ipf",
+            "rate-study",
+        )
     )
     parser.add_argument("--scale", choices=tuple(ex2.SCALES), default="reduced")
     parser.add_argument("--n-steps", type=int, default=ex2.N_STEPS)
@@ -1081,6 +1512,9 @@ def parse_args():
     parser.add_argument("--candidate-mode", choices=("adapted", "strict"), default="adapted")
     parser.add_argument("--hazard-width", type=float, default=0.02)
     parser.add_argument("--rate-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--rate-scales", type=float, nargs=4, default=(1.0, 0.1, 0.01, 0.001)
+    )
     parser.add_argument(
         "--stage-steps", type=int, nargs=4, default=(500, 1500, 3000, ex2.N_STEPS)
     )
@@ -1102,8 +1536,12 @@ def main():
         run_mode(ns, "paper_hard")
     elif ns.mode == "diff":
         run_mode(ns, "paper_diff")
+    elif ns.mode == "soft":
+        run_mode(ns, "paper_soft")
     elif ns.mode == "ipf":
         run_ipf(ns)
+    elif ns.mode == "rate-study":
+        run_rate_study(ns)
     else:
         run_compare(ns)
 
