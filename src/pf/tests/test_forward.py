@@ -56,6 +56,9 @@ class ForwardTest(unittest.TestCase):
         initial = initialize_state(
             eta_solid, jnp.full((27,), 1800.0), jax.random.PRNGKey(4), config
         )
+        self.assertNotIn("seed_any", initial.hard._fields)
+        self.assertNotIn("truncated_seed_any", initial.hard._fields)
+        self.assertNotIn("liquid_occupancy", initial.soft._fields)
         threshold_initial = np.asarray(initial.hard.event_threshold)
         eta_liquid = jnp.zeros_like(eta_solid)
         liquid_state = initial._replace(eta=eta_liquid)
@@ -68,6 +71,7 @@ class ForwardTest(unittest.TestCase):
             rhs=lambda eta, temperature, parameters: jnp.zeros_like(eta),
         )
         self.assertTrue(np.all(np.asarray(diagnostics.new_episode)))
+        self.assertEqual(diagnostics.truncated_seed_hard.shape, (27,))
         self.assertFalse(np.array_equal(threshold_initial, np.asarray(next_state.hard.event_threshold)))
         same_state, diagnostics = phase_field_step(
             next_state,

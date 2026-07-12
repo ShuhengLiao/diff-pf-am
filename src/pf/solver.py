@@ -37,14 +37,11 @@ def initialize_state(initial_eta, initial_temperature, rng_key, config):
         priority=priority,
         hazard=zeros,
         melted_any=liquid_hard,
-        seed_any=false,
         nucleus_any=false,
-        truncated_seed_any=false,
     )
     soft = SoftNucleationState(
         hazard=zeros,
         activation_prev=hazard_activation(-threshold, config),
-        liquid_occupancy=liquid_soft,
         melted_occupancy=liquid_soft,
         nucleus_occupancy=zeros,
     )

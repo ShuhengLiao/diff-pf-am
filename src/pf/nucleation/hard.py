@@ -94,9 +94,7 @@ def step(
         priority=priority,
         hazard=hazard,
         melted_any=melted_any,
-        seed_any=state.seed_any | seed,
         nucleus_any=state.nucleus_any | nucleus,
-        truncated_seed_any=state.truncated_seed_any | truncated,
     )
     diagnostics = (candidate, proposed, seed, nucleus, truncated, seed_orientation)
     return jax.lax.stop_gradient(eta_hard), next_state, diagnostics

@@ -19,6 +19,7 @@ class NucleationDiagnostics(NamedTuple):
     seed_soft: jax.Array
     nucleus_hard: jax.Array
     nucleus_soft: jax.Array
+    truncated_seed_hard: jax.Array
 
 
 def straight_through(hard_value, soft_value):
@@ -80,5 +81,6 @@ def apply_nucleation_st(state, eta_ac, temperature, parameters, config, step):
         seed_soft=soft_diagnostics[1],
         nucleus_hard=hard_diagnostics[3],
         nucleus_soft=soft_diagnostics[2],
+        truncated_seed_hard=hard_diagnostics[4],
     )
     return straight_through(eta_hard, eta_soft), hard_state, soft_state, diagnostics

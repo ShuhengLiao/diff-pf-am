@@ -98,7 +98,6 @@ def step(
     next_state = SoftNucleationState(
         hazard=hazard,
         activation_prev=activation,
-        liquid_occupancy=liquid_occupancy,
         melted_occupancy=melted_occupancy,
         nucleus_occupancy=smooth_or(state.nucleus_occupancy, nucleus),
     )

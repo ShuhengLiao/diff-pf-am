@@ -39,7 +39,9 @@ class GradientTest(unittest.TestCase):
             return jnp.sum(state.eta * weights)
 
         power = jnp.asarray([100.0, 140.0, 180.0, 160.0, 120.0])
-        gradient = np.asarray(jax.grad(loss)(power))
+        loss_value, gradient = jax.value_and_grad(loss)(power)
+        gradient = np.asarray(gradient)
+        self.assertTrue(np.isfinite(float(loss_value)))
         self.assertTrue(np.all(np.isfinite(gradient)))
         self.assertTrue(np.any(gradient != 0.0))
 
