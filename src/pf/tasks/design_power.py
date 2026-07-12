@@ -18,7 +18,7 @@ from src.neper_mesh import neper_domain
 from src.pf.allen_cahn import initialization
 from src.pf.config import MaterialConfig, ModelConfig, ModelParameters
 from src.pf.solver import make_simulator
-from src.pf_sim.allen_cahn import make_get_T
+from src.allen_cahn import make_get_T
 
 
 L, W, H = 0.6, 0.2, 0.1

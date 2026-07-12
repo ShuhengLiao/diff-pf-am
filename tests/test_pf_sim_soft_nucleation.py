@@ -4,12 +4,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from src.pf_sim.diff_nucleation import (
+from src.legacy.pf_sim.diff_nucleation import (
     DiffNucleationNoise,
     apply_diff_nucleation,
     initial_diff_nucleation_carry,
 )
-from src.pf_sim.soft_nucleation import (
+from src.legacy.pf_sim.soft_nucleation import (
     SoftNucleationNoise,
     apply_soft_nucleation,
     initial_soft_nucleation_carry,

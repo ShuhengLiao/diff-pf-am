@@ -3,11 +3,11 @@ import unittest
 import jax.numpy as jnp
 import numpy as np
 
-from src.pf_sim.ex2_yang2021_diff_nucleation_kernel7 import (
+from src.legacy.pf_sim.ex2_yang2021_diff_nucleation_kernel7 import (
     expand_seed_kernel_offsets,
     suppress_overlapping_seeds_with_offsets,
 )
-from src.pf_sim.ex2_yang2021_diff_nucleation_shape_scan import (
+from src.legacy.pf_sim.ex2_yang2021_diff_nucleation_shape_scan import (
     CUBE27_CONFLICT_OFFSETS,
     CUBE27_OFFSETS,
     ROUND19_CONFLICT_OFFSETS,

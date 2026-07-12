@@ -1,0 +1,459 @@
+'''
+Example 1 -- Step 6: direct boundary BCE control optimization.
+
+This script bypasses SAM features and does not optimize AGI. The objective is
+masked binary cross entropy between the real binary boundary and the simulated
+soft boundary after the same surface-up, resize, ROI crop, and melt-mask
+alignment used by the SAM diagnostics.
+'''
+import argparse
+import json
+import os
+import time
+
+os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+
+import jax
+import jax.image
+import jax.numpy as np
+import numpy as onp
+import optax
+
+from src.reference_code.vgg_st import data_alignment as PRE
+from src.reference_code.vgg_st import soft_boundary as SB
+
+
+G = None
+DEFAULT_N_STEPS = 7500
+DEFAULT_BBOX = PRE.DEFAULT_BBOX
+OUT_PARAMS = 'data/numpy/boundary_bce_params.npy'
+OUT_LOSS = 'data/numpy/boundary_bce_loss.npy'
+OUT_REPORT = 'data/figures/boundary_bce_report.json'
+OUT_TREND = 'data/figures/boundary_bce_trend.png'
+PARAM_NAMES = ('m_g_scale', 'kappa_g_scale')
+
+
+def log(msg):
+    print(f'[ex1_step6_boundary_bce_opt] {msg}', flush=True)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description='Direct aligned-boundary BCE control optimization.')
+    p.add_argument('--n-iters', type=int, default=100)
+    p.add_argument('--n-steps', type=int, default=DEFAULT_N_STEPS)
+    p.add_argument('--chunk', type=int, default=75)
+    p.add_argument('--lr', type=float, default=2e-2)
+    p.add_argument('--eps', type=float, default=1e-6)
+    p.add_argument('--scale-min', type=float, default=0.05)
+    p.add_argument('--scale-max', type=float, default=20.0)
+    p.add_argument('--bbox', type=int, nargs=4, default=DEFAULT_BBOX)
+    p.add_argument('--params-out', default=OUT_PARAMS)
+    p.add_argument('--loss-out', default=OUT_LOSS)
+    p.add_argument('--report-out', default=OUT_REPORT)
+    p.add_argument('--trend-out', default=OUT_TREND)
+    p.add_argument('--overwrite', action='store_true')
+    p.add_argument('--preflight-only', action='store_true')
+    return p.parse_args()
+
+
+def require_overwrite(paths, overwrite):
+    existing = [p for p in paths if os.path.exists(p)]
+    if existing and not overwrite:
+        raise SystemExit(
+            'Output file(s) already exist; pass --overwrite to replace them:\n'
+            + '\n'.join(existing)
+        )
+
+
+def ensure_parent_dirs(paths):
+    for path in paths:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+
+
+def finite_list(xs):
+    return [float(x) if onp.isfinite(x) else None for x in xs]
+
+
+def load_aligned_target(bbox):
+    real_full, exp0, mask_roi, _ = PRE.load_real_and_mask(tuple(bbox))
+    r0, r1, c0, c1 = tuple(bbox)
+    real_roi = (real_full[r0:r1, c0:c1] > 0.5).astype(onp.float32)
+    mask_roi = mask_roi.astype(bool)
+    real_roi = real_roi * mask_roi.astype(onp.float32)
+    flip_surface_up = bool(onp.asarray(exp0)[0].sum() < onp.asarray(exp0)[-1].sum())
+    return {
+        'real_roi_np': real_roi,
+        'mask_roi_np': mask_roi,
+        'exp0_shape': list(onp.asarray(exp0).shape),
+        'flip_surface_up': flip_surface_up,
+        'bbox': tuple(bbox),
+    }
+
+
+def setup_model(n_steps, chunk, bbox, eps):
+    log(f'building Example 1 BCE objective: n_steps={n_steps} chunk={chunk}')
+    poly, centroids, y0, mask = G.build()
+    get_T = G.make_get_T(centroids, *G.CASES[0])
+    simulate = G.make_simulate(G.make_rhs(get_T), y0, n_steps, chunk)
+    agi_loss = G.make_agi_loss(mask)
+    target = load_aligned_target(bbox)
+    real_roi = np.asarray(target['real_roi_np'], dtype=np.float32)
+    mask_roi = np.asarray(target['mask_roi_np'])
+    mask_float = mask_roi.astype(np.float32)
+    valid_count = np.maximum(mask_float.sum(), 1.)
+    flip_surface_up = target['flip_surface_up']
+    r0, r1, c0, c1 = tuple(bbox)
+
+    def full_params_from_q(q):
+        p2 = np.exp(q)
+        return np.array([p2[0], p2[1], *G.THERMAL])
+
+    def eta_from_q(q):
+        return simulate(full_params_from_q(q))
+
+    def soft_boundary_from_eta(eta):
+        return SB.soft_boundary_from_eta(
+            eta,
+            beta=50.0,
+            mode='softmax',
+            x_slice=G.Nx // 2,
+            shape=(G.Nz, G.Ny, G.Nx, G.NUM_ORIS),
+        )
+
+    def hard_boundary_from_eta(eta):
+        return SB.hard_boundary_from_eta(
+            eta,
+            x_slice=G.Nx // 2,
+            shape=(G.Nz, G.Ny, G.Nx, G.NUM_ORIS),
+        )
+
+    def align_boundary(boundary, method):
+        b = boundary
+        if flip_surface_up:
+            b = np.flip(b, axis=0)
+        b = jax.image.resize(
+            b,
+            (PRE.SIM_TO_REAL_SIZE, PRE.SIM_TO_REAL_SIZE),
+            method=method,
+            antialias=False,
+        )
+        b = b[:PRE.REAL_SHAPE[0], :PRE.REAL_SHAPE[1]]
+        b = b[r0:r1, c0:c1]
+        return b * mask_float
+
+    def boundary_metrics(hard_roi):
+        hard = hard_roi > 0.5
+        real = real_roi > 0.5
+        valid = mask_roi
+        tp = np.sum((hard & real & valid).astype(np.float32))
+        fp = np.sum((hard & (~real) & valid).astype(np.float32))
+        fn = np.sum(((~hard) & real & valid).astype(np.float32))
+        tn = np.sum(((~hard) & (~real) & valid).astype(np.float32))
+        mse = np.sum(((hard.astype(np.float32) - real.astype(np.float32)) ** 2) * mask_float) / valid_count
+        precision = tp / np.maximum(tp + fp, 1.)
+        recall = tp / np.maximum(tp + fn, 1.)
+        f1 = 2. * precision * recall / np.maximum(precision + recall, 1e-12)
+        iou = tp / np.maximum(tp + fp + fn, 1.)
+        return {
+            'hard_mse': mse,
+            'hard_iou': iou,
+            'hard_precision': precision,
+            'hard_recall': recall,
+            'hard_f1': f1,
+            'hard_tp': tp,
+            'hard_fp': fp,
+            'hard_fn': fn,
+            'hard_tn': tn,
+        }
+
+    def objective_with_aux(q):
+        eta = eta_from_q(q)
+        b_soft = soft_boundary_from_eta(eta)
+        soft_roi = align_boundary(b_soft, 'linear')
+        clipped = np.clip(soft_roi, eps, 1. - eps)
+        bce_map = -(real_roi * np.log(clipped) + (1. - real_roi) * np.log(1. - clipped))
+        bce = np.sum(bce_map * mask_float) / valid_count
+
+        agi_val, (agi_b, agi_a) = agi_loss(eta)
+        hard_roi = align_boundary(hard_boundary_from_eta(eta), 'nearest')
+        metrics = boundary_metrics(hard_roi)
+        p2 = np.exp(q)
+        aux = {
+            'agi_loss': agi_val,
+            'agi_a': agi_a,
+            'agi_b': agi_b,
+            'soft_density': np.sum(soft_roi * mask_float) / valid_count,
+            'm_g_scale': p2[0],
+            'kappa_g_scale': p2[1],
+            **metrics,
+        }
+        return bce, aux
+
+    return objective_with_aux, eta_from_q, soft_boundary_from_eta, hard_boundary_from_eta, align_boundary, target
+
+
+def aux_to_row(iteration, loss, aux, grad_q, elapsed):
+    return {
+        'iter': int(iteration),
+        'bce_loss': float(loss),
+        'agi_loss': float(aux['agi_loss']),
+        'agi_a': float(aux['agi_a']),
+        'agi_b': float(aux['agi_b']),
+        'm_g_scale': float(aux['m_g_scale']),
+        'kappa_g_scale': float(aux['kappa_g_scale']),
+        'soft_density': float(aux['soft_density']),
+        'hard_mse': float(aux['hard_mse']),
+        'hard_iou': float(aux['hard_iou']),
+        'hard_precision': float(aux['hard_precision']),
+        'hard_recall': float(aux['hard_recall']),
+        'hard_f1': float(aux['hard_f1']),
+        'hard_tp': float(aux['hard_tp']),
+        'hard_fp': float(aux['hard_fp']),
+        'hard_fn': float(aux['hard_fn']),
+        'hard_tn': float(aux['hard_tn']),
+        'grad_q_norm': float(onp.linalg.norm(onp.asarray(grad_q))) if grad_q is not None else None,
+        'grad_q': finite_list(onp.asarray(grad_q)) if grad_q is not None else None,
+        'elapsed_s': float(elapsed),
+    }
+
+
+def scales_in_range(q, scale_min, scale_max):
+    p = onp.exp(onp.asarray(q, dtype=onp.float64))
+    return bool(onp.all(onp.isfinite(p)) and onp.all(p >= scale_min) and onp.all(p <= scale_max))
+
+
+def run_preflight(vg, q0, target):
+    log('preflight: compiling/running initial full-chain BCE value_and_grad at q=log([1,1])')
+    t0 = time.time()
+    (loss, aux), grad = vg(q0)
+    grad_np = onp.asarray(grad)
+    out = {
+        'pass': bool(
+            onp.isfinite(float(loss))
+            and onp.all(onp.isfinite(grad_np))
+            and float(onp.linalg.norm(grad_np)) > 0
+            and tuple(target['real_roi_np'].shape) == tuple(target['mask_roi_np'].shape)
+            and int(target['mask_roi_np'].sum()) > 0
+        ),
+        'loss0': float(loss),
+        'grad_q': finite_list(grad_np),
+        'grad_q_norm': float(onp.linalg.norm(grad_np)),
+        'aux0': {k: float(v) for k, v in aux.items()},
+        'real_roi_shape': list(target['real_roi_np'].shape),
+        'mask_valid_pixels': int(target['mask_roi_np'].sum()),
+        'elapsed_s': float(time.time() - t0),
+    }
+    log(f"preflight: loss={out['loss0']:.8g} grad_q={out['grad_q']} grad_norm={out['grad_q_norm']:.8g}")
+    log(f"preflight: roi_shape={out['real_roi_shape']} mask_valid_pixels={out['mask_valid_pixels']} pass={out['pass']}")
+    return out
+
+
+def run_optimization(vg, ns):
+    log(f'optimization: starting boundary-BCE Adam n_iters={ns.n_iters} lr={ns.lr}')
+    q = np.log(np.array([1.0, 1.0], dtype=np.float32))
+    opt = optax.adam(ns.lr)
+    opt_state = opt.init(q)
+    rows = []
+    stopped_reason = None
+    t0 = time.time()
+
+    for it in range(ns.n_iters):
+        (loss, aux), grad = vg(q)
+        loss_f = float(loss)
+        grad_np = onp.asarray(grad)
+        rows.append(aux_to_row(it, loss_f, aux, grad_np, time.time() - t0))
+        log(
+            f"iter {it:03d}: L_BCE={loss_f:.8g} "
+            f"m={float(aux['m_g_scale']):.6g} k={float(aux['kappa_g_scale']):.6g} "
+            f"AGI_a={float(aux['agi_a']):.6g} AGI_b={float(aux['agi_b']):.6g} "
+            f"F1={float(aux['hard_f1']):.6g} IoU={float(aux['hard_iou']):.6g} "
+            f"dens={float(aux['soft_density']):.6g} grad_norm={float(onp.linalg.norm(grad_np)):.6g}"
+        )
+
+        if not onp.isfinite(loss_f) or not onp.all(onp.isfinite(grad_np)):
+            stopped_reason = 'nonfinite loss or gradient'
+            log(f'optimization: stopping early: {stopped_reason}')
+            break
+        updates, opt_state = opt.update(grad, opt_state)
+        q = optax.apply_updates(q, updates)
+        if not scales_in_range(q, ns.scale_min, ns.scale_max):
+            stopped_reason = 'parameter scale outside safety range'
+            log(f'optimization: stopping early: {stopped_reason}; q={onp.asarray(q).tolist()}')
+            break
+
+    log('optimization: evaluating final state')
+    (loss, aux), _ = vg(q)
+    rows.append(aux_to_row(len(rows), float(loss), aux, None, time.time() - t0))
+    log(
+        f"final: L_BCE={float(loss):.8g} "
+        f"m={float(aux['m_g_scale']):.6g} k={float(aux['kappa_g_scale']):.6g} "
+        f"AGI_a={float(aux['agi_a']):.6g} AGI_b={float(aux['agi_b']):.6g} "
+        f"F1={float(aux['hard_f1']):.6g} IoU={float(aux['hard_iou']):.6g}"
+    )
+    return q, rows, stopped_reason
+
+
+def save_outputs(ns, report, rows, eta_from_q, soft_boundary_from_eta, hard_boundary_from_eta,
+                 align_boundary, target, q_final):
+    log('saving numpy outputs')
+    params = onp.array([[r['m_g_scale'], r['kappa_g_scale']] for r in rows], dtype=float)
+    losses = onp.array([r['bce_loss'] for r in rows], dtype=float)
+    onp.save(ns.params_out, params)
+    onp.save(ns.loss_out, losses)
+
+    q0 = np.log(np.array([1.0, 1.0], dtype=np.float32))
+    log('saving trend figure: evaluating initial/final boundaries')
+    eta0 = eta_from_q(q0)
+    etaf = eta_from_q(q_final)
+    init_hard_roi = onp.asarray(align_boundary(hard_boundary_from_eta(eta0), 'nearest'))
+    final_roi = onp.asarray(align_boundary(soft_boundary_from_eta(etaf), 'linear'))
+    final_hard_roi = onp.asarray(align_boundary(hard_boundary_from_eta(etaf), 'nearest'))
+
+    report = dict(report)
+    report['outputs'] = {
+        'params': ns.params_out,
+        'loss': ns.loss_out,
+        'report': ns.report_out,
+        'trend': ns.trend_out,
+    }
+    with open(ns.report_out, 'w') as f:
+        json.dump(report, f, indent=2, sort_keys=True)
+
+    save_trend_png(
+        ns.trend_out,
+        rows,
+        target['real_roi_np'],
+        init_hard_roi,
+        final_roi,
+        final_hard_roi,
+    )
+
+
+def save_trend_png(path, rows, real_roi, init_hard_roi, final_roi, final_hard_roi):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    it = onp.array([r['iter'] for r in rows], dtype=float)
+    bce = onp.array([r['bce_loss'] for r in rows], dtype=float)
+    agi_a = onp.array([r['agi_a'] for r in rows], dtype=float)
+    agi_b = onp.array([r['agi_b'] for r in rows], dtype=float)
+    mg = onp.array([r['m_g_scale'] for r in rows], dtype=float)
+    kg = onp.array([r['kappa_g_scale'] for r in rows], dtype=float)
+    f1 = onp.array([r['hard_f1'] for r in rows], dtype=float)
+    iou = onp.array([r['hard_iou'] for r in rows], dtype=float)
+
+    fig, axes = plt.subplots(2, 4, figsize=(15, 7))
+    axes[0, 0].plot(it, bce, marker='o')
+    axes[0, 0].set_title('masked BCE')
+    axes[0, 0].set_xlabel('iteration')
+    axes[0, 0].grid(alpha=0.25)
+
+    axes[0, 1].plot(it, agi_a, marker='o', label='AGI_a')
+    axes[0, 1].plot(it, agi_b, marker='o', label='AGI_b')
+    axes[0, 1].axhline(9.17, color='tab:blue', ls='--', alpha=0.5)
+    axes[0, 1].axhline(8.94, color='tab:orange', ls='--', alpha=0.5)
+    axes[0, 1].set_title('AGI monitor')
+    axes[0, 1].legend()
+    axes[0, 1].grid(alpha=0.25)
+
+    axes[0, 2].plot(it, mg, marker='o', label='m_g')
+    axes[0, 2].plot(it, kg, marker='o', label='kappa_g')
+    axes[0, 2].set_title('parameter scales')
+    axes[0, 2].legend()
+    axes[0, 2].grid(alpha=0.25)
+
+    axes[0, 3].plot(it, f1, marker='o', label='F1')
+    axes[0, 3].plot(it, iou, marker='o', label='IoU')
+    axes[0, 3].set_title('hard-boundary metrics')
+    axes[0, 3].legend()
+    axes[0, 3].grid(alpha=0.25)
+
+    for ax, title, img in zip(
+        axes[1, :],
+        ['B_real_aligned', 'initial B_sim_hard_argmax', 'final B_sim_soft', 'final B_sim_hard_argmax'],
+        [real_roi, init_hard_roi, final_roi, final_hard_roi],
+    ):
+        ax.imshow(img, origin='upper', cmap='gray', vmin=0., vmax=1.)
+        ax.set_title(title)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig.tight_layout()
+    fig.savefig(path, dpi=140, bbox_inches='tight')
+    plt.close(fig)
+
+
+def main():
+    global G
+    ns = parse_args()
+    from src.reference_code.vgg_st import phase_field_model as G_local
+    G = G_local
+
+    outputs = [ns.params_out, ns.loss_out, ns.report_out, ns.trend_out]
+    if not ns.preflight_only:
+        require_overwrite(outputs, ns.overwrite)
+        ensure_parent_dirs(outputs)
+
+    if ns.n_steps % ns.chunk != 0:
+        raise SystemExit(f'--n-steps {ns.n_steps} must be divisible by --chunk {ns.chunk}')
+
+    objective_with_aux, eta_from_q, soft_boundary_from_eta, hard_boundary_from_eta, align_boundary, target = setup_model(
+        ns.n_steps, ns.chunk, tuple(ns.bbox), ns.eps
+    )
+    vg = jax.jit(jax.value_and_grad(objective_with_aux, has_aux=True))
+    q0 = np.log(np.array([1.0, 1.0], dtype=np.float32))
+    preflight = run_preflight(vg, q0, target)
+
+    report = {
+        'config': {
+            'n_iters': ns.n_iters,
+            'n_steps': ns.n_steps,
+            'chunk': ns.chunk,
+            'lr': ns.lr,
+            'eps': ns.eps,
+            'scale_min': ns.scale_min,
+            'scale_max': ns.scale_max,
+            'bbox': list(ns.bbox),
+            'loss_mode': 'masked_binary_cross_entropy',
+            'start_scales': [1.0, 1.0],
+            'real_roi_shape': list(target['real_roi_np'].shape),
+            'mask_valid_pixels': int(target['mask_roi_np'].sum()),
+            'flip_surface_up': bool(target['flip_surface_up']),
+            'exp0_shape': target['exp0_shape'],
+        },
+        'preflight': preflight,
+    }
+
+    if ns.preflight_only:
+        if not preflight['pass']:
+            raise SystemExit(1)
+        return
+    if not preflight['pass']:
+        report['pass'] = False
+        report['stopped_reason'] = 'preflight failed'
+        ensure_parent_dirs(outputs)
+        rows = [aux_to_row(0, preflight['loss0'], preflight['aux0'], onp.array(preflight['grad_q']), preflight['elapsed_s'])]
+        save_outputs(ns, report, rows, eta_from_q, soft_boundary_from_eta, hard_boundary_from_eta,
+                     align_boundary, target, q0)
+        raise SystemExit(1)
+
+    q_final, rows, stopped_reason = run_optimization(vg, ns)
+    report['history'] = rows
+    report['stopped_reason'] = stopped_reason
+    report['pass'] = stopped_reason is None
+    save_outputs(ns, report, rows, eta_from_q, soft_boundary_from_eta, hard_boundary_from_eta,
+                 align_boundary, target, q_final)
+
+    print(f'saved {ns.params_out}')
+    print(f'saved {ns.loss_out}')
+    print(f'saved {ns.report_out}')
+    print(f'saved {ns.trend_out}')
+    if stopped_reason:
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()

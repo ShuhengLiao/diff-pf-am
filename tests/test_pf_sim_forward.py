@@ -5,9 +5,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from src.pf_sim.ex1_forward import THERMAL, build_ex1_forward
-from src.pf_sim.ex2_forward import DT as EX2_DT
-from src.pf_sim.ex2_forward import P_ground_truth, build_ex2_forward
+from src.legacy.pf_sim.ex1_forward import THERMAL, build_ex1_forward
+from src.legacy.pf_sim.ex2_forward import DT as EX2_DT
+from src.legacy.pf_sim.ex2_forward import P_ground_truth, build_ex2_forward
 
 
 def make_prepared(grid_shape=(2, 2, 2), num_oris=3):

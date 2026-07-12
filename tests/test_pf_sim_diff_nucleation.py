@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from src.pf_sim.diff_nucleation import (
+from src.legacy.pf_sim.diff_nucleation import (
     DEFAULT_DIFF_NUCLEATION_CONFIG,
     DiffNucleationConfig,
     DiffNucleationNoise,
@@ -16,7 +16,7 @@ from src.pf_sim.diff_nucleation import (
     make_differentiable_nucleation_forward,
     nucleation_probability,
 )
-from src.pf_sim.nucleation import nucleation_probability as legacy_nucleation_probability
+from src.legacy.pf_sim.nucleation import nucleation_probability as legacy_nucleation_probability
 
 
 class DifferentiableNucleationTest(unittest.TestCase):

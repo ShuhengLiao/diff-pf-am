@@ -3,7 +3,7 @@ import unittest
 import jax.numpy as jnp
 import numpy as np
 
-from src.pf_sim.nucleation import expand_seed_kernels, suppress_overlapping_seeds
+from src.legacy.pf_sim.nucleation import expand_seed_kernels, suppress_overlapping_seeds
 
 
 def flat_index(z, y, x, shape):

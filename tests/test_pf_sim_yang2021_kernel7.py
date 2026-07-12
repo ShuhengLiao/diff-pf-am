@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from src.pf_sim.ex2_yang2021_diff_nucleation_kernel7 import (
+from src.legacy.pf_sim.ex2_yang2021_diff_nucleation_kernel7 import (
     DEFAULT_CONFIG,
     apply_yang2021_kernel7_nucleation,
     hazard_activation,
