@@ -1,8 +1,5 @@
 """Differentiable phase-field solver with hard-forward nucleation."""
 
-from src.pf.config import ModelConfig, ModelParameters
-from src.pf.solver import initialize_state, make_simulator, phase_field_step
-
 __all__ = [
     "ModelConfig",
     "ModelParameters",
@@ -10,3 +7,15 @@ __all__ = [
     "make_simulator",
     "phase_field_step",
 ]
+
+
+def __getattr__(name):
+    if name in ("ModelConfig", "ModelParameters"):
+        from src.pf import config
+
+        return getattr(config, name)
+    if name in ("initialize_state", "make_simulator", "phase_field_step"):
+        from src.pf import solver
+
+        return getattr(solver, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

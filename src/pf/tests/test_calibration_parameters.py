@@ -1,0 +1,92 @@
+import unittest
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from src.pf.allen_cahn import make_allen_cahn_rhs
+from src.pf.calibration.vgg_soft_objective import (
+    BASE_PARAMETERS,
+    initial_q,
+    parameters_from_q,
+    project_q,
+    scales_from_q,
+)
+from src.pf.config import MaterialConfig, ModelConfig, NucleationConfig
+from src.pf.nucleation.common import nucleation_intensity
+
+
+class CalibrationParameterTest(unittest.TestCase):
+    def test_initial_mapping_uses_relative_scales(self):
+        parameters = parameters_from_q(initial_q())
+        self.assertAlmostEqual(float(parameters.m_g), BASE_PARAMETERS.m_g)
+        self.assertAlmostEqual(float(parameters.kappa_g), BASE_PARAMETERS.kappa_g)
+        self.assertAlmostEqual(float(parameters.rate_scale), 0.001)
+        np.testing.assert_allclose(np.asarray(scales_from_q(initial_q())), 1.0)
+
+    def test_projection_preserves_positive_bounded_scales(self):
+        q = project_q(jnp.asarray([-100.0, 0.0, 100.0]))
+        scales = np.asarray(scales_from_q(q))
+        np.testing.assert_allclose(scales, [0.05, 1.0, 20.0], rtol=1e-6)
+        parameters = parameters_from_q(q)
+        self.assertGreater(float(parameters.m_g), 0.0)
+        self.assertGreater(float(parameters.kappa_g), 0.0)
+        self.assertGreater(float(parameters.rate_scale), 0.0)
+
+    def test_material_parameter_gradient_matches_finite_difference_without_nucleation(self):
+        config = ModelConfig(
+            grid_shape=(2, 2, 2),
+            spacing=(2e-3, 2e-3, 2e-3),
+            dt=1e-7,
+            num_orientations=2,
+            material=MaterialConfig(melting_temperature=1533.0),
+            nucleation=NucleationConfig(),
+        )
+        eta = jnp.asarray(
+            [[0.2, 0.7], [0.4, 0.1], [0.8, 0.3], [0.6, 0.5],
+             [0.1, 0.9], [0.3, 0.2], [0.7, 0.4], [0.5, 0.8]],
+            dtype=jnp.float32,
+        )
+        temperature = jnp.full((8,), 1400.0)
+        rhs = make_allen_cahn_rhs(config)
+        weights = jnp.linspace(0.2, 1.0, 16).reshape(8, 2)
+
+        def loss(q):
+            parameters = parameters_from_q(q)
+            return jnp.sum(rhs(eta, temperature, parameters) * weights)
+
+        q = jnp.asarray([0.0, 0.0, 0.0])
+        gradient = np.asarray(jax.grad(loss)(q))
+        step = 1e-2
+        finite_difference = np.asarray([
+            (loss(q.at[index].add(step)) - loss(q.at[index].add(-step))) / (2.0 * step)
+            for index in (0, 1)
+        ])
+        self.assertTrue(np.all(np.isfinite(gradient[:2])))
+        np.testing.assert_allclose(gradient[:2], finite_difference, rtol=3e-2, atol=1e-8)
+
+    def test_rate_scale_surrogate_gradient_is_finite_and_nonzero(self):
+        config = ModelConfig(
+            grid_shape=(2, 2, 2),
+            spacing=(2e-3, 2e-3, 2e-3),
+            dt=2e-7,
+            num_orientations=2,
+            material=MaterialConfig(
+                gas_const=8.314,
+                melting_temperature=1533.0,
+            ),
+        )
+
+        def loss(q):
+            _, soft_intensity = nucleation_intensity(
+                jnp.full((8,), 1450.0), parameters_from_q(q), config
+            )
+            return jnp.sum(jnp.log1p(soft_intensity))
+
+        gradient = np.asarray(jax.grad(loss)(initial_q()))
+        self.assertTrue(np.isfinite(gradient[2]))
+        self.assertNotEqual(float(gradient[2]), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
