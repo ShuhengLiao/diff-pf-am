@@ -24,9 +24,7 @@ from src.checkpoint import remat_scan
 from src.pf_sim import ex2_forward as ex2
 from src.pf_sim.diff_nucleation import (
     DEFAULT_DIFF_NUCLEATION_CONFIG,
-    expand_soft_nuclei,
     smooth_or,
-    suppress_soft_seeds,
 )
 from src.pf_sim.ex2_yang2021_diff_nucleation_repro import (
     DEFAULT_CONFIG,
@@ -35,7 +33,7 @@ from src.pf_sim.ex2_yang2021_diff_nucleation_repro import (
     interface_gates,
     yang2021_nucleation_intensity,
 )
-from src.pf_sim.nucleation import expand_seed_kernels, suppress_overlapping_seeds
+from src.pf_sim.nucleation import CONFLICT_OFFSETS, KERNEL_OFFSETS
 
 
 DEFAULT_OUT_DIR = Path("data/local_results/yang2021_diff_nucleation_kernel7")
@@ -95,6 +93,110 @@ class Yang2021Kernel7Diagnostics(NamedTuple):
 
 def _soft_liquid(q, config=DEFAULT_CONFIG):
     return jax.nn.sigmoid((config.liquid_q_max - q) / config.tau_q)
+
+
+def _shift_no_wrap(values, offset, fill_value):
+    dz, dy, dx = offset
+    nz, ny, nx = values.shape[:3]
+    padding = ((2, 2), (2, 2), (2, 2)) + ((0, 0),) * (values.ndim - 3)
+    padded = np.pad(values, padding, constant_values=fill_value)
+    trailing = (slice(None),) * (values.ndim - 3)
+    return padded[
+        (slice(2 - dz, 2 - dz + nz),
+         slice(2 - dy, 2 - dy + ny),
+         slice(2 - dx, 2 - dx + nx)) + trailing
+    ]
+
+
+def suppress_overlapping_seeds_with_offsets(
+    proposed_seed_mark, priority, grid_shape, conflict_offsets
+):
+    proposed = np.reshape(proposed_seed_mark, grid_shape)
+    priority = np.reshape(priority, grid_shape)
+    linear_index = np.reshape(np.arange(proposed.size, dtype=np.int32), grid_shape)
+    active_priority = np.where(proposed, priority, -np.inf)
+    active_index = np.where(proposed, linear_index, -np.ones_like(linear_index))
+    survives = proposed
+    for offset in conflict_offsets:
+        other_priority = _shift_no_wrap(active_priority, offset, -np.inf)
+        other_index = _shift_no_wrap(active_index, offset, -1)
+        wins_tie = (priority == other_priority) & (linear_index >= other_index)
+        survives = survives & ((priority > other_priority) | wins_tie)
+    return np.reshape(survives, (-1,))
+
+
+def expand_seed_kernel_offsets(
+    eta, seed_mark, seed_oris, melted_any, nucleus_any, grid_shape, kernel_offsets
+):
+    seed_grid = np.reshape(seed_mark, grid_shape)
+    ori_grid = np.reshape(seed_oris, grid_shape)
+    eligible_grid = np.reshape(melted_any & (~nucleus_any), grid_shape)
+    current_ori_grid = np.reshape(np.argmax(eta, axis=1), grid_shape)
+    kernel_grid = np.zeros(grid_shape, dtype=bool)
+    assigned_ori_grid = current_ori_grid
+    kernel_size_at_seed = np.zeros(grid_shape, dtype=np.int32)
+    for offset in kernel_offsets:
+        shifted_seed = _shift_no_wrap(seed_grid, offset, False)
+        shifted_ori = _shift_no_wrap(ori_grid, offset, 0)
+        assigned_here = shifted_seed & eligible_grid
+        kernel_grid = kernel_grid | assigned_here
+        assigned_ori_grid = np.where(assigned_here, shifted_ori, assigned_ori_grid)
+        kernel_size_at_seed = kernel_size_at_seed + _shift_no_wrap(
+            assigned_here.astype(np.int32),
+            tuple(-component for component in offset),
+            0,
+        )
+    truncated_seed = seed_grid & (kernel_size_at_seed < len(kernel_offsets))
+    kernel_mark = np.reshape(kernel_grid, (-1,))
+    eta_kernel = jax.nn.one_hot(
+        np.reshape(assigned_ori_grid, (-1)), eta.shape[1], dtype=eta.dtype
+    )
+    eta_next = np.where(kernel_mark[:, None], eta_kernel, eta)
+    return eta_next, kernel_mark, np.reshape(truncated_seed, (-1,))
+
+
+def suppress_soft_seeds_with_offsets(
+    seed_event_soft, priority, grid_shape, conflict_offsets, kernel_config
+):
+    event_grid = np.reshape(seed_event_soft, grid_shape)
+    priority_grid = np.reshape(priority, grid_shape)
+    score_grid = event_grid * np.exp(priority_grid / kernel_config.tau_priority)
+    score_sum = np.zeros(grid_shape, dtype=score_grid.dtype)
+    for offset in conflict_offsets:
+        score_sum = score_sum + _shift_no_wrap(score_grid, offset, 0.0)
+    keep_weight = score_grid / (score_sum + kernel_config.eps_probability)
+    return np.reshape(event_grid * keep_weight, (-1,))
+
+
+def expand_soft_nucleus_offsets(
+    seed_soft,
+    orientation_onehot,
+    melted_soft,
+    nucleus_occupancy_soft,
+    grid_shape,
+    kernel_offsets,
+    kernel_config,
+):
+    num_oris = orientation_onehot.shape[1]
+    seed_oriented = np.reshape(
+        seed_soft[:, None] * orientation_onehot,
+        tuple(grid_shape) + (num_oris,),
+    )
+    contribution = np.zeros_like(seed_oriented)
+    for offset in kernel_offsets:
+        contribution = contribution + _shift_no_wrap(seed_oriented, offset, 0.0)
+    eligible = np.reshape(
+        melted_soft * (1.0 - nucleus_occupancy_soft), tuple(grid_shape)
+    )
+    contribution = np.reshape(
+        contribution * eligible[..., None], (-1, num_oris)
+    )
+    contribution_sum = np.sum(contribution, axis=1)
+    nucleus_soft = -np.expm1(-kernel_config.nucleus_strength * contribution_sum)
+    orientation_soft = contribution / (
+        contribution_sum[:, None] + kernel_config.eps_orientation
+    )
+    return nucleus_soft, orientation_soft
 
 
 def initial_yang2021_kernel7_carry(
@@ -170,6 +272,8 @@ def apply_yang2021_kernel7_nucleation(
     config=DEFAULT_CONFIG,
     kernel_config=DEFAULT_DIFF_NUCLEATION_CONFIG,
     rate_scale=None,
+    kernel_offsets=KERNEL_OFFSETS,
+    conflict_offsets=CONFLICT_OFFSETS,
 ):
     """Apply one hard-forward, soft-backward Yang2021 7-cell update."""
     T_crt = np.reshape(T_crt, (-1,))
@@ -242,8 +346,8 @@ def apply_yang2021_kernel7_nucleation(
         & (hazard_hard_prev < current_threshold)
         & (hazard_hard >= current_threshold)
     )
-    seed_hard = suppress_overlapping_seeds(
-        proposed_seed_hard, current_priority, grid_shape
+    seed_hard = suppress_overlapping_seeds_with_offsets(
+        proposed_seed_hard, current_priority, grid_shape, conflict_offsets
     )
 
     hazard_soft = hazard_soft_prev + candidate_soft * intensity_soft
@@ -254,17 +358,22 @@ def apply_yang2021_kernel7_nucleation(
         episode_ready, activation_soft_raw, activation_soft_prev
     )
     seed_event_soft = np.maximum(activation_soft - activation_soft_prev, 0.0)
-    seed_soft = suppress_soft_seeds(
-        seed_event_soft, current_priority, grid_shape, kernel_config
+    seed_soft = suppress_soft_seeds_with_offsets(
+        seed_event_soft,
+        current_priority,
+        grid_shape,
+        conflict_offsets,
+        kernel_config,
     )
 
-    eta_hard, nucleus_hard, truncated_seed_hard = expand_seed_kernels(
+    eta_hard, nucleus_hard, truncated_seed_hard = expand_seed_kernel_offsets(
         eta_ac,
         seed_hard,
         seed_orientation,
         melted_any_hard,
         carry.nucleus_any_hard,
         grid_shape,
+        kernel_offsets,
     )
     eta_hard = jax.lax.stop_gradient(eta_hard)
     nucleus_any_hard = carry.nucleus_any_hard | nucleus_hard
@@ -273,12 +382,13 @@ def apply_yang2021_kernel7_nucleation(
         carry.truncated_seed_any_hard | truncated_seed_hard
     )
 
-    nucleus_soft, orientation_soft = expand_soft_nuclei(
+    nucleus_soft, orientation_soft = expand_soft_nucleus_offsets(
         seed_soft,
         orientation_onehot,
         melted_occupancy_soft,
         carry.nucleus_occupancy_soft,
         grid_shape,
+        kernel_offsets,
         kernel_config,
     )
     eta_soft = (
@@ -364,6 +474,8 @@ def make_yang2021_kernel7_advance(
     config=DEFAULT_CONFIG,
     kernel_config=DEFAULT_DIFF_NUCLEATION_CONFIG,
     rate_scale=None,
+    kernel_offsets=KERNEL_OFFSETS,
+    conflict_offsets=CONFLICT_OFFSETS,
 ):
     def advance(carry, step_id):
         T_crt = get_T_step(step_id + 1, inputs)
@@ -381,6 +493,8 @@ def make_yang2021_kernel7_advance(
             config,
             kernel_config,
             rate_scale,
+            kernel_offsets,
+            conflict_offsets,
         )
 
     return advance
@@ -407,6 +521,8 @@ def make_yang2021_kernel7_forward(
     config=DEFAULT_CONFIG,
     kernel_config=DEFAULT_DIFF_NUCLEATION_CONFIG,
     seed=0,
+    kernel_offsets=KERNEL_OFFSETS,
+    conflict_offsets=CONFLICT_OFFSETS,
 ):
     """Build ``simulate(inputs) -> eta_final`` with hard values and soft gradients."""
     n_steps = int(n_steps)
@@ -431,6 +547,8 @@ def make_yang2021_kernel7_forward(
             config,
             kernel_config,
             config.rate_scale,
+            kernel_offsets,
+            conflict_offsets,
         )
 
         def step(carry, step_id):
@@ -509,7 +627,9 @@ def _scatter_projection(ax, mask, horizontal_size, vertical_size, **kwargs):
     )
 
 
-def _render_yang2021_kernel7_sites(records, grid_shape, out_path):
+def _render_yang2021_kernel7_sites(
+    records, grid_shape, out_path, kernel_name="7-cell cross"
+):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -596,7 +716,7 @@ def _render_yang2021_kernel7_sites(records, grid_shape, out_path):
         ax.set_ylabel("z (mm)")
 
     fig.suptitle(
-        "Yang2021 7-cell nucleation: cyan=ever liquid, "
+        f"Yang2021 {kernel_name} nucleation: cyan=ever liquid, "
         "magenta=assigned nucleus cells, black=seed centers",
         fontsize=14,
     )
@@ -660,13 +780,13 @@ def _default_stage_steps(n_steps):
     )
 
 
-def _reserve_outputs(out_dir, overwrite):
+def _reserve_outputs(out_dir, overwrite, output_prefix="yang2021_kernel7"):
     paths = {
-        "report": out_dir / "reports" / "yang2021_kernel7_report.json",
-        "numpy": out_dir / "numpy" / "yang2021_kernel7_forward.npz",
-        "final_ipf": out_dir / "figures" / "yang2021_kernel7_final_ipf.png",
+        "report": out_dir / "reports" / f"{output_prefix}_report.json",
+        "numpy": out_dir / "numpy" / f"{output_prefix}_forward.npz",
+        "final_ipf": out_dir / "figures" / f"{output_prefix}_final_ipf.png",
         "yang2021_style": (
-            out_dir / "figures" / "yang2021_kernel7_nucleation_sites_yang2021_style.png"
+            out_dir / "figures" / f"{output_prefix}_nucleation_sites_yang2021_style.png"
         ),
     }
     if not overwrite:
@@ -686,6 +806,10 @@ def run_forward(
     stage_steps=None,
     out_dir=DEFAULT_OUT_DIR,
     overwrite=False,
+    kernel_offsets=KERNEL_OFFSETS,
+    conflict_offsets=CONFLICT_OFFSETS,
+    kernel_name="7-cell cross",
+    output_prefix="yang2021_kernel7",
 ):
     """Run one forward simulation and save numerical and visual diagnostics."""
     n_steps = int(n_steps)
@@ -699,7 +823,7 @@ def run_forward(
     if stage_steps[-1] != n_steps:
         raise ValueError("the last stage step must equal n_steps")
     out_dir = Path(out_dir)
-    paths = _reserve_outputs(out_dir, overwrite)
+    paths = _reserve_outputs(out_dir, overwrite, output_prefix)
 
     poly, _, y0, get_T_step, rhs_with_T, nc_args, grid_shape = _build_ex2(
         scale, n_steps
@@ -723,6 +847,8 @@ def run_forward(
         config,
         kernel_config,
         rate_scale,
+        kernel_offsets,
+        conflict_offsets,
     )
 
     @jax.jit
@@ -741,7 +867,7 @@ def run_forward(
     statistics = []
     start = time.time()
     print(
-        f"Yang2021 kernel7 hard-forward/soft-backward: scale={scale} "
+        f"Yang2021 {kernel_name} hard-forward/soft-backward: scale={scale} "
         f"grid={grid_shape} cells={y0.shape[0]} steps={n_steps} "
         f"seed={seed} rate_scale={rate_scale}",
         flush=True,
@@ -825,10 +951,10 @@ def run_forward(
         colors,
         grid_shape,
         str(paths["final_ipf"]),
-        f"Yang2021 7-cell ST, rate scale={rate_scale:g}",
+        f"Yang2021 {kernel_name} ST, rate scale={rate_scale:g}",
     )
     _render_yang2021_kernel7_sites(
-        records, grid_shape, str(paths["yang2021_style"])
+        records, grid_shape, str(paths["yang2021_style"]), kernel_name
     )
 
     stat_names = (
@@ -844,7 +970,7 @@ def run_forward(
         "new_episode",
     )
     report = {
-        "model": "Yang2021 7-cell hard-forward/soft-backward nucleation",
+        "model": f"Yang2021 {kernel_name} hard-forward/soft-backward nucleation",
         "scale": scale,
         "grid_shape": list(grid_shape),
         "n_steps": n_steps,
@@ -852,7 +978,9 @@ def run_forward(
         "rate_scale": float(rate_scale),
         "config": config._asdict(),
         "kernel_config": kernel_config._asdict(),
-        "kernel": "center plus six face neighbours",
+        "kernel": kernel_name,
+        "kernel_cell_count": len(kernel_offsets),
+        "kernel_offsets": [list(offset) for offset in kernel_offsets],
         "kernel_eligibility": "ever-liquid and not previously occupied",
         "elapsed_seconds": float(elapsed),
         "totals": {
