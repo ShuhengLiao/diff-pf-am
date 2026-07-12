@@ -2,8 +2,12 @@
 import jax
 import jax.numpy as np
 
-from src.pf.anisotropy import build_anisotropy_coefficients
+from src.pf.anisotropy import (
+    anisotropy_shape_factors,
+    normalized_anisotropy_coefficients,
+)
 from src.pf.config import ModelConfig, ModelParameters
+from src.pf.orientations import build_orientation_bank
 
 
 def make_allen_cahn_rhs(config: ModelConfig, dtype=np.float32):
@@ -11,9 +15,11 @@ def make_allen_cahn_rhs(config: ModelConfig, dtype=np.float32):
     num_orientations = config.num_orientations
     hx, hy, hz = config.spacing
     material = config.material
-    anisotropy = build_anisotropy_coefficients(
-        num_orientations, config.anisotropy_epsilon, dtype
-    ).reshape((1, 1, 1, num_orientations, 1))
+    orientation_bank = build_orientation_bank(num_orientations, seed=1)
+    shape_factors = anisotropy_shape_factors(orientation_bank.euler_angles)
+    anisotropy = normalized_anisotropy_coefficients(
+        shape_factors, config.anisotropy_epsilon
+    ).astype(dtype).reshape((1, 1, 1, num_orientations, 1))
 
     def rhs(eta, temperature, parameters: ModelParameters):
         temperature = np.reshape(temperature, (-1, 1))
@@ -42,7 +48,7 @@ def make_allen_cahn_rhs(config: ModelConfig, dtype=np.float32):
             ),
             axis=-1,
         )
-        gradient_force = -parameters.kappa_g * 0.5 * anisotropy * laplacian
+        gradient_force = -parameters.kappa_g * anisotropy * laplacian
         gradient_force = np.sum(
             gradient_force.reshape((-1, num_orientations, 3)), axis=-1
         )

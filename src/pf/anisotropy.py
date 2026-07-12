@@ -1,28 +1,21 @@
 """Orientation-dependent gradient coefficients used by Allen-Cahn."""
 import jax.numpy as np
 import numpy as onp
-from orix.quaternion import Orientation, symmetry
+
+from src.pf.orientations import (
+    build_orientation_bank,
+    crystal_001_directions_from_euler,
+    generate_uniform_euler_angles,
+)
 
 
 def generate_uniform_orientations(num_orientations=30):
     """Reproduce the fixed-seed orientation construction in the reference code."""
-    rng = onp.random.RandomState(1)
-    z = rng.uniform(-1.0, 1.0, int(num_orientations))
-    theta = rng.uniform(0.0, 2.0 * onp.pi, int(num_orientations))
-    r = onp.sqrt(1.0 - z**2)
-    phi1 = onp.mod(onp.arctan2(r * onp.sin(theta), r * onp.cos(theta)), 2.0 * onp.pi)
-    phi = onp.arccos(z)
-    phi2 = onp.mod(rng.uniform(0.0, 2.0 * onp.pi, int(num_orientations)), 2.0 * onp.pi)
-    return onp.stack((phi1, phi, phi2), axis=-1)
+    return generate_uniform_euler_angles(num_orientations, seed=1)
 
 
 def get_001_directions(euler_angles, degrees=False):
-    euler_angles = onp.asarray(euler_angles)
-    euler_degrees = euler_angles if degrees else onp.degrees(euler_angles)
-    orientations = Orientation.from_euler(euler_degrees, symmetry.Oh, degrees=True)
-    matrices = onp.asarray(orientations.to_matrix())
-    directions = onp.swapaxes(matrices, 1, 2)
-    return directions / onp.linalg.norm(directions, axis=-1, keepdims=True)
+    return crystal_001_directions_from_euler(euler_angles, degrees=degrees)
 
 
 def get_min_angles_to_xyz(euler_angles, degrees=False, return_by_axis=False):
@@ -38,8 +31,23 @@ def anisotropy_from_angles(angles, epsilon=1.0):
     return 1.0 + epsilon * (np.cos(angles) ** 4 + np.sin(angles) ** 4)
 
 
-def build_anisotropy_coefficients(num_orientations, epsilon=1.0, dtype=np.float32):
-    euler_angles = generate_uniform_orientations(num_orientations)
-    angles = get_min_angles_to_xyz(euler_angles)
-    coefficients = np.sort(anisotropy_from_angles(angles, epsilon=epsilon))
+def anisotropy_shape_factors(euler_angles, degrees=False):
+    """Compute the orientation shape factors without reordering channels."""
+    angles = get_min_angles_to_xyz(euler_angles, degrees=degrees)
+    angles = np.asarray(angles)
+    return np.cos(angles) ** 4 + np.sin(angles) ** 4
+
+
+def normalized_anisotropy_coefficients(shape_factors, epsilon=1.0):
+    """Normalize raw coefficients so their orientation mean is one."""
+    raw_coefficients = 1.0 + epsilon * np.asarray(shape_factors)
+    return raw_coefficients / np.mean(raw_coefficients)
+
+
+def build_anisotropy_coefficients(
+    num_orientations, epsilon=1.0, dtype=np.float32, seed=1
+):
+    bank = build_orientation_bank(num_orientations, seed=seed)
+    shape_factors = anisotropy_shape_factors(bank.euler_angles)
+    coefficients = normalized_anisotropy_coefficients(shape_factors, epsilon)
     return np.asarray(coefficients, dtype=dtype)

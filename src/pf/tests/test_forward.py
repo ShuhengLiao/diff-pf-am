@@ -5,8 +5,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from src.pf.allen_cahn import make_allen_cahn_rhs
-from src.pf.anisotropy import build_anisotropy_coefficients
+from src.pf.anisotropy import (
+    anisotropy_shape_factors,
+    build_anisotropy_coefficients,
+    normalized_anisotropy_coefficients,
+)
 from src.pf.config import MaterialConfig, ModelConfig, ModelParameters, NucleationConfig
+from src.pf.orientations import build_orientation_bank
 from src.pf.solver import initialize_state, phase_field_step
 
 
@@ -24,17 +29,43 @@ def tiny_config():
 class ForwardTest(unittest.TestCase):
     def test_anisotropy_matches_reference(self):
         expected = np.asarray([
-            1.5577439,
-            1.5967009,
-            1.6083106,
-            1.6339940,
-            1.6692483,
-            1.7400995,
-            1.8231657,
-            1.9990855,
+            0.94409704,
+            0.95917350,
+            1.17348650,
+            1.02145860,
+            0.93728200,
+            0.91441380,
+            1.07021940,
+            0.97986820,
         ])
         actual = np.asarray(build_anisotropy_coefficients(8))
         np.testing.assert_allclose(actual, expected, rtol=0.0, atol=5e-7)
+
+    def test_anisotropy_is_normalized_and_preserves_orientation_order(self):
+        bank = build_orientation_bank(8)
+        shape_factors = anisotropy_shape_factors(bank.euler_angles)
+        actual = np.asarray(normalized_anisotropy_coefficients(shape_factors, 1.0))
+        direct = (1.0 + np.asarray(shape_factors)) / np.mean(
+            1.0 + np.asarray(shape_factors)
+        )
+        np.testing.assert_allclose(actual, direct, rtol=0.0, atol=3e-7)
+        self.assertAlmostEqual(float(actual.mean()), 1.0, places=6)
+        self.assertTrue(np.all(actual >= 0.75))
+        self.assertTrue(np.all(actual <= 4.0 / 3.0))
+
+        epsilon_gradient = jax.grad(
+            lambda epsilon: jnp.sum(
+                normalized_anisotropy_coefficients(shape_factors, epsilon) ** 2
+            )
+        )(jnp.asarray(1.0))
+        self.assertTrue(np.isfinite(float(epsilon_gradient)))
+
+    def test_zero_epsilon_is_isotropic(self):
+        shape_factors = anisotropy_shape_factors(
+            build_orientation_bank(8).euler_angles
+        )
+        actual = np.asarray(normalized_anisotropy_coefficients(shape_factors, 0.0))
+        np.testing.assert_array_equal(actual, np.ones_like(actual))
 
     def test_allen_cahn_has_finite_material_gradients(self):
         config = tiny_config()
