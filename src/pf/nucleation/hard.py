@@ -2,7 +2,7 @@
 import jax
 import jax.numpy as np
 
-from src.pf.nucleation.common import CONFLICT_OFFSETS, CUBE27_OFFSETS, shift_no_wrap
+from src.pf.nucleation.common import CUBE27_OFFSETS, shift_no_wrap
 from src.pf.state import HardNucleationState
 
 
@@ -12,12 +12,31 @@ def suppress_overlapping_seeds(proposed, priority, grid_shape):
     linear_index = np.reshape(np.arange(proposed.size, dtype=np.int32), grid_shape)
     active_priority = np.where(proposed_grid, priority_grid, -np.inf)
     active_index = np.where(proposed_grid, linear_index, -np.ones_like(linear_index))
-    survives = proposed_grid
-    for offset in CONFLICT_OFFSETS:
-        other_priority = shift_no_wrap(active_priority, offset, -np.inf)
-        other_index = shift_no_wrap(active_index, offset, -1)
-        wins_tie = (priority_grid == other_priority) & (linear_index >= other_index)
-        survives &= (priority_grid > other_priority) | wins_tie
+
+    def pair_max(left, right):
+        left_priority, left_index = left
+        right_priority, right_index = right
+        right_wins = (right_priority > left_priority) | (
+            (right_priority == left_priority) & (right_index > left_index)
+        )
+        return (
+            np.where(right_wins, right_priority, left_priority),
+            np.where(right_wins, right_index, left_index),
+        )
+
+    max_priority, max_index = jax.lax.reduce_window(
+        (active_priority, active_index),
+        (np.asarray(-np.inf, priority.dtype), np.asarray(-1, linear_index.dtype)),
+        pair_max,
+        window_dimensions=(5, 5, 5),
+        window_strides=(1, 1, 1),
+        padding="SAME",
+    )
+    survives = (
+        proposed_grid
+        & (priority_grid == max_priority)
+        & (linear_index == max_index)
+    )
     return np.reshape(survives, (-1,))
 
 

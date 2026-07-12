@@ -38,6 +38,27 @@ def _gpu_memory_mib():
     return max((float(value) for value in values if value.strip()), default=0.0)
 
 
+def _compiled_memory_stats(compiled):
+    stats = compiled.memory_analysis()
+    if stats is None:
+        return None
+    return {
+        name: int(getattr(stats, name))
+        for name in (
+            "generated_code_size_in_bytes",
+            "argument_size_in_bytes",
+            "output_size_in_bytes",
+            "alias_size_in_bytes",
+            "temp_size_in_bytes",
+            "host_generated_code_size_in_bytes",
+            "host_argument_size_in_bytes",
+            "host_output_size_in_bytes",
+            "host_alias_size_in_bytes",
+            "host_temp_size_in_bytes",
+        )
+    }
+
+
 def run(seed=0, out_dir=DEFAULT_OUT_DIR):
     out_dir = Path(out_dir)
     reports_dir = out_dir / "reports"
@@ -55,9 +76,18 @@ def run(seed=0, out_dir=DEFAULT_OUT_DIR):
     mlp_parameters = init_mlp(jax.random.PRNGKey(0))
     value_and_grad = jax.jit(jax.value_and_grad(loss_fn))
     memory_before = _gpu_memory_mib()
+    compile_start = time.time()
+    compiled = value_and_grad.lower(mlp_parameters).compile()
+    compile_seconds = time.time() - compile_start
+    compiled_memory_stats = _compiled_memory_stats(compiled)
+    print(
+        f"compile complete seconds={compile_seconds:.3f} "
+        f"memory_stats={compiled_memory_stats}",
+        flush=True,
+    )
     start = time.time()
     try:
-        loss, gradient = value_and_grad(mlp_parameters)
+        loss, gradient = compiled(mlp_parameters)
     except jax.errors.JaxRuntimeError as error:
         failure_report = {
             "status": "failed",
@@ -75,6 +105,8 @@ def run(seed=0, out_dir=DEFAULT_OUT_DIR):
             "seed": seed,
             "devices": [str(device) for device in jax.devices()],
             "target_seconds": target_seconds,
+            "compile_seconds": compile_seconds,
+            "compiled_memory_stats": compiled_memory_stats,
             "value_and_grad_seconds_before_failure": time.time() - start,
             "gpu_memory_before_mib": memory_before,
             "gpu_memory_after_failure_mib": _gpu_memory_mib(),
@@ -109,6 +141,8 @@ def run(seed=0, out_dir=DEFAULT_OUT_DIR):
         "gradient_all_finite": bool(onp.all(onp.isfinite(flat))),
         "gradient_nonzero": bool(onp.any(flat != 0.0)),
         "target_seconds": target_seconds,
+        "compile_seconds": compile_seconds,
+        "compiled_memory_stats": compiled_memory_stats,
         "value_and_grad_seconds": elapsed,
         "gpu_memory_before_mib": memory_before,
         "gpu_memory_after_mib": memory_after,

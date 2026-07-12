@@ -5,8 +5,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from src.pf.config import ModelConfig, ModelParameters, NucleationConfig
-from src.pf.nucleation.common import CONFLICT_OFFSETS, CUBE27_OFFSETS
+from src.pf.nucleation.common import CONFLICT_OFFSETS, CUBE27_OFFSETS, shift_no_wrap
 from src.pf.nucleation.hard import expand_seed_cubes, suppress_overlapping_seeds
+from src.pf.nucleation.soft import expand_soft_cubes
 from src.pf.nucleation.straight_through import straight_through
 
 
@@ -88,6 +89,46 @@ class CubeNucleationTest(unittest.TestCase):
         self.assertTrue(selected[left])
         self.assertFalse(selected[right])
 
+    def test_priority_tie_keeps_larger_linear_index(self):
+        left = self.index(2, 2, 1)
+        right = self.index(2, 2, 3)
+        proposed = (
+            jnp.zeros((self.cells,), dtype=bool)
+            .at[left].set(True)
+            .at[right].set(True)
+        )
+        priority = jnp.zeros((self.cells,)).at[left].set(0.5).at[right].set(0.5)
+        selected = np.asarray(
+            suppress_overlapping_seeds(proposed, priority, self.shape)
+        )
+        self.assertFalse(selected[left])
+        self.assertTrue(selected[right])
+
+    def test_window_suppression_matches_pairwise_reference(self):
+        rng = np.random.RandomState(3)
+        proposed = rng.uniform(size=self.cells) < 0.2
+        priority = rng.randint(0, 4, size=self.cells).astype(np.float32)
+        expected = proposed.copy()
+        proposed_grid = proposed.reshape(self.shape)
+        priority_grid = priority.reshape(self.shape)
+        for z, y, x in np.argwhere(proposed_grid):
+            center = np.ravel_multi_index((z, y, x), self.shape)
+            for other_z in range(max(0, z - 2), min(self.shape[0], z + 3)):
+                for other_y in range(max(0, y - 2), min(self.shape[1], y + 3)):
+                    for other_x in range(max(0, x - 2), min(self.shape[2], x + 3)):
+                        other = np.ravel_multi_index(
+                            (other_z, other_y, other_x), self.shape
+                        )
+                        if proposed[other] and (
+                            priority[other] > priority[center]
+                            or (priority[other] == priority[center] and other > center)
+                        ):
+                            expected[center] = False
+        actual = suppress_overlapping_seeds(
+            jnp.asarray(proposed), jnp.asarray(priority), self.shape
+        )
+        np.testing.assert_array_equal(np.asarray(actual), expected)
+
     def test_st_value_and_gradient(self):
         hard_value = jnp.asarray([3.0, -2.0])
         soft_fn = lambda x: jnp.asarray([x**2, 4.0 * x])
@@ -98,6 +139,92 @@ class CubeNucleationTest(unittest.TestCase):
         )(jnp.asarray(2.0))
         soft_gradient = jax.grad(lambda x: jnp.sum(soft_fn(x)))(jnp.asarray(2.0))
         self.assertEqual(float(st_gradient), float(soft_gradient))
+
+    def test_soft_cube_convolution_matches_shift_reference(self):
+        config = ModelConfig(
+            grid_shape=self.shape,
+            spacing=(1.0, 1.0, 1.0),
+            dt=1.0,
+            num_orientations=self.orientations,
+        )
+        key = jax.random.PRNGKey(3)
+        seed = jax.random.uniform(key, (self.cells,), dtype=jnp.float32) * 0.1
+        orientation_onehot = jax.nn.one_hot(
+            jnp.arange(self.cells) % self.orientations,
+            self.orientations,
+            dtype=jnp.float32,
+        )
+        eligible = jax.random.uniform(jax.random.fold_in(key, 1), (self.cells,))
+        occupancy = (
+            jax.random.uniform(jax.random.fold_in(key, 2), (self.cells,)) * 0.2
+        )
+
+        def shift_reference(seed_values):
+            oriented = jnp.reshape(
+                seed_values[:, None] * orientation_onehot,
+                self.shape + (self.orientations,),
+            )
+            contribution = jnp.zeros_like(oriented)
+            for offset in CUBE27_OFFSETS:
+                contribution += shift_no_wrap(oriented, offset, 0.0)
+            available = jnp.reshape(eligible * (1.0 - occupancy), self.shape)
+            contribution = jnp.reshape(
+                contribution * available[..., None],
+                (-1, self.orientations),
+            )
+            total = jnp.sum(contribution, axis=1)
+            nucleus = -jnp.expm1(-config.nucleation.nucleus_strength * total)
+            orientation = contribution / (
+                total[:, None] + config.nucleation.eps_orientation
+            )
+            return nucleus, orientation
+
+        expected_nucleus, expected_orientation = shift_reference(seed)
+        actual_nucleus, actual_orientation = expand_soft_cubes(
+            seed,
+            orientation_onehot,
+            eligible,
+            occupancy,
+            self.shape,
+            config,
+        )
+        np.testing.assert_allclose(
+            np.asarray(actual_nucleus),
+            np.asarray(expected_nucleus),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            np.asarray(actual_orientation),
+            np.asarray(expected_orientation),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        cotangent = jax.random.normal(
+            jax.random.fold_in(key, 3), (self.cells,), dtype=jnp.float32
+        )
+        expected_gradient = jax.grad(
+            lambda values: jnp.vdot(shift_reference(values)[0], cotangent)
+        )(seed)
+        actual_gradient = jax.grad(
+            lambda values: jnp.vdot(
+                expand_soft_cubes(
+                    values,
+                    orientation_onehot,
+                    eligible,
+                    occupancy,
+                    self.shape,
+                    config,
+                )[0],
+                cotangent,
+            )
+        )(seed)
+        np.testing.assert_allclose(
+            np.asarray(actual_gradient),
+            np.asarray(expected_gradient),
+            rtol=1e-5,
+            atol=1e-6,
+        )
 
 
 if __name__ == "__main__":

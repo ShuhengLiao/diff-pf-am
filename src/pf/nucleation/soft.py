@@ -4,7 +4,6 @@ import jax.numpy as np
 
 from src.pf.nucleation.common import (
     CONFLICT_OFFSETS,
-    CUBE27_OFFSETS,
     hazard_activation,
     shift_no_wrap,
     smooth_or,
@@ -28,9 +27,17 @@ def expand_soft_cubes(seed, orientation_onehot, eligible, nucleus_occupancy, gri
     seed_oriented = np.reshape(
         seed[:, None] * orientation_onehot, tuple(grid_shape) + (num_orientations,)
     )
-    contribution = np.zeros_like(seed_oriented)
-    for offset in CUBE27_OFFSETS:
-        contribution += shift_no_wrap(seed_oriented, offset, 0.0)
+    kernel = np.ones(
+        (3, 3, 3, 1, num_orientations), dtype=seed_oriented.dtype
+    )
+    contribution = jax.lax.conv_general_dilated(
+        seed_oriented[None],
+        kernel,
+        window_strides=(1, 1, 1),
+        padding="SAME",
+        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+        feature_group_count=num_orientations,
+    )[0]
     available = np.reshape(eligible * (1.0 - nucleus_occupancy), grid_shape)
     contribution = np.reshape(
         contribution * available[..., None], (-1, num_orientations)
