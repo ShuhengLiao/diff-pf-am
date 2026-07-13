@@ -97,6 +97,7 @@ def build_case0_problem(n_steps=N_STEPS, chunk=75):
         "centroids": centroids,
         "initial_eta": initial_eta,
         "thermal_parameters": THERMAL_PARAMETERS,
+        "temperature_at_step": temperature_at_step,
         "simulate": simulate,
         "config": config,
         "melt_pool_mask": onp.load("data/ambench/melt_pool/exp0.npy").astype(onp.float32),

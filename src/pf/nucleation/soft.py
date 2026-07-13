@@ -62,6 +62,8 @@ def step(
     intensity,
     config,
 ):
+    # Accumulated occupancy is a forward-only history control between PF steps.
+    nucleus_occupancy_previous = jax.lax.stop_gradient(state.nucleus_occupancy)
     hazard_previous = np.where(new_episode, 0.0, state.hazard)
     activation_previous = np.where(
         new_episode, hazard_activation(-threshold, config), state.activation_prev
@@ -79,7 +81,7 @@ def step(
             / config.nucleation.tau_temperature
         )
         * episode_ready.astype(eta_ac.dtype)
-        * (1.0 - state.nucleus_occupancy)
+        * (1.0 - nucleus_occupancy_previous)
     )
     hazard = hazard_previous + candidate * intensity
     activation = np.where(
@@ -94,7 +96,7 @@ def step(
         seed,
         orientation_onehot,
         melted_occupancy,
-        state.nucleus_occupancy,
+        nucleus_occupancy_previous,
         config.grid_shape,
         config,
     )
@@ -106,6 +108,6 @@ def step(
         hazard=hazard,
         activation_prev=activation,
         melted_occupancy=melted_occupancy,
-        nucleus_occupancy=smooth_or(state.nucleus_occupancy, nucleus),
+        nucleus_occupancy=smooth_or(nucleus_occupancy_previous, nucleus),
     )
     return eta_soft, next_state, (candidate, seed, nucleus, nucleus_orientation)

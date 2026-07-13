@@ -7,8 +7,9 @@ import numpy as np
 from src.pf.config import ModelConfig, ModelParameters, NucleationConfig
 from src.pf.nucleation.common import CONFLICT_OFFSETS, CUBE27_OFFSETS, shift_no_wrap
 from src.pf.nucleation.hard import expand_seed_cubes, suppress_overlapping_seeds
-from src.pf.nucleation.soft import expand_soft_cubes
+from src.pf.nucleation.soft import expand_soft_cubes, step as soft_step
 from src.pf.nucleation.straight_through import straight_through
+from src.pf.state import SoftNucleationState
 
 
 class CubeNucleationTest(unittest.TestCase):
@@ -225,6 +226,62 @@ class CubeNucleationTest(unittest.TestCase):
             rtol=1e-5,
             atol=1e-6,
         )
+
+    def test_nucleus_occupancy_controls_forward_without_cross_step_gradient(self):
+        shape = (3, 3, 3)
+        cells = 27
+        orientations = 3
+        config = ModelConfig(
+            grid_shape=shape,
+            spacing=(1.0, 1.0, 1.0),
+            dt=1.0,
+            num_orientations=orientations,
+            nucleation=NucleationConfig(hazard_width=1.0),
+        )
+        eta_ac = jnp.full((cells, orientations), 0.3, dtype=jnp.float32)
+        zeros = jnp.zeros((cells,), dtype=jnp.float32)
+        true = jnp.ones((cells,), dtype=bool)
+        false = jnp.zeros((cells,), dtype=bool)
+        orientation_onehot = jax.nn.one_hot(
+            jnp.arange(cells) % orientations, orientations, dtype=jnp.float32
+        )
+
+        def output(occupancy):
+            state = SoftNucleationState(
+                hazard=zeros,
+                activation_prev=zeros,
+                melted_occupancy=jnp.ones((cells,), dtype=jnp.float32),
+                nucleus_occupancy=occupancy,
+            )
+            eta_soft, next_state, _ = soft_step(
+                eta_ac,
+                state,
+                true,
+                false,
+                jnp.ones((cells,), dtype=jnp.float32),
+                jnp.sum(eta_ac**2, axis=1),
+                jnp.full((cells,), 1400.0, dtype=jnp.float32),
+                jnp.full((cells,), 0.1, dtype=jnp.float32),
+                jnp.linspace(0.0, 1.0, cells, dtype=jnp.float32),
+                orientation_onehot,
+                jnp.full((cells,), 0.2, dtype=jnp.float32),
+                config,
+            )
+            return eta_soft, next_state.nucleus_occupancy
+
+        occupancy_empty = jnp.zeros((cells,), dtype=jnp.float32)
+        occupancy_half = jnp.full((cells,), 0.5, dtype=jnp.float32)
+        eta_empty, next_empty = output(occupancy_empty)
+        eta_half, next_half = output(occupancy_half)
+        self.assertFalse(np.array_equal(np.asarray(eta_empty), np.asarray(eta_half)))
+        self.assertFalse(np.array_equal(np.asarray(next_empty), np.asarray(next_half)))
+
+        def output_sum(occupancy):
+            eta_soft, nucleus_occupancy = output(occupancy)
+            return jnp.sum(eta_soft) + jnp.sum(nucleus_occupancy)
+
+        gradient = jax.grad(output_sum)(occupancy_half)
+        np.testing.assert_array_equal(np.asarray(gradient), np.zeros((cells,)))
 
 
 if __name__ == "__main__":

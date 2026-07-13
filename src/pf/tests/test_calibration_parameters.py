@@ -12,11 +12,30 @@ from src.pf.calibration.vgg_soft_objective import (
     project_q,
     scales_from_q,
 )
+from src.pf.tasks.calibrate_vgg_soft_boundary import (
+    clip_by_stable_l2_norm,
+    stable_l2_norm,
+)
 from src.pf.config import MaterialConfig, ModelConfig, NucleationConfig
 from src.pf.nucleation.common import nucleation_intensity
 
 
 class CalibrationParameterTest(unittest.TestCase):
+    def test_stable_gradient_norm_and_clipping_do_not_overflow(self):
+        gradient = jnp.asarray(
+            [-2.7040809e28, 6.6575628e29, 3.4507591e30], dtype=jnp.float32
+        )
+        norm = jax.jit(stable_l2_norm)(gradient)
+        clipped = jax.jit(clip_by_stable_l2_norm)(gradient)
+
+        self.assertTrue(np.isfinite(float(norm)))
+        self.assertAlmostEqual(float(norm) / 3.5144987e30, 1.0, places=5)
+        self.assertTrue(np.all(np.isfinite(np.asarray(clipped))))
+        self.assertTrue(np.any(np.asarray(clipped) != 0.0))
+        np.testing.assert_allclose(
+            np.linalg.norm(np.asarray(clipped, dtype=np.float64)), 1.0, rtol=1e-6
+        )
+
     def test_initial_mapping_uses_relative_scales(self):
         parameters = parameters_from_q(initial_q())
         self.assertAlmostEqual(float(parameters.m_g), BASE_PARAMETERS.m_g)
