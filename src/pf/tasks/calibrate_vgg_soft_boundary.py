@@ -31,7 +31,6 @@ from src.pf.calibration.vgg_soft_objective import (
 
 DEFAULT_OUT_DIR = Path("data/local_results/pf/vgg_soft_boundary_calibration")
 DIAGNOSTICS_INTERVAL = 10
-GRADIENT_CLIP_NORM = 100.0
 
 
 def _finite_list(values):
@@ -49,22 +48,6 @@ def stable_l2_norm(values):
     safe_scale = np.where(scale > 0.0, scale, np.asarray(1.0, dtype=values.dtype))
     scaled_norm = np.sqrt(np.sum((values / safe_scale) ** 2))
     return np.where(scale > 0.0, scale * scaled_norm, np.asarray(0.0, dtype=values.dtype))
-
-
-def clip_by_stable_l2_norm(values, max_norm=GRADIENT_CLIP_NORM):
-    """Clip one gradient vector without forming its overflow-prone squared norm."""
-    values = np.asarray(values)
-    scale = np.max(np.abs(values))
-    safe_scale = np.where(scale > 0.0, scale, np.asarray(1.0, dtype=values.dtype))
-    scaled = values / safe_scale
-    scaled_norm = np.sqrt(np.sum(scaled**2))
-    safe_scaled_norm = np.where(
-        scaled_norm > 0.0,
-        scaled_norm,
-        np.asarray(1.0, dtype=values.dtype),
-    )
-    clipped = scaled * (np.asarray(max_norm, dtype=values.dtype) / safe_scaled_norm)
-    return np.where(scale * scaled_norm > max_norm, clipped, values)
 
 
 def _scalar_diagnostics(diagnostics):
@@ -335,13 +318,7 @@ def run(namespace):
         )
         if not onp.isfinite(float(loss)) or not onp.all(onp.isfinite(gradient_host)):
             raise FloatingPointError("non-finite VGG loss or gradient")
-        clipped_gradient = clip_by_stable_l2_norm(gradient)
-        clipped_gradient_host = onp.asarray(clipped_gradient)
-        if not onp.all(onp.isfinite(clipped_gradient_host)):
-            raise FloatingPointError("stable gradient clipping produced non-finite values")
-        if onp.any(gradient_host != 0.0) and not onp.any(clipped_gradient_host != 0.0):
-            raise FloatingPointError("stable gradient clipping produced a zero gradient")
-        updates, optimizer_state = optimizer.update(clipped_gradient, optimizer_state, q)
+        updates, optimizer_state = optimizer.update(gradient, optimizer_state, q)
         q_next = project_q(optax.apply_updates(q, updates))
         if iteration == 0 and onp.array_equal(onp.asarray(q_next), onp.asarray(q)):
             raise FloatingPointError("optimizer produced no parameter update at the initial point")
@@ -414,7 +391,7 @@ def run(namespace):
             "n_steps": namespace.n_steps,
             "chunk": namespace.chunk,
             "lr": namespace.lr,
-            "gradient_clip_norm": GRADIENT_CLIP_NORM,
+            "gradient_clip_norm": None,
             "seed": namespace.seed,
             "diagnostics_interval": namespace.diagnostics_interval,
             "boundary_beta": namespace.boundary_beta,
