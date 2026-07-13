@@ -33,7 +33,13 @@ class CalibrationParameterTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(np.asarray(clipped))))
         self.assertTrue(np.any(np.asarray(clipped) != 0.0))
         np.testing.assert_allclose(
-            np.linalg.norm(np.asarray(clipped, dtype=np.float64)), 1.0, rtol=1e-6
+            np.linalg.norm(np.asarray(clipped, dtype=np.float64)), 100.0, rtol=1e-6
+        )
+
+        finite_gradient = jnp.asarray([-2.65, 20.47, -2.16], dtype=jnp.float32)
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(clip_by_stable_l2_norm)(finite_gradient)),
+            np.asarray(finite_gradient),
         )
 
     def test_initial_mapping_uses_relative_scales(self):

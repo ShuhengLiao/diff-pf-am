@@ -31,7 +31,7 @@ from src.pf.calibration.vgg_soft_objective import (
 
 DEFAULT_OUT_DIR = Path("data/local_results/pf/vgg_soft_boundary_calibration")
 DIAGNOSTICS_INTERVAL = 10
-GRADIENT_CLIP_NORM = 1.0
+GRADIENT_CLIP_NORM = 100.0
 
 
 def _finite_list(values):
