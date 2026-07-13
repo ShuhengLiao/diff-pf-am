@@ -27,17 +27,23 @@ def expand_soft_cubes(seed, orientation_onehot, eligible, nucleus_occupancy, gri
     seed_oriented = np.reshape(
         seed[:, None] * orientation_onehot, tuple(grid_shape) + (num_orientations,)
     )
-    kernel = np.ones(
-        (3, 3, 3, 1, num_orientations), dtype=seed_oriented.dtype
-    )
-    contribution = jax.lax.conv_general_dilated(
-        seed_oriented[None],
-        kernel,
-        window_strides=(1, 1, 1),
-        padding="SAME",
-        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
-        feature_group_count=num_orientations,
-    )[0]
+    contribution = seed_oriented
+    for axis in range(3):
+        padding = [(0, 0)] * contribution.ndim
+        padding[axis] = (1, 1)
+        padded = np.pad(contribution, tuple(padding))
+        lower = [slice(None)] * contribution.ndim
+        center = [slice(None)] * contribution.ndim
+        upper = [slice(None)] * contribution.ndim
+        size = contribution.shape[axis]
+        lower[axis] = slice(0, size)
+        center[axis] = slice(1, size + 1)
+        upper[axis] = slice(2, size + 2)
+        contribution = (
+            padded[tuple(lower)]
+            + padded[tuple(center)]
+            + padded[tuple(upper)]
+        )
     available = np.reshape(eligible * (1.0 - nucleus_occupancy), grid_shape)
     contribution = np.reshape(
         contribution * available[..., None], (-1, num_orientations)

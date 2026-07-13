@@ -141,7 +141,7 @@ class CubeNucleationTest(unittest.TestCase):
         soft_gradient = jax.grad(lambda x: jnp.sum(soft_fn(x)))(jnp.asarray(2.0))
         self.assertEqual(float(st_gradient), float(soft_gradient))
 
-    def test_soft_cube_convolution_matches_shift_reference(self):
+    def test_soft_cube_expansion_matches_shift_reference(self):
         config = ModelConfig(
             grid_shape=self.shape,
             spacing=(1.0, 1.0, 1.0),
@@ -160,7 +160,7 @@ class CubeNucleationTest(unittest.TestCase):
             jax.random.uniform(jax.random.fold_in(key, 2), (self.cells,)) * 0.2
         )
 
-        def shift_reference(seed_values):
+        def shift_reference(seed_values, eligible_values, occupancy_values):
             oriented = jnp.reshape(
                 seed_values[:, None] * orientation_onehot,
                 self.shape + (self.orientations,),
@@ -168,7 +168,9 @@ class CubeNucleationTest(unittest.TestCase):
             contribution = jnp.zeros_like(oriented)
             for offset in CUBE27_OFFSETS:
                 contribution += shift_no_wrap(oriented, offset, 0.0)
-            available = jnp.reshape(eligible * (1.0 - occupancy), self.shape)
+            available = jnp.reshape(
+                eligible_values * (1.0 - occupancy_values), self.shape
+            )
             contribution = jnp.reshape(
                 contribution * available[..., None],
                 (-1, self.orientations),
@@ -180,7 +182,9 @@ class CubeNucleationTest(unittest.TestCase):
             )
             return nucleus, orientation
 
-        expected_nucleus, expected_orientation = shift_reference(seed)
+        expected_nucleus, expected_orientation = shift_reference(
+            seed, eligible, occupancy
+        )
         actual_nucleus, actual_orientation = expand_soft_cubes(
             seed,
             orientation_onehot,
@@ -201,31 +205,55 @@ class CubeNucleationTest(unittest.TestCase):
             rtol=1e-5,
             atol=1e-6,
         )
-        cotangent = jax.random.normal(
+        nucleus_cotangent = jax.random.normal(
             jax.random.fold_in(key, 3), (self.cells,), dtype=jnp.float32
         )
-        expected_gradient = jax.grad(
-            lambda values: jnp.vdot(shift_reference(values)[0], cotangent)
-        )(seed)
-        actual_gradient = jax.grad(
-            lambda values: jnp.vdot(
-                expand_soft_cubes(
-                    values,
-                    orientation_onehot,
-                    eligible,
-                    occupancy,
-                    self.shape,
-                    config,
-                )[0],
-                cotangent,
-            )
-        )(seed)
-        np.testing.assert_allclose(
-            np.asarray(actual_gradient),
-            np.asarray(expected_gradient),
-            rtol=1e-5,
-            atol=1e-6,
+        orientation_cotangent = jax.random.normal(
+            jax.random.fold_in(key, 4),
+            (self.cells, self.orientations),
+            dtype=jnp.float32,
         )
+
+        def contract(expansion, seed_values, eligible_values, occupancy_values):
+            nucleus_values, orientation_values = expansion(
+                seed_values, eligible_values, occupancy_values
+            )
+            return jnp.vdot(nucleus_values, nucleus_cotangent) + jnp.vdot(
+                orientation_values, orientation_cotangent
+            )
+
+        expected_gradients = jax.grad(
+            lambda seed_values, eligible_values, occupancy_values: contract(
+                shift_reference, seed_values, eligible_values, occupancy_values
+            ),
+            argnums=(0, 1, 2),
+        )(seed, eligible, occupancy)
+
+        def actual_expansion(seed_values, eligible_values, occupancy_values):
+            return expand_soft_cubes(
+                seed_values,
+                orientation_onehot,
+                eligible_values,
+                occupancy_values,
+                self.shape,
+                config,
+            )
+
+        actual_gradients = jax.grad(
+            lambda seed_values, eligible_values, occupancy_values: contract(
+                actual_expansion, seed_values, eligible_values, occupancy_values
+            ),
+            argnums=(0, 1, 2),
+        )(seed, eligible, occupancy)
+        for actual_gradient, expected_gradient in zip(
+            actual_gradients, expected_gradients
+        ):
+            np.testing.assert_allclose(
+                np.asarray(actual_gradient),
+                np.asarray(expected_gradient),
+                rtol=1e-5,
+                atol=1e-6,
+            )
 
     def test_nucleus_occupancy_controls_forward_without_cross_step_gradient(self):
         shape = (3, 3, 3)
