@@ -151,7 +151,13 @@ def make_objective(problem, vgg_bridge, target, seed=0, boundary_beta=BOUNDARY_B
         eta = jax.lax.stop_gradient(final_state.eta)
         soft_map = soft_boundary_from_eta(eta)
         hard_map = hard_boundary_from_eta(eta)
+        soft_roi = align_boundary(soft_map, target, "linear")
         hard_roi = align_boundary(hard_map, target, "nearest")
+        experimental_roi = np.asarray(target["real_roi_np"], dtype=soft_roi.dtype)
+        valid = np.asarray(target["mask_roi_np"], dtype=soft_roi.dtype)
+        soft_experimental_mse = np.sum((soft_roi - experimental_roi) ** 2 * valid) / np.maximum(
+            np.sum(valid), 1.0
+        )
         agi_a, agi_b = agi_values(
             eta,
             problem["melt_pool_mask"],
@@ -162,6 +168,7 @@ def make_objective(problem, vgg_bridge, target, seed=0, boundary_beta=BOUNDARY_B
             "hard_vgg_loss": vgg_bridge.jax_forward_loss_only(hard_map),
             "soft_boundary_density": soft_map.mean(),
             "hard_boundary_density": hard_map.mean(),
+            "soft_experimental_mse": soft_experimental_mse,
             "soft_hard_mse": np.mean((soft_map - hard_map) ** 2),
             "agi_a": agi_a,
             "agi_b": agi_b,
@@ -170,7 +177,7 @@ def make_objective(problem, vgg_bridge, target, seed=0, boundary_beta=BOUNDARY_B
             ),
             "soft_boundary": soft_map,
             "hard_boundary": hard_map,
-            "soft_roi": align_boundary(soft_map, target, "linear"),
+            "soft_roi": soft_roi,
             "hard_roi": hard_roi,
             **hard_boundary_metrics(hard_roi, target),
         }

@@ -147,10 +147,11 @@ def _save_trend(path, rows):
     axes[1, 1].plot(iterations, [row["soft_nucleus_fraction"] for row in rows], label="soft nucleus")
     axes[1, 1].set_title("nucleation diagnostics")
     axes[1, 1].legend()
-    axes[1, 2].plot(iterations, [row.get("hard_f1", onp.nan) for row in rows], label="F1")
-    axes[1, 2].plot(iterations, [row.get("hard_iou", onp.nan) for row in rows], label="IoU")
-    axes[1, 2].set_title("hard-boundary metrics")
-    axes[1, 2].legend()
+    axes[1, 2].plot(
+        iterations,
+        [row.get("soft_experimental_mse", onp.nan) for row in rows],
+    )
+    axes[1, 2].set_title("soft-experimental MSE")
     for axis in axes.flat:
         axis.grid(alpha=0.25)
         axis.set_xlabel("iteration")
@@ -170,7 +171,7 @@ def _save_boundary_figure(path, target, initial, final, problem):
     colors = onp.asarray(problem["poly"].unique_oris_rgb)[2]
     if colors.max() > 1.0:
         colors = colors / 255.0
-    orientation_rgb = colors[ids]
+    orientation_rgb = onp.rot90(colors[ids], 2)
     images = (real, initial_soft, initial_hard, final_soft, final_hard, orientation_rgb)
     titles = (
         "real boundary",
@@ -191,18 +192,35 @@ def _save_boundary_figure(path, target, initial, final, problem):
     plt.close(fig)
 
 
-def _save_consistency_figure(path, initial, final):
-    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
-    for axis, title, image in zip(
-        axes,
-        ("initial soft-hard", "final soft-hard", "final hard boundary"),
-        (
-            onp.asarray(initial["soft_boundary"]) - onp.asarray(initial["hard_boundary"]),
-            onp.asarray(final["soft_boundary"]) - onp.asarray(final["hard_boundary"]),
-            onp.asarray(final["hard_boundary"]),
-        ),
-    ):
-        axis.imshow(image, origin="upper", cmap="coolwarm" if "soft" in title else "gray")
+def _save_soft_experimental_figure(path, target, initial, final):
+    experimental = onp.asarray(target["real_roi_np"])
+    initial_soft = onp.asarray(initial["soft_roi"])
+    final_soft = onp.asarray(final["soft_roi"])
+    images = (
+        experimental,
+        initial_soft,
+        final_soft,
+        initial_soft - experimental,
+        final_soft - experimental,
+        onp.abs(final_soft - experimental),
+    )
+    titles = (
+        "experimental boundary",
+        "initial soft boundary",
+        "final soft boundary",
+        "initial soft - experimental",
+        "final soft - experimental",
+        "final absolute error",
+    )
+    fig, axes = plt.subplots(2, 3, figsize=(12, 8))
+    for axis, title, image in zip(axes.flat, titles, images):
+        axis.imshow(
+            image,
+            origin="upper",
+            cmap="coolwarm" if " - " in title else "gray",
+            vmin=-1.0 if " - " in title else 0.0,
+            vmax=1.0,
+        )
         axis.set_title(title)
         axis.set_xticks([])
         axis.set_yticks([])
@@ -261,7 +279,7 @@ def run(namespace):
         reports_dir / "final_parameters.json",
         figures_dir / "optimization_trend.png",
         figures_dir / "boundary_comparison.png",
-        figures_dir / "soft_hard_consistency.png",
+        figures_dir / "soft_experimental_alignment.png",
         figures_dir / "seed_validation.png",
     )
     _require_overwrite(expected_outputs, namespace.overwrite)
@@ -365,11 +383,21 @@ def run(namespace):
         hard_boundary=onp.asarray(final_diagnostics["hard_boundary"]),
         soft_roi=onp.asarray(final_diagnostics["soft_roi"]),
         hard_roi=onp.asarray(final_diagnostics["hard_roi"]),
+        experimental_roi=onp.asarray(target["real_roi_np"]),
+        soft_experimental_error=(
+            onp.asarray(final_diagnostics["soft_roi"])
+            - onp.asarray(target["real_roi_np"])
+        ),
         orientation_ids=onp.asarray(final_diagnostics["orientation_ids"]),
     )
     _save_trend(figures_dir / "optimization_trend.png", rows)
     _save_boundary_figure(figures_dir / "boundary_comparison.png", target, initial_diagnostics, final_diagnostics, problem)
-    _save_consistency_figure(figures_dir / "soft_hard_consistency.png", initial_diagnostics, final_diagnostics)
+    _save_soft_experimental_figure(
+        figures_dir / "soft_experimental_alignment.png",
+        target,
+        initial_diagnostics,
+        final_diagnostics,
+    )
     if seed_validation:
         _save_seed_validation(figures_dir / "seed_validation.png", seed_validation)
 
@@ -398,7 +426,7 @@ def run(namespace):
             "scale_min": MIN_SCALE,
             "scale_max": MAX_SCALE,
             "bbox": list(namespace.bbox),
-            "loss": "vgg_soft_boundary_only",
+            "loss": "vgg_soft_boundary_vs_experimental",
             "boundary_st": False,
             "rate_scale_scan": False,
             **vgg_bridge.config_metadata(),
