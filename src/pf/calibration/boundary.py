@@ -3,6 +3,11 @@ import jax
 import jax.numpy as np
 
 
+def image_st(hard_boundary, soft_boundary):
+    """Use a hard boundary image in forward mode and the soft-image VJP."""
+    return soft_boundary + jax.lax.stop_gradient(hard_boundary - soft_boundary)
+
+
 def _eta_xslice(eta, x_slice=50, shape=(100, 100, 100, 30)):
     arr = np.asarray(eta)
     if arr.ndim == 3:

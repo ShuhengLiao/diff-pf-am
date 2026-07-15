@@ -96,7 +96,14 @@ def agi_values(eta, melt_pool_mask, shape, beta=100.0):
     return agi_a, agi_b
 
 
-def make_objective(problem, vgg_bridge, target, seed=0, boundary_beta=BOUNDARY_BETA):
+def make_objective(
+    problem,
+    vgg_bridge,
+    target,
+    seed=0,
+    boundary_beta=BOUNDARY_BETA,
+    image_st=False,
+):
     simulate = problem["simulate"]
     initial_eta = problem["initial_eta"]
     thermal_parameters = problem["thermal_parameters"]
@@ -128,7 +135,12 @@ def make_objective(problem, vgg_bridge, target, seed=0, boundary_beta=BOUNDARY_B
         physical_parameters = parameters_from_q(q)
         final_state = state_from_q(q)
         boundary_soft = soft_boundary_from_eta(final_state.eta)
-        loss = vgg_bridge.vgg_feature_loss(boundary_soft)
+        if image_st:
+            boundary_hard = hard_boundary_from_eta(final_state.eta)
+            boundary_objective = boundary.image_st(boundary_hard, boundary_soft)
+        else:
+            boundary_objective = boundary_soft
+        loss = vgg_bridge.vgg_feature_loss(boundary_objective)
         scales = scales_from_q(q)
         aux = {
             "m_g": physical_parameters.m_g,
@@ -140,6 +152,9 @@ def make_objective(problem, vgg_bridge, target, seed=0, boundary_beta=BOUNDARY_B
             "soft_boundary_density": boundary_soft.mean(),
             "soft_boundary_min": boundary_soft.min(),
             "soft_boundary_max": boundary_soft.max(),
+            "objective_boundary_density": boundary_objective.mean(),
+            "objective_boundary_min": boundary_objective.min(),
+            "objective_boundary_max": boundary_objective.max(),
             "hard_nucleus_fraction": final_state.hard.nucleus_any.mean(),
             "soft_nucleus_fraction": final_state.soft.nucleus_occupancy.mean(),
             "melted_fraction": final_state.hard.melted_any.mean(),
@@ -183,6 +198,7 @@ def make_objective(problem, vgg_bridge, target, seed=0, boundary_beta=BOUNDARY_B
         }
 
     return {
+        "observation_mode": "image_st" if image_st else "soft_image",
         "objective_with_aux": objective_with_aux,
         "state_from_q": state_from_q,
         "soft_boundary_from_eta": soft_boundary_from_eta,

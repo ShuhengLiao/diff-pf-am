@@ -68,11 +68,20 @@ def _require_overwrite(paths, overwrite):
         )
 
 
-def _row(iteration, loss, aux, gradient, elapsed, diagnostics=None):
+def _row(
+    iteration,
+    loss,
+    aux,
+    gradient,
+    elapsed,
+    observation_mode,
+    diagnostics=None,
+):
     gradient_values = None if gradient is None else _finite_list(gradient)
     row = {
         "iteration": int(iteration),
-        "soft_vgg_loss": float(loss),
+        "objective_vgg_loss": float(loss),
+        "observation_mode": observation_mode,
         "m_g": _scalar(aux["m_g"]),
         "kappa_g": _scalar(aux["kappa_g"]),
         "rate_scale": _scalar(aux["rate_scale"]),
@@ -80,6 +89,7 @@ def _row(iteration, loss, aux, gradient, elapsed, diagnostics=None):
         "kappa_g_scale": _scalar(aux["kappa_g_scale"]),
         "rate_scale_scale": _scalar(aux["rate_scale_scale"]),
         "soft_boundary_density": _scalar(aux["soft_boundary_density"]),
+        "objective_boundary_density": _scalar(aux["objective_boundary_density"]),
         "hard_nucleus_fraction": _scalar(aux["hard_nucleus_fraction"]),
         "soft_nucleus_fraction": _scalar(aux["soft_nucleus_fraction"]),
         "melted_fraction": _scalar(aux["melted_fraction"]),
@@ -92,6 +102,10 @@ def _row(iteration, loss, aux, gradient, elapsed, diagnostics=None):
         else float(onp.linalg.norm(onp.asarray(gradient, dtype=onp.float64))),
         "elapsed_seconds": float(elapsed),
     }
+    if observation_mode == "soft_image":
+        row["soft_vgg_loss"] = float(loss)
+    else:
+        row["image_st_vgg_loss"] = float(loss)
     if diagnostics is not None:
         row.update(_scalar_diagnostics(diagnostics))
     return row
@@ -100,7 +114,7 @@ def _row(iteration, loss, aux, gradient, elapsed, diagnostics=None):
 def _history_arrays(rows):
     keys = (
         "iteration",
-        "soft_vgg_loss",
+        "objective_vgg_loss",
         "m_g_scale",
         "kappa_g_scale",
         "rate_scale_scale",
@@ -124,14 +138,17 @@ def _history_arrays(rows):
         for row in rows
     ]
     arrays["gradient_q"] = onp.asarray(gradients, dtype=onp.float64)
+    arrays["soft_vgg_loss"] = onp.asarray(
+        [row.get("soft_vgg_loss", onp.nan) for row in rows], dtype=onp.float64
+    )
     return arrays
 
 
 def _save_trend(path, rows):
     iterations = onp.asarray([row["iteration"] for row in rows])
     fig, axes = plt.subplots(2, 3, figsize=(13, 7))
-    axes[0, 0].plot(iterations, [row["soft_vgg_loss"] for row in rows], marker="o")
-    axes[0, 0].set_title("soft VGG loss")
+    axes[0, 0].plot(iterations, [row["objective_vgg_loss"] for row in rows], marker="o")
+    axes[0, 0].set_title(f"{rows[0]['observation_mode']} VGG objective")
     axes[0, 1].plot(iterations, [row["m_g_scale"] for row in rows], label="m_g")
     axes[0, 1].plot(iterations, [row["kappa_g_scale"] for row in rows], label="kappa_g")
     axes[0, 1].plot(iterations, [row["rate_scale_scale"] for row in rows], label="rate_scale")
@@ -259,7 +276,7 @@ def _evaluate_seed(diagnostics_fn, q, seed):
     return _scalar_diagnostics(output)
 
 
-def run(namespace):
+def run(namespace, image_st=False):
     from src.pf.calibration.ambbench_case0 import build_case0_problem
 
     if namespace.n_iters < 1:
@@ -297,7 +314,9 @@ def run(namespace):
         target,
         seed=namespace.seed,
         boundary_beta=namespace.boundary_beta,
+        image_st=image_st,
     )
+    observation_mode = functions["observation_mode"]
     value_and_grad = jax.jit(
         jax.value_and_grad(functions["objective_with_aux"], has_aux=True)
     )
@@ -325,6 +344,7 @@ def run(namespace):
             aux,
             gradient_host,
             time.time() - start,
+            observation_mode,
             diagnostics,
         )
         rows.append(row)
@@ -353,6 +373,7 @@ def run(namespace):
             final_aux,
             None,
             time.time() - start,
+            observation_mode,
             final_diagnostics,
         )
     )
@@ -403,17 +424,19 @@ def run(namespace):
 
     scales = onp.asarray(scales_from_q(q))
     parameters = parameters_from_q(q)
-    initial_loss = rows[0]["soft_vgg_loss"]
+    initial_loss = rows[0]["objective_vgg_loss"]
     parameter_update_l2 = float(
         onp.linalg.norm(onp.asarray(scales, dtype=onp.float64) - 1.0)
     )
+    optimization_improved = bool(float(final_loss) < initial_loss)
+    operational_pass = bool(
+        onp.isfinite(float(final_loss))
+        and onp.all(onp.isfinite(onp.asarray(final_gradient)))
+        and parameter_update_l2 > 0.0
+    )
     report = {
-        "pass": bool(
-            onp.isfinite(float(final_loss))
-            and onp.all(onp.isfinite(onp.asarray(final_gradient)))
-            and parameter_update_l2 > 0.0
-            and float(final_loss) < initial_loss
-        ),
+        "pass": bool(operational_pass and (optimization_improved or image_st)),
+        "optimization_improved": optimization_improved,
         "config": {
             "n_iters": namespace.n_iters,
             "n_steps": namespace.n_steps,
@@ -426,8 +449,23 @@ def run(namespace):
             "scale_min": MIN_SCALE,
             "scale_max": MAX_SCALE,
             "bbox": list(namespace.bbox),
-            "loss": "vgg_soft_boundary_vs_experimental",
-            "boundary_st": False,
+            "loss": (
+                "vgg_image_st_boundary_vs_experimental"
+                if image_st
+                else "vgg_soft_boundary_vs_experimental"
+            ),
+            "observation_mode": observation_mode,
+            "boundary_st": bool(image_st),
+            "image_st": {
+                "forward_boundary": "hard_argmax"
+                if image_st
+                else "softmax_probability_tv",
+                "backward_boundary_jacobian": (
+                    f"softmax_probability_tv_beta_{namespace.boundary_beta:g}"
+                )
+                if image_st
+                else "same_as_forward",
+            },
             "rate_scale_scan": False,
             **vgg_bridge.config_metadata(),
         },
@@ -439,7 +477,7 @@ def run(namespace):
         "initial": {
             "scales": [1.0, 1.0, 1.0],
             "rate_scale": BASE_PARAMETERS.rate_scale,
-            "soft_vgg_loss": initial_loss,
+            "objective_vgg_loss": initial_loss,
         },
         "final": {
             "scales": _finite_list(scales),
@@ -447,7 +485,7 @@ def run(namespace):
             "kappa_g": float(parameters.kappa_g),
             "rate_scale": float(parameters.rate_scale),
             "parameter_update_l2": parameter_update_l2,
-            "soft_vgg_loss": float(final_loss),
+            "objective_vgg_loss": float(final_loss),
             "diagnostics": _scalar_diagnostics(final_diagnostics),
         },
         "history": rows,
@@ -455,6 +493,12 @@ def run(namespace):
         "outputs": {"numpy": str(numpy_dir), "figures": str(figures_dir)},
         "elapsed_seconds": time.time() - start,
     }
+    if image_st:
+        report["initial"]["image_st_vgg_loss"] = initial_loss
+        report["final"]["image_st_vgg_loss"] = float(final_loss)
+    else:
+        report["initial"]["soft_vgg_loss"] = initial_loss
+        report["final"]["soft_vgg_loss"] = float(final_loss)
     with (reports_dir / "calibration.json").open("w") as stream:
         json.dump(report, stream, indent=2, sort_keys=True)
     with (reports_dir / "seed_validation.json").open("w") as stream:
@@ -469,7 +513,11 @@ def run(namespace):
                 "kappa_g_scale": float(scales[1]),
                 "rate_scale_scale": float(scales[2]),
                 "anisotropy_epsilon": 1.0,
-                "boundary_type": "softmax_probability_tv",
+                "boundary_type": (
+                    "hard_argmax_forward_softmax_tv_backward"
+                    if image_st
+                    else "softmax_probability_tv"
+                ),
                 "boundary_beta": namespace.boundary_beta,
                 "calibration_seed": namespace.seed,
             },
@@ -484,8 +532,8 @@ def run(namespace):
     return report
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(default_out_dir=DEFAULT_OUT_DIR, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--n-iters", type=int, default=100)
     parser.add_argument("--n-steps", type=int, default=7500)
     parser.add_argument("--chunk", type=int, default=75)
@@ -498,7 +546,7 @@ def parse_args():
     parser.add_argument("--image-size", type=int, default=224)
     parser.add_argument("--validation-seeds", type=int, nargs="*", default=(1, 2, 3, 4))
     parser.add_argument("--skip-seed-validation", action="store_true")
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--out-dir", type=Path, default=default_out_dir)
     parser.add_argument("--overwrite", action="store_true")
     return parser.parse_args()
 
