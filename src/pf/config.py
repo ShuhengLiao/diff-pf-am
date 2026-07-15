@@ -10,6 +10,7 @@ class MaterialConfig(NamedTuple):
 
 
 class NucleationConfig(NamedTuple):
+    liquidus_temperature: float | None = None
     sigma_p: float = 0.385
     Qd: float = 140e3
     theta_degrees: float = 4.0

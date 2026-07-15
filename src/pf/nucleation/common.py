@@ -71,13 +71,21 @@ def candidate_fields(q, episode_ready, temperature, config):
     return hard, soft
 
 
+def _liquidus_temperature(config):
+    liquidus = config.nucleation.liquidus_temperature
+    if liquidus is None:
+        return config.material.melting_temperature
+    return liquidus
+
+
 def _log_rate(temperature, undercooling, config):
     nc = config.nucleation
+    liquidus_temperature = _liquidus_temperature(config)
     theta = np.deg2rad(nc.theta_degrees)
     wetting = 0.25 * (2.0 + np.cos(theta)) * (1.0 - np.cos(theta)) ** 2
     barrier_scale = (
         16.0 * np.pi * nc.sigma_p**3
-        * config.material.melting_temperature**2 * wetting
+        * liquidus_temperature**2 * wetting
         / (3.0 * nc.latent_heat**2 * BOLTZMANN)
     )
     prefactor = (
@@ -90,10 +98,11 @@ def _log_rate(temperature, undercooling, config):
 
 def nucleation_intensity(temperature, parameters: ModelParameters, config: ModelConfig):
     nc = config.nucleation
+    liquidus_temperature = _liquidus_temperature(config)
     temperature = np.asarray(temperature)
     hard_temperature = np.clip(temperature, 1.0, 2000.0)
     hard_undercooling = np.maximum(
-        config.material.melting_temperature - hard_temperature, 1e-12
+        liquidus_temperature - hard_temperature, 1e-12
     )
     hard_log_rate = _log_rate(hard_temperature, hard_undercooling, config)
     soft_temperature = 1.0 + nc.tau_phys * jax.nn.softplus(
@@ -103,10 +112,12 @@ def nucleation_intensity(temperature, parameters: ModelParameters, config: Model
         (2000.0 - soft_temperature) / nc.tau_phys
     )
     soft_undercooling = nc.eps_temperature + nc.tau_phys * jax.nn.softplus(
-        (config.material.melting_temperature - soft_temperature) / nc.tau_phys
+        (liquidus_temperature - soft_temperature) / nc.tau_phys
     )
     soft_log_rate = _log_rate(soft_temperature, soft_undercooling, config)
-    log_measure = np.log(config.dt) + 3.0 * np.log(min(config.spacing))
+    # Phase-field domain lengths are stored in mm; the CNT rate law uses SI units.
+    spacing_m = np.asarray(config.spacing) * 1e-3
+    log_measure = np.log(config.dt) + np.sum(np.log(spacing_m))
     log_scale = np.log(np.asarray(parameters.rate_scale))
     hard_log_events = np.minimum(
         hard_log_rate + log_measure + log_scale, nc.max_log_events

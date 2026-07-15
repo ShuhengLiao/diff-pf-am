@@ -13,8 +13,17 @@ from src.pf.calibration.vgg_soft_objective import (
     scales_from_q,
 )
 from src.pf.tasks.calibrate_vgg_soft_boundary import stable_l2_norm
-from src.pf.config import MaterialConfig, ModelConfig, NucleationConfig
-from src.pf.nucleation.common import nucleation_intensity
+from src.pf.config import (
+    MaterialConfig,
+    ModelConfig,
+    ModelParameters,
+    NucleationConfig,
+)
+from src.pf.nucleation.common import (
+    _log_rate,
+    candidate_fields,
+    nucleation_intensity,
+)
 
 
 class CalibrationParameterTest(unittest.TestCase):
@@ -31,7 +40,7 @@ class CalibrationParameterTest(unittest.TestCase):
         parameters = parameters_from_q(initial_q())
         self.assertAlmostEqual(float(parameters.m_g), BASE_PARAMETERS.m_g)
         self.assertAlmostEqual(float(parameters.kappa_g), BASE_PARAMETERS.kappa_g)
-        self.assertAlmostEqual(float(parameters.rate_scale), 0.001)
+        self.assertAlmostEqual(float(parameters.rate_scale), BASE_PARAMETERS.rate_scale)
         np.testing.assert_allclose(np.asarray(scales_from_q(initial_q())), 1.0)
 
     def test_projection_preserves_positive_bounded_scales(self):
@@ -96,6 +105,94 @@ class CalibrationParameterTest(unittest.TestCase):
         gradient = np.asarray(jax.grad(loss)(initial_q()))
         self.assertTrue(np.isfinite(gradient[2]))
         self.assertNotEqual(float(gradient[2]), 0.0)
+
+    def test_cnt_uses_separate_liquidus_without_changing_allen_cahn(self):
+        shared = dict(
+            grid_shape=(2, 2, 2),
+            spacing=(2e-3, 2e-3, 2e-3),
+            dt=2e-7,
+            num_orientations=2,
+            material=MaterialConfig(
+                gas_const=8.314,
+                melting_temperature=1533.0,
+            ),
+        )
+        baseline = ModelConfig(
+            **shared,
+            nucleation=NucleationConfig(liquidus_temperature=1533.0),
+        )
+        scheme_a = ModelConfig(
+            **shared,
+            nucleation=NucleationConfig(liquidus_temperature=1609.0),
+        )
+        temperature = jnp.full((8,), 1520.0)
+        eta = jnp.asarray(
+            [[0.2, 0.7], [0.4, 0.1], [0.8, 0.3], [0.6, 0.5],
+             [0.1, 0.9], [0.3, 0.2], [0.7, 0.4], [0.5, 0.8]],
+            dtype=jnp.float32,
+        )
+        parameters = ModelParameters(rate_scale=3e-3)
+
+        baseline_intensity, baseline_soft = nucleation_intensity(
+            temperature, parameters, baseline
+        )
+        scheme_a_intensity, scheme_a_soft = nucleation_intensity(
+            temperature, parameters, scheme_a
+        )
+        self.assertTrue(
+            np.all(np.asarray(scheme_a_intensity) > np.asarray(baseline_intensity))
+        )
+        self.assertTrue(
+            np.all(np.asarray(scheme_a_soft) > np.asarray(baseline_soft))
+        )
+
+        baseline_rhs = make_allen_cahn_rhs(baseline)(eta, temperature, parameters)
+        scheme_a_rhs = make_allen_cahn_rhs(scheme_a)(eta, temperature, parameters)
+        np.testing.assert_array_equal(
+            np.asarray(scheme_a_rhs), np.asarray(baseline_rhs)
+        )
+
+        q = jnp.full((8,), 0.5)
+        episode_ready = jnp.ones((8,), dtype=bool)
+        baseline_candidate = candidate_fields(
+            q, episode_ready, temperature, baseline
+        )
+        scheme_a_candidate = candidate_fields(
+            q, episode_ready, temperature, scheme_a
+        )
+        for scheme_a_field, baseline_field in zip(
+            scheme_a_candidate, baseline_candidate
+        ):
+            np.testing.assert_array_equal(
+                np.asarray(scheme_a_field), np.asarray(baseline_field)
+            )
+
+    def test_si_volume_and_rescaled_rate_preserve_calibration_intensity(self):
+        config = ModelConfig(
+            grid_shape=(2, 2, 2),
+            spacing=(2e-3, 2e-3, 2e-3),
+            dt=2e-7,
+            num_orientations=2,
+            material=MaterialConfig(
+                gas_const=8.314,
+                melting_temperature=1533.0,
+            ),
+        )
+        temperature = jnp.asarray([1450.0])
+        intensity, _ = nucleation_intensity(
+            temperature, ModelParameters(rate_scale=3e-3), config
+        )
+
+        undercooling = config.material.melting_temperature - temperature
+        old_log_events = (
+            _log_rate(temperature, undercooling, config)
+            + jnp.log(config.dt)
+            + 3.0 * jnp.log(min(config.spacing))
+            + jnp.log(3e-12)
+        )
+        np.testing.assert_allclose(
+            np.asarray(intensity), np.asarray(jnp.exp(old_log_events)), rtol=5e-6
+        )
 
 
 if __name__ == "__main__":

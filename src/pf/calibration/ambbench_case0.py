@@ -5,7 +5,7 @@ from src.allen_cahn import make_get_T
 from src.arguments import args
 from src.neper_mesh import neper_domain
 from src.pf.allen_cahn import initialization
-from src.pf.config import MaterialConfig, ModelConfig
+from src.pf.config import MaterialConfig, ModelConfig, NucleationConfig
 from src.pf.solver import make_simulator
 
 
@@ -19,7 +19,9 @@ N_STEPS = 7500
 POWER = 285.0
 VELOCITY = 960.0
 THERMAL_PARAMETERS = (0.5125790, 0.2331401, 0.7133917)
-MELTING_TEMPERATURE = 1533.0
+SOLIDUS_TEMPERATURE = 1533.0
+LIQUIDUS_TEMPERATURE = 1609.0
+MELTING_TEMPERATURE = SOLIDUS_TEMPERATURE
 T_AMBIENT = 300.0
 CASE = "full1"
 
@@ -32,7 +34,7 @@ def configure_mesh_arguments():
     args.domain_width = L
     args.domain_height = L
     args.dt = DT
-    args.T_melt = MELTING_TEMPERATURE
+    args.T_melt = SOLIDUS_TEMPERATURE
     args.T_ambient = T_AMBIENT
     args.dim = 3
 
@@ -47,7 +49,10 @@ def model_config():
             L0=3.5e12,
             Qg=1.4e5,
             gas_const=8.314,
-            melting_temperature=MELTING_TEMPERATURE,
+            melting_temperature=SOLIDUS_TEMPERATURE,
+        ),
+        nucleation=NucleationConfig(
+            liquidus_temperature=LIQUIDUS_TEMPERATURE,
         ),
         anisotropy_epsilon=1.0,
     )

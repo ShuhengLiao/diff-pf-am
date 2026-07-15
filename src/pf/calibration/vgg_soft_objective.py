@@ -8,7 +8,7 @@ from src.pf.calibration import data_alignment
 from src.pf.config import ModelParameters
 
 
-BASE_PARAMETERS = ModelParameters(m_g=2.4e-4, kappa_g=2.77e-9, rate_scale=1e-3)
+BASE_PARAMETERS = ModelParameters(m_g=2.4e-4, kappa_g=2.77e-9, rate_scale=3e-3)
 MIN_SCALE = 0.05
 MAX_SCALE = 20.0
 BOUNDARY_BETA = 50.0
