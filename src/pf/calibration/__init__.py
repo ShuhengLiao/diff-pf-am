@@ -2,6 +2,7 @@
 
 from src.pf.calibration.vgg_soft_objective import (
     BASE_PARAMETERS,
+    FIXED_RATE_SCALE,
     MAX_SCALE,
     MIN_SCALE,
     initial_q,
@@ -12,6 +13,7 @@ from src.pf.calibration.vgg_soft_objective import (
 
 __all__ = [
     "BASE_PARAMETERS",
+    "FIXED_RATE_SCALE",
     "MAX_SCALE",
     "MIN_SCALE",
     "initial_q",

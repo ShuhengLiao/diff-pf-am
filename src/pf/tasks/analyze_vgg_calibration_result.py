@@ -29,16 +29,16 @@ def _history(report):
     )
     scales = np.asarray(
         [
-            [row["m_g_scale"], row["kappa_g_scale"], row["rate_scale_scale"]]
+            [row["m_g_scale"], row["kappa_g_scale"]]
             for row in rows
         ],
         dtype=np.float64,
     )
     gradient = np.asarray(
         [
-            [np.nan, np.nan, np.nan]
+            [np.nan, np.nan]
             if row["gradient_q"] is None
-            else row["gradient_q"]
+            else row["gradient_q"][:2]
             for row in rows
         ],
         dtype=np.float64,
@@ -132,13 +132,14 @@ def _make_analysis(report, comparison_report):
             "best_scales": {
                 "m_g": float(best_row["m_g_scale"]),
                 "kappa_g": float(best_row["kappa_g_scale"]),
-                "rate_scale": float(best_row["rate_scale_scale"]),
             },
             "final_scales": {
                 "m_g": float(scales[-1, 0]),
                 "kappa_g": float(scales[-1, 1]),
-                "rate_scale": float(scales[-1, 2]),
             },
+            "fixed_rate_scale": report.get("config", {})
+            .get("fixed_parameters", {})
+            .get("rate_scale"),
         },
         "loss_windows": [
             _linear_stats(loss, start, stop)
@@ -149,7 +150,7 @@ def _make_analysis(report, comparison_report):
                 "minimum_scale": float(scales[:, index].min()),
                 "minimum_iteration": int(scales[:, index].argmin()),
             }
-            for index, name in enumerate(("m_g", "kappa_g", "rate_scale"))
+            for index, name in enumerate(("m_g", "kappa_g"))
         },
         "surrogate_gradient_fidelity": {
             "predicted_descent_fraction": float(np.mean(predicted_change[finite] < 0.0)),
@@ -169,7 +170,7 @@ def _make_analysis(report, comparison_report):
             "gradient_norm_max": float(np.nanmax(np.linalg.norm(gradient, axis=1))),
             "absolute_gradient_share_200_300": {
                 name: float(gradient_share[index])
-                for index, name in enumerate(("m_g", "kappa_g", "rate_scale"))
+                for index, name in enumerate(("m_g", "kappa_g"))
             },
         },
         "diagnostic_change": {
@@ -235,7 +236,7 @@ def _save_figure(path, report, comparison_report, analysis):
     axis.legend(fontsize=8)
 
     axis = axes[0, 1]
-    for index, label in enumerate(("m_g", "kappa_g", "rate_scale")):
+    for index, label in enumerate(("m_g", "kappa_g")):
         axis.plot(iteration, scales[:, index], label=label)
     axis.set_title("Relative physical parameters")
     axis.set_xlabel("iteration")
@@ -243,7 +244,7 @@ def _save_figure(path, report, comparison_report, analysis):
     axis.legend(fontsize=8)
 
     axis = axes[0, 2]
-    for index, label in enumerate(("|grad m_g|", "|grad kappa_g|", "|grad rate|")):
+    for index, label in enumerate(("|grad m_g|", "|grad kappa_g|")):
         axis.plot(
             iteration,
             _centered_nanmedian(np.abs(gradient[:, index]), 11),

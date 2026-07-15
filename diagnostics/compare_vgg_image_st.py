@@ -116,7 +116,6 @@ def _save_optimization_figure(path, soft, image_st):
         for parameter, linestyle in (
             ("m_g_scale", "-"),
             ("kappa_g_scale", "--"),
-            ("rate_scale_scale", ":"),
         ):
             _plot_series(
                 axes[0, 2],

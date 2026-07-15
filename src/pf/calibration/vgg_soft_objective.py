@@ -1,4 +1,4 @@
-"""Three-parameter soft-boundary VGG calibration objective and diagnostics."""
+"""Two-parameter soft-boundary VGG calibration with fixed nucleation rate."""
 import jax
 import jax.image
 import jax.numpy as np
@@ -8,7 +8,12 @@ from src.pf.calibration import data_alignment
 from src.pf.config import ModelParameters
 
 
-BASE_PARAMETERS = ModelParameters(m_g=2.4e-4, kappa_g=2.77e-9, rate_scale=3e-3)
+FIXED_RATE_SCALE = 1e-3
+BASE_PARAMETERS = ModelParameters(
+    m_g=2.4e-4,
+    kappa_g=2.77e-9,
+    rate_scale=FIXED_RATE_SCALE,
+)
 MIN_SCALE = 0.05
 MAX_SCALE = 20.0
 BOUNDARY_BETA = 50.0
@@ -17,7 +22,7 @@ TARGET_AGI_B = 8.94
 
 
 def initial_q(dtype=np.float32):
-    return np.zeros((3,), dtype=dtype)
+    return np.zeros((2,), dtype=dtype)
 
 
 def scales_from_q(q):
@@ -29,7 +34,7 @@ def parameters_from_q(q):
     return ModelParameters(
         m_g=BASE_PARAMETERS.m_g * scales[0],
         kappa_g=BASE_PARAMETERS.kappa_g * scales[1],
-        rate_scale=BASE_PARAMETERS.rate_scale * scales[2],
+        rate_scale=FIXED_RATE_SCALE,
     )
 
 
@@ -142,22 +147,25 @@ def make_objective(
             boundary_objective = boundary_soft
         loss = vgg_bridge.vgg_feature_loss(boundary_objective)
         scales = scales_from_q(q)
+        hard_nucleus_fraction = final_state.hard.nucleus_any.mean()
+        melted_fraction = final_state.hard.melted_any.mean()
         aux = {
             "m_g": physical_parameters.m_g,
             "kappa_g": physical_parameters.kappa_g,
             "rate_scale": physical_parameters.rate_scale,
             "m_g_scale": scales[0],
             "kappa_g_scale": scales[1],
-            "rate_scale_scale": scales[2],
             "soft_boundary_density": boundary_soft.mean(),
             "soft_boundary_min": boundary_soft.min(),
             "soft_boundary_max": boundary_soft.max(),
             "objective_boundary_density": boundary_objective.mean(),
             "objective_boundary_min": boundary_objective.min(),
             "objective_boundary_max": boundary_objective.max(),
-            "hard_nucleus_fraction": final_state.hard.nucleus_any.mean(),
+            "hard_nucleus_fraction": hard_nucleus_fraction,
             "soft_nucleus_fraction": final_state.soft.nucleus_occupancy.mean(),
-            "melted_fraction": final_state.hard.melted_any.mean(),
+            "melted_fraction": melted_fraction,
+            "nucleus_coverage_of_melted_cells": hard_nucleus_fraction
+            / np.maximum(melted_fraction, 1.0 / final_state.hard.melted_any.size),
         }
         return loss, aux
 
@@ -178,6 +186,8 @@ def make_objective(
             problem["melt_pool_mask"],
             boundary_shape,
         )
+        hard_nucleus_fraction = final_state.hard.nucleus_any.mean()
+        melted_fraction = final_state.hard.melted_any.mean()
         return {
             "soft_vgg_loss": vgg_bridge.jax_forward_loss_only(soft_map),
             "hard_vgg_loss": vgg_bridge.jax_forward_loss_only(hard_map),
@@ -187,6 +197,11 @@ def make_objective(
             "soft_hard_mse": np.mean((soft_map - hard_map) ** 2),
             "agi_a": agi_a,
             "agi_b": agi_b,
+            "hard_nucleus_fraction": hard_nucleus_fraction,
+            "soft_nucleus_fraction": final_state.soft.nucleus_occupancy.mean(),
+            "melted_fraction": melted_fraction,
+            "nucleus_coverage_of_melted_cells": hard_nucleus_fraction
+            / np.maximum(melted_fraction, 1.0 / final_state.hard.melted_any.size),
             "orientation_ids": np.argmax(
                 eta.reshape(boundary_shape)[:, :, x_slice, :], axis=-1
             ),

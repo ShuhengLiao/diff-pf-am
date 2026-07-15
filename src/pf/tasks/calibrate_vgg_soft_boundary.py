@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 from src.pf.calibration import data_alignment, vgg_bridge
 from src.pf.calibration.vgg_soft_objective import (
     BASE_PARAMETERS,
+    FIXED_RATE_SCALE,
     MAX_SCALE,
     MIN_SCALE,
     initial_q,
@@ -87,16 +88,17 @@ def _row(
         "rate_scale": _scalar(aux["rate_scale"]),
         "m_g_scale": _scalar(aux["m_g_scale"]),
         "kappa_g_scale": _scalar(aux["kappa_g_scale"]),
-        "rate_scale_scale": _scalar(aux["rate_scale_scale"]),
         "soft_boundary_density": _scalar(aux["soft_boundary_density"]),
         "objective_boundary_density": _scalar(aux["objective_boundary_density"]),
         "hard_nucleus_fraction": _scalar(aux["hard_nucleus_fraction"]),
         "soft_nucleus_fraction": _scalar(aux["soft_nucleus_fraction"]),
         "melted_fraction": _scalar(aux["melted_fraction"]),
+        "nucleus_coverage_of_melted_cells": _scalar(
+            aux["nucleus_coverage_of_melted_cells"]
+        ),
         "gradient_q": gradient_values,
         "grad_q_m": None if gradient_values is None else gradient_values[0],
         "grad_q_kappa": None if gradient_values is None else gradient_values[1],
-        "grad_q_rate": None if gradient_values is None else gradient_values[2],
         "gradient_q_norm": None
         if gradient is None
         else float(onp.linalg.norm(onp.asarray(gradient, dtype=onp.float64))),
@@ -117,14 +119,12 @@ def _history_arrays(rows):
         "objective_vgg_loss",
         "m_g_scale",
         "kappa_g_scale",
-        "rate_scale_scale",
         "m_g",
         "kappa_g",
         "rate_scale",
         "gradient_q_norm",
         "grad_q_m",
         "grad_q_kappa",
-        "grad_q_rate",
     )
     arrays = {}
     for key in keys:
@@ -132,7 +132,7 @@ def _history_arrays(rows):
             [onp.nan if row[key] is None else row[key] for row in rows], dtype=onp.float64
         )
     gradients = [
-        [onp.nan, onp.nan, onp.nan]
+        [onp.nan, onp.nan]
         if row["gradient_q"] is None
         else row["gradient_q"]
         for row in rows
@@ -151,7 +151,6 @@ def _save_trend(path, rows):
     axes[0, 0].set_title(f"{rows[0]['observation_mode']} VGG objective")
     axes[0, 1].plot(iterations, [row["m_g_scale"] for row in rows], label="m_g")
     axes[0, 1].plot(iterations, [row["kappa_g_scale"] for row in rows], label="kappa_g")
-    axes[0, 1].plot(iterations, [row["rate_scale_scale"] for row in rows], label="rate_scale")
     axes[0, 1].set_title("relative scales")
     axes[0, 1].legend()
     axes[0, 2].plot(iterations, [row["gradient_q_norm"] for row in rows])
@@ -467,6 +466,8 @@ def run(namespace, image_st=False):
                 else "same_as_forward",
             },
             "rate_scale_scan": False,
+            "optimized_parameters": ["m_g", "kappa_g"],
+            "fixed_parameters": {"rate_scale": FIXED_RATE_SCALE},
             **vgg_bridge.config_metadata(),
         },
         "base_parameters": {
@@ -475,8 +476,8 @@ def run(namespace, image_st=False):
             "rate_scale": BASE_PARAMETERS.rate_scale,
         },
         "initial": {
-            "scales": [1.0, 1.0, 1.0],
-            "rate_scale": BASE_PARAMETERS.rate_scale,
+            "scales": [1.0, 1.0],
+            "rate_scale": FIXED_RATE_SCALE,
             "objective_vgg_loss": initial_loss,
         },
         "final": {
@@ -511,7 +512,7 @@ def run(namespace, image_st=False):
                 "rate_scale": float(parameters.rate_scale),
                 "m_g_scale": float(scales[0]),
                 "kappa_g_scale": float(scales[1]),
-                "rate_scale_scale": float(scales[2]),
+                "rate_scale_optimized": False,
                 "anisotropy_epsilon": 1.0,
                 "boundary_type": (
                     "hard_argmax_forward_softmax_tv_backward"

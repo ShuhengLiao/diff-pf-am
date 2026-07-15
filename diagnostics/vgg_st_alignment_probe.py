@@ -20,7 +20,6 @@ DEFAULT_LOG = Path(
     "image_st/logs/calibration.log"
 )
 DEFAULT_OUT_DIR = Path("data/local_results/pf/vgg_st_alignment_probe")
-BASE_SCALES = np.asarray([1.0, 1.0, 3.0e-3], dtype=np.float64)
 ROW_PATTERN = re.compile(
     r"iteration=(\d+) loss=([0-9.eE+-]+) m=([0-9.eE+-]+) "
     r"k=([0-9.eE+-]+) rate=([0-9.eE+-]+) grad_norm=([0-9.eE+-]+)"
@@ -38,7 +37,7 @@ def _q_from_log(path):
     iteration, loss, m_scale, kappa_scale, rate, gradient_norm = (
         float(value) for value in matches[-1].groups()
     )
-    scales = np.asarray([m_scale, kappa_scale, rate], dtype=np.float64) / BASE_SCALES
+    scales = np.asarray([m_scale, kappa_scale], dtype=np.float64)
     return {
         "iteration": int(iteration),
         "logged_loss": loss,
@@ -75,17 +74,16 @@ def save_alignment_figure(path, report, calibration_log):
     axes[0, 0].set_ylabel("VGG loss")
     axes[0, 0].legend(fontsize=8)
 
-    parameter_scales = history[:, 2:5].copy()
-    parameter_scales[:, 2] /= 3.0e-3
-    for index, label in enumerate(("m_g", "kappa_g", "rate_scale")):
+    parameter_scales = history[:, 2:4]
+    for index, label in enumerate(("m_g", "kappa_g")):
         axes[0, 1].plot(iteration, parameter_scales[:, index], label=label)
     axes[0, 1].set_title("Parameters move while hard loss stays flat")
     axes[0, 1].set_ylabel("relative scale")
     axes[0, 1].legend(fontsize=8)
 
     gradients = report["gradients_q"]
-    labels = ("m_g", "kappa_g", "rate")
-    x = np.arange(3)
+    labels = ("m_g", "kappa_g")
+    x = np.arange(2)
     width = 0.19
     for offset, (key, label) in enumerate(
         (
@@ -188,10 +186,10 @@ def run(namespace):
     )
     start = time.time()
     pair_base = np.asarray(pair_fn(q), dtype=np.float64)
-    finite_difference = np.empty((2, 3), dtype=np.float64)
+    finite_difference = np.empty((2, 2), dtype=np.float64)
     samples = []
-    for index, name in enumerate(("m_g", "kappa_g", "rate_scale")):
-        offset = np.zeros((3,), dtype=np.float32)
+    for index, name in enumerate(("m_g", "kappa_g")):
+        offset = np.zeros((2,), dtype=np.float32)
         offset[index] = namespace.delta
         minus = np.asarray(pair_fn(q - jnp.asarray(offset)), dtype=np.float64)
         plus = np.asarray(pair_fn(q + jnp.asarray(offset)), dtype=np.float64)

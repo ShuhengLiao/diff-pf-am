@@ -44,9 +44,9 @@ class CalibrationParameterTest(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(scales_from_q(initial_q())), 1.0)
 
     def test_projection_preserves_positive_bounded_scales(self):
-        q = project_q(jnp.asarray([-100.0, 0.0, 100.0]))
+        q = project_q(jnp.asarray([-100.0, 100.0]))
         scales = np.asarray(scales_from_q(q))
-        np.testing.assert_allclose(scales, [0.05, 1.0, 20.0], rtol=1e-6)
+        np.testing.assert_allclose(scales, [0.05, 20.0], rtol=1e-6)
         parameters = parameters_from_q(q)
         self.assertGreater(float(parameters.m_g), 0.0)
         self.assertGreater(float(parameters.kappa_g), 0.0)
@@ -74,7 +74,7 @@ class CalibrationParameterTest(unittest.TestCase):
             parameters = parameters_from_q(q)
             return jnp.sum(rhs(eta, temperature, parameters) * weights)
 
-        q = jnp.asarray([0.0, 0.0, 0.0])
+        q = jnp.asarray([0.0, 0.0])
         gradient = np.asarray(jax.grad(loss)(q))
         step = 1e-2
         finite_difference = np.asarray([
@@ -84,27 +84,12 @@ class CalibrationParameterTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(gradient[:2])))
         np.testing.assert_allclose(gradient[:2], finite_difference, rtol=3e-2, atol=1e-8)
 
-    def test_rate_scale_surrogate_gradient_is_finite_and_nonzero(self):
-        config = ModelConfig(
-            grid_shape=(2, 2, 2),
-            spacing=(2e-3, 2e-3, 2e-3),
-            dt=2e-7,
-            num_orientations=2,
-            material=MaterialConfig(
-                gas_const=8.314,
-                melting_temperature=1533.0,
-            ),
-        )
+    def test_rate_scale_is_fixed_outside_optimization_vector(self):
+        q = jnp.asarray([jnp.log(2.0), jnp.log(0.5)])
+        parameters = parameters_from_q(q)
 
-        def loss(q):
-            _, soft_intensity = nucleation_intensity(
-                jnp.full((8,), 1450.0), parameters_from_q(q), config
-            )
-            return jnp.sum(jnp.log1p(soft_intensity))
-
-        gradient = np.asarray(jax.grad(loss)(initial_q()))
-        self.assertTrue(np.isfinite(gradient[2]))
-        self.assertNotEqual(float(gradient[2]), 0.0)
+        self.assertEqual(initial_q().shape, (2,))
+        self.assertAlmostEqual(float(parameters.rate_scale), 1e-3)
 
     def test_cnt_uses_separate_liquidus_without_changing_allen_cahn(self):
         shared = dict(
