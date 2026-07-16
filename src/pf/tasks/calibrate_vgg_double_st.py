@@ -1,4 +1,4 @@
-"""Run double-ST VGG calibration with a detached solid-mask gradient."""
+"""Run unmasked-hard double ST with a detached soft solid-mask gradient."""
 
 from pathlib import Path
 
@@ -6,7 +6,7 @@ from src.pf.tasks.calibrate_vgg_soft_boundary import parse_args, run
 
 
 DEFAULT_OUT_DIR = Path(
-    "data/local_results/pf/vgg_double_st_solid_detached_beta100_i300"
+    "data/local_results/pf/vgg_double_st_argmax_detached_beta100_i300"
 )
 
 
@@ -22,6 +22,7 @@ def main():
         solid_only=True,
         solid_mask_tau=2.5e-4,
         detach_solid_mask_gradient=True,
+        hard_forward_solid_only=False,
     )
 
 

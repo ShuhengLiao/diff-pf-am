@@ -111,6 +111,7 @@ def make_objective(
     solid_only=False,
     solid_mask_tau=2.5e-4,
     detach_solid_mask_gradient=False,
+    hard_forward_solid_only=True,
 ):
     simulate = problem["simulate"]
     initial_eta = problem["initial_eta"]
@@ -127,7 +128,7 @@ def make_objective(
 
     def boundary_maps_from_eta(eta):
         if solid_only:
-            return boundary.solid_only_boundary_maps_from_eta(
+            soft_map, solid_hard_map = boundary.solid_only_boundary_maps_from_eta(
                 eta,
                 beta=boundary_beta,
                 solid_mask_tau=solid_mask_tau,
@@ -136,6 +137,13 @@ def make_objective(
                 x_slice=x_slice,
                 shape=boundary_shape,
             )
+            if image_st and not hard_forward_solid_only:
+                hard_map = boundary.hard_boundary_from_eta(
+                    eta, x_slice=x_slice, shape=boundary_shape
+                )
+            else:
+                hard_map = solid_hard_map
+            return soft_map, hard_map
         return (
             boundary.soft_boundary_from_eta(
                 eta,

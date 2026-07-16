@@ -292,6 +292,7 @@ def run(
     solid_only=False,
     solid_mask_tau=2.5e-4,
     detach_solid_mask_gradient=False,
+    hard_forward_solid_only=True,
 ):
     from src.pf.calibration.ambbench_case0 import build_case0_problem
 
@@ -366,6 +367,7 @@ def run(
                 solid_only=solid_only,
                 solid_mask_tau=solid_mask_tau,
                 detach_solid_mask_gradient=detach_solid_mask_gradient,
+                hard_forward_solid_only=hard_forward_solid_only,
             )
             value_and_grad = jax.jit(
                 jax.value_and_grad(
@@ -514,6 +516,9 @@ def run(
             "solid_mask_gradient_detached": bool(
                 solid_only and detach_solid_mask_gradient
             ),
+            "hard_forward_solid_only": bool(
+                image_st and solid_only and hard_forward_solid_only
+            ),
             "scale_min": MIN_SCALE,
             "scale_max": MAX_SCALE,
             "bbox": list(namespace.bbox),
@@ -526,7 +531,7 @@ def run(
             "boundary_st": bool(image_st),
             "image_st": {
                 "forward_boundary": "hard_argmax_solid_only"
-                if image_st and solid_only
+                if image_st and solid_only and hard_forward_solid_only
                 else "hard_argmax"
                 if image_st
                 else "softmax_probability_tv",
@@ -587,6 +592,8 @@ def run(
                 "anisotropy_epsilon": 1.0,
                 "boundary_type": (
                     "hard_argmax_solid_only_forward_softmax_tv_solid_only_backward"
+                    if image_st and solid_only and hard_forward_solid_only
+                    else "hard_argmax_forward_softmax_tv_solid_only_backward"
                     if image_st and solid_only
                     else "hard_argmax_forward_softmax_tv_backward"
                     if image_st
@@ -603,6 +610,9 @@ def run(
                 "solid_mask_tau": float(solid_mask_tau) if solid_only else None,
                 "solid_mask_gradient_detached": bool(
                     solid_only and detach_solid_mask_gradient
+                ),
+                "hard_forward_solid_only": bool(
+                    image_st and solid_only and hard_forward_solid_only
                 ),
                 "calibration_seed": namespace.seed,
             },
