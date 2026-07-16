@@ -108,6 +108,9 @@ def make_objective(
     seed=0,
     boundary_beta=BOUNDARY_BETA,
     image_st=False,
+    solid_only=False,
+    solid_mask_tau=2.5e-4,
+    detach_solid_mask_gradient=False,
 ):
     simulate = problem["simulate"]
     initial_eta = problem["initial_eta"]
@@ -122,26 +125,41 @@ def make_objective(
             initial_eta, thermal_parameters, parameters_from_q(q), key
         )
 
-    def soft_boundary_from_eta(eta):
-        return boundary.soft_boundary_from_eta(
-            eta,
-            beta=boundary_beta,
-            mode="softmax",
-            x_slice=x_slice,
-            shape=boundary_shape,
+    def boundary_maps_from_eta(eta):
+        if solid_only:
+            return boundary.solid_only_boundary_maps_from_eta(
+                eta,
+                beta=boundary_beta,
+                solid_mask_tau=solid_mask_tau,
+                detach_solid_mask_gradient=detach_solid_mask_gradient,
+                liquid_q_max=config.nucleation.liquid_q_max,
+                x_slice=x_slice,
+                shape=boundary_shape,
+            )
+        return (
+            boundary.soft_boundary_from_eta(
+                eta,
+                beta=boundary_beta,
+                mode="softmax",
+                x_slice=x_slice,
+                shape=boundary_shape,
+            ),
+            boundary.hard_boundary_from_eta(
+                eta, x_slice=x_slice, shape=boundary_shape
+            ),
         )
 
+    def soft_boundary_from_eta(eta):
+        return boundary_maps_from_eta(eta)[0]
+
     def hard_boundary_from_eta(eta):
-        return boundary.hard_boundary_from_eta(
-            eta, x_slice=x_slice, shape=boundary_shape
-        )
+        return boundary_maps_from_eta(eta)[1]
 
     def objective_with_aux(q):
         physical_parameters = parameters_from_q(q)
         final_state = state_from_q(q)
-        boundary_soft = soft_boundary_from_eta(final_state.eta)
+        boundary_soft, boundary_hard = boundary_maps_from_eta(final_state.eta)
         if image_st:
-            boundary_hard = hard_boundary_from_eta(final_state.eta)
             boundary_objective = boundary.image_st(boundary_hard, boundary_soft)
         else:
             boundary_objective = boundary_soft
@@ -172,8 +190,7 @@ def make_objective(
     def diagnostics(q, key=rng_key):
         final_state = state_from_q(q, key)
         eta = jax.lax.stop_gradient(final_state.eta)
-        soft_map = soft_boundary_from_eta(eta)
-        hard_map = hard_boundary_from_eta(eta)
+        soft_map, hard_map = boundary_maps_from_eta(eta)
         soft_roi = align_boundary(soft_map, target, "linear")
         hard_roi = align_boundary(hard_map, target, "nearest")
         experimental_roi = np.asarray(target["real_roi_np"], dtype=soft_roi.dtype)

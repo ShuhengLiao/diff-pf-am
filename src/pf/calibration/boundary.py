@@ -88,3 +88,48 @@ def hard_boundary_from_ids(ids):
 def hard_boundary_from_eta(eta, x_slice=50, shape=(100, 100, 100, 30)):
     ids = np.argmax(_eta_xslice(eta, x_slice=x_slice, shape=shape), axis=-1)
     return hard_boundary_from_ids(ids)
+
+
+def solid_only_boundary_maps_from_eta(
+    eta,
+    beta=100.0,
+    solid_mask_tau=2.5e-4,
+    detach_solid_mask_gradient=False,
+    liquid_q_max=1e-3,
+    x_slice=50,
+    shape=(100, 100, 100, 30),
+):
+    """Build soft/hard grain boundaries only between solid neighboring cells."""
+    values = _eta_xslice(eta, x_slice=x_slice, shape=shape)
+    q = np.sum(values**2, axis=-1)
+    norm = np.sqrt(np.sum(values**2, axis=-1, keepdims=True) + 1e-6)
+    probabilities = jax.nn.softmax(beta * values / norm, axis=-1)
+    soft_solid = jax.nn.sigmoid((q - liquid_q_max) / solid_mask_tau)
+    if detach_solid_mask_gradient:
+        soft_solid = jax.lax.stop_gradient(soft_solid)
+    hard_solid = q > liquid_q_max
+
+    soft_edge_y = 0.5 * np.sum(
+        np.abs(probabilities[:, 1:, :] - probabilities[:, :-1, :]), axis=-1
+    )
+    soft_edge_z = 0.5 * np.sum(
+        np.abs(probabilities[1:, :, :] - probabilities[:-1, :, :]), axis=-1
+    )
+    soft_edge_y *= soft_solid[:, 1:] * soft_solid[:, :-1]
+    soft_edge_z *= soft_solid[1:, :] * soft_solid[:-1, :]
+
+    ids = np.argmax(values, axis=-1)
+    hard_edge_y = (
+        (ids[:, 1:] != ids[:, :-1])
+        & hard_solid[:, 1:]
+        & hard_solid[:, :-1]
+    ).astype(values.dtype)
+    hard_edge_z = (
+        (ids[1:, :] != ids[:-1, :])
+        & hard_solid[1:, :]
+        & hard_solid[:-1, :]
+    ).astype(values.dtype)
+    return (
+        boundary_from_edges(soft_edge_y, soft_edge_z),
+        boundary_from_edges(hard_edge_y, hard_edge_z),
+    )

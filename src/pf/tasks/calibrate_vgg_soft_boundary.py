@@ -51,6 +51,15 @@ def stable_l2_norm(values):
     return np.where(scale > 0.0, scale * scaled_norm, np.asarray(0.0, dtype=values.dtype))
 
 
+def _boundary_beta_at_iteration(schedule, iteration):
+    beta = schedule[0][1]
+    for start, value in schedule[1:]:
+        if iteration < start:
+            break
+        beta = value
+    return beta
+
+
 def _scalar_diagnostics(diagnostics):
     excluded = {"orientation_ids", "soft_boundary", "hard_boundary", "soft_roi", "hard_roi"}
     return {
@@ -122,6 +131,7 @@ def _history_arrays(rows):
         "m_g",
         "kappa_g",
         "rate_scale",
+        "boundary_beta",
         "gradient_q_norm",
         "grad_q_m",
         "grad_q_kappa",
@@ -275,13 +285,32 @@ def _evaluate_seed(diagnostics_fn, q, seed):
     return _scalar_diagnostics(output)
 
 
-def run(namespace, image_st=False):
+def run(
+    namespace,
+    image_st=False,
+    boundary_beta_schedule=None,
+    solid_only=False,
+    solid_mask_tau=2.5e-4,
+    detach_solid_mask_gradient=False,
+):
     from src.pf.calibration.ambbench_case0 import build_case0_problem
 
     if namespace.n_iters < 1:
         raise ValueError("--n-iters must be positive")
     if namespace.diagnostics_interval < 1:
         raise ValueError("--diagnostics-interval must be positive")
+    if boundary_beta_schedule is None:
+        boundary_beta_schedule = ((0, namespace.boundary_beta),)
+    boundary_beta_schedule = tuple(
+        (int(start), float(beta)) for start, beta in boundary_beta_schedule
+    )
+    if not boundary_beta_schedule or boundary_beta_schedule[0][0] != 0:
+        raise ValueError("boundary beta schedule must start at iteration 0")
+    if any(
+        right[0] <= left[0]
+        for left, right in zip(boundary_beta_schedule, boundary_beta_schedule[1:])
+    ):
+        raise ValueError("boundary beta schedule starts must be strictly increasing")
     out_dir = namespace.out_dir
     reports_dir = out_dir / "reports"
     numpy_dir = out_dir / "numpy"
@@ -307,19 +336,11 @@ def run(namespace, image_st=False):
     )
     target = vgg_bridge.target_metadata()
     problem = build_case0_problem(namespace.n_steps, namespace.chunk)
-    functions = make_objective(
-        problem,
-        vgg_bridge,
-        target,
-        seed=namespace.seed,
-        boundary_beta=namespace.boundary_beta,
-        image_st=image_st,
-    )
-    observation_mode = functions["observation_mode"]
-    value_and_grad = jax.jit(
-        jax.value_and_grad(functions["objective_with_aux"], has_aux=True)
-    )
-    diagnostics_fn = jax.jit(functions["diagnostics"])
+    functions = None
+    value_and_grad = None
+    diagnostics_fn = None
+    current_boundary_beta = None
+    observation_mode = "image_st" if image_st else "soft_image"
     optimizer = optax.adam(namespace.lr)
     q = initial_q()
     optimizer_state = optimizer.init(q)
@@ -328,6 +349,36 @@ def run(namespace, image_st=False):
     start = time.time()
 
     for iteration in range(namespace.n_iters):
+        boundary_beta = _boundary_beta_at_iteration(
+            boundary_beta_schedule, iteration
+        )
+        if boundary_beta != current_boundary_beta:
+            if value_and_grad is not None:
+                del value_and_grad, diagnostics_fn, functions
+                jax.clear_caches()
+            functions = make_objective(
+                problem,
+                vgg_bridge,
+                target,
+                seed=namespace.seed,
+                boundary_beta=boundary_beta,
+                image_st=image_st,
+                solid_only=solid_only,
+                solid_mask_tau=solid_mask_tau,
+                detach_solid_mask_gradient=detach_solid_mask_gradient,
+            )
+            value_and_grad = jax.jit(
+                jax.value_and_grad(
+                    functions["objective_with_aux"], has_aux=True
+                )
+            )
+            diagnostics_fn = jax.jit(functions["diagnostics"])
+            current_boundary_beta = boundary_beta
+            print(
+                f"boundary_beta_stage iteration={iteration:04d} "
+                f"beta={boundary_beta:g}",
+                flush=True,
+            )
         (loss, aux), gradient = value_and_grad(q)
         jax.block_until_ready((loss, aux, gradient))
         gradient_host = onp.asarray(gradient)
@@ -346,11 +397,13 @@ def run(namespace, image_st=False):
             observation_mode,
             diagnostics,
         )
+        row["boundary_beta"] = current_boundary_beta
         rows.append(row)
         print(
             f"iteration={iteration:04d} loss={float(loss):.8e} "
             f"m={row['m_g_scale']:.6g} k={row['kappa_g_scale']:.6g} "
-            f"rate={row['rate_scale']:.6g} grad_norm={row['gradient_q_norm']:.6g}",
+            f"rate={row['rate_scale']:.6g} beta={current_boundary_beta:g} "
+            f"grad_norm={row['gradient_q_norm']:.6g}",
             flush=True,
         )
         if not onp.isfinite(float(loss)) or not onp.all(onp.isfinite(gradient_host)):
@@ -365,17 +418,17 @@ def run(namespace, image_st=False):
     jax.block_until_ready((final_loss, final_aux, final_gradient))
     final_diagnostics = diagnostics_fn(q, jax.random.PRNGKey(namespace.seed))
     jax.block_until_ready(final_diagnostics)
-    rows.append(
-        _row(
-            namespace.n_iters,
-            final_loss,
-            final_aux,
-            None,
-            time.time() - start,
-            observation_mode,
-            final_diagnostics,
-        )
+    final_row = _row(
+        namespace.n_iters,
+        final_loss,
+        final_aux,
+        None,
+        time.time() - start,
+        observation_mode,
+        final_diagnostics,
     )
+    final_row["boundary_beta"] = current_boundary_beta
+    rows.append(final_row)
     if initial_diagnostics is None:
         initial_diagnostics = diagnostics_fn(initial_q(), jax.random.PRNGKey(namespace.seed))
         jax.block_until_ready(initial_diagnostics)
@@ -428,14 +481,21 @@ def run(namespace, image_st=False):
         onp.linalg.norm(onp.asarray(scales, dtype=onp.float64) - 1.0)
     )
     optimization_improved = bool(float(final_loss) < initial_loss)
+    beta_changes_during_optimization = len(
+        {beta for _, beta in boundary_beta_schedule}
+    ) > 1
     operational_pass = bool(
         onp.isfinite(float(final_loss))
         and onp.all(onp.isfinite(onp.asarray(final_gradient)))
         and parameter_update_l2 > 0.0
     )
     report = {
-        "pass": bool(operational_pass and (optimization_improved or image_st)),
+        "pass": bool(
+            operational_pass
+            and (optimization_improved or image_st or beta_changes_during_optimization)
+        ),
         "optimization_improved": optimization_improved,
+        "loss_comparable_across_history": not beta_changes_during_optimization,
         "config": {
             "n_iters": namespace.n_iters,
             "n_steps": namespace.n_steps,
@@ -444,7 +504,16 @@ def run(namespace, image_st=False):
             "gradient_clip_norm": None,
             "seed": namespace.seed,
             "diagnostics_interval": namespace.diagnostics_interval,
-            "boundary_beta": namespace.boundary_beta,
+            "boundary_beta": current_boundary_beta,
+            "boundary_beta_schedule": [
+                {"start_iteration": start, "beta": beta}
+                for start, beta in boundary_beta_schedule
+            ],
+            "solid_only_boundary": bool(solid_only),
+            "solid_mask_tau": float(solid_mask_tau) if solid_only else None,
+            "solid_mask_gradient_detached": bool(
+                solid_only and detach_solid_mask_gradient
+            ),
             "scale_min": MIN_SCALE,
             "scale_max": MAX_SCALE,
             "bbox": list(namespace.bbox),
@@ -456,11 +525,13 @@ def run(namespace, image_st=False):
             "observation_mode": observation_mode,
             "boundary_st": bool(image_st),
             "image_st": {
-                "forward_boundary": "hard_argmax"
+                "forward_boundary": "hard_argmax_solid_only"
+                if image_st and solid_only
+                else "hard_argmax"
                 if image_st
                 else "softmax_probability_tv",
                 "backward_boundary_jacobian": (
-                    f"softmax_probability_tv_beta_{namespace.boundary_beta:g}"
+                    f"softmax_probability_tv_beta_{current_boundary_beta:g}"
                 )
                 if image_st
                 else "same_as_forward",
@@ -515,11 +586,24 @@ def run(namespace, image_st=False):
                 "rate_scale_optimized": False,
                 "anisotropy_epsilon": 1.0,
                 "boundary_type": (
-                    "hard_argmax_forward_softmax_tv_backward"
+                    "hard_argmax_solid_only_forward_softmax_tv_solid_only_backward"
+                    if image_st and solid_only
+                    else "hard_argmax_forward_softmax_tv_backward"
                     if image_st
+                    else "softmax_probability_tv_solid_only"
+                    if solid_only
                     else "softmax_probability_tv"
                 ),
-                "boundary_beta": namespace.boundary_beta,
+                "boundary_beta": current_boundary_beta,
+                "boundary_beta_schedule": [
+                    {"start_iteration": start, "beta": beta}
+                    for start, beta in boundary_beta_schedule
+                ],
+                "solid_only_boundary": bool(solid_only),
+                "solid_mask_tau": float(solid_mask_tau) if solid_only else None,
+                "solid_mask_gradient_detached": bool(
+                    solid_only and detach_solid_mask_gradient
+                ),
                 "calibration_seed": namespace.seed,
             },
             stream,
@@ -533,7 +617,11 @@ def run(namespace, image_st=False):
     return report
 
 
-def parse_args(default_out_dir=DEFAULT_OUT_DIR, description=__doc__):
+def parse_args(
+    default_out_dir=DEFAULT_OUT_DIR,
+    description=__doc__,
+    include_solid_mask_mode=False,
+):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--n-iters", type=int, default=100)
     parser.add_argument("--n-steps", type=int, default=7500)
@@ -549,6 +637,13 @@ def parse_args(default_out_dir=DEFAULT_OUT_DIR, description=__doc__):
     parser.add_argument("--skip-seed-validation", action="store_true")
     parser.add_argument("--out-dir", type=Path, default=default_out_dir)
     parser.add_argument("--overwrite", action="store_true")
+    if include_solid_mask_mode:
+        parser.add_argument(
+            "--solid-mask-mode",
+            choices=("solid", "none"),
+            default="solid",
+            help="use the solid-only boundary mask or the original unmasked boundary",
+        )
     return parser.parse_args()
 
 
