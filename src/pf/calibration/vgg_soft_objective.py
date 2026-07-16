@@ -112,7 +112,13 @@ def make_objective(
     solid_mask_tau=2.5e-4,
     detach_solid_mask_gradient=False,
     hard_forward_solid_only=True,
+    parameters_from_q_fn=None,
+    scales_from_q_fn=None,
 ):
+    if parameters_from_q_fn is None:
+        parameters_from_q_fn = parameters_from_q
+    if scales_from_q_fn is None:
+        scales_from_q_fn = scales_from_q
     simulate = problem["simulate"]
     initial_eta = problem["initial_eta"]
     thermal_parameters = problem["thermal_parameters"]
@@ -123,7 +129,7 @@ def make_objective(
 
     def state_from_q(q, key=rng_key):
         return simulate(
-            initial_eta, thermal_parameters, parameters_from_q(q), key
+            initial_eta, thermal_parameters, parameters_from_q_fn(q), key
         )
 
     def boundary_maps_from_eta(eta):
@@ -164,7 +170,7 @@ def make_objective(
         return boundary_maps_from_eta(eta)[1]
 
     def objective_with_aux(q):
-        physical_parameters = parameters_from_q(q)
+        physical_parameters = parameters_from_q_fn(q)
         final_state = state_from_q(q)
         boundary_soft, boundary_hard = boundary_maps_from_eta(final_state.eta)
         if image_st:
@@ -172,7 +178,7 @@ def make_objective(
         else:
             boundary_objective = boundary_soft
         loss = vgg_bridge.vgg_feature_loss(boundary_objective)
-        scales = scales_from_q(q)
+        scales = scales_from_q_fn(q)
         hard_nucleus_fraction = final_state.hard.nucleus_any.mean()
         melted_fraction = final_state.hard.melted_any.mean()
         aux = {
@@ -193,6 +199,8 @@ def make_objective(
             "nucleus_coverage_of_melted_cells": hard_nucleus_fraction
             / np.maximum(melted_fraction, 1.0 / final_state.hard.melted_any.size),
         }
+        if scales.shape[0] > 2:
+            aux["rate_scale_scale"] = scales[2]
         return loss, aux
 
     def diagnostics(q, key=rng_key):
