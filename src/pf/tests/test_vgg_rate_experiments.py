@@ -9,6 +9,8 @@ import numpy as np
 import optax
 
 from src.pf.calibration.vgg_rate_objective import (
+    FIXED_INTERVAL_PENALTY_WEIGHT,
+    OBSERVED_MAX_VGG_RATE_GRADIENT,
     RATE_INITIAL,
     RATE_LOWER_BOUND,
     RATE_UPPER_BOUND,
@@ -150,6 +152,8 @@ class VggRateExperimentTest(unittest.TestCase):
         self.assertAlmostEqual(CLIP_INITIAL_RATE_SCALE, 1e-3)
         self.assertAlmostEqual(CLIP_INIT1E2_INITIAL_RATE_SCALE, 1e-2)
         self.assertAlmostEqual(INTERVAL_INITIAL_RATE_SCALE, 1e-3)
+        self.assertEqual(FIXED_INTERVAL_PENALTY_WEIGHT, 400.0)
+        self.assertAlmostEqual(OBSERVED_MAX_VGG_RATE_GRADIENT, 33.6102257)
         self.assertAlmostEqual(LEGACY_PENALTY_INITIAL_RATE_SCALE, 1e-2)
         self.assertAlmostEqual(
             float(parameters_from_q(initial_q(), CLIP_INITIAL_RATE_SCALE).rate_scale),

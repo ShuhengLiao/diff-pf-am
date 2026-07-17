@@ -20,6 +20,7 @@ from src.pf.calibration import data_alignment, vgg_bridge
 from src.pf.calibration.vgg_rate_objective import (
     MAX_SCALE,
     MIN_SCALE,
+    OBSERVED_MAX_VGG_RATE_GRADIENT,
     RATE_INITIAL,
     RATE_LOWER_BOUND,
     RATE_UPPER_BOUND,
@@ -466,6 +467,7 @@ def run(
     gradient_clip_norm=None,
     rate_penalty_weight=0.0,
     interval_penalty=False,
+    fixed_interval_penalty_weight=None,
 ):
     from src.pf.calibration.ambbench_case0 import build_case0_problem
 
@@ -485,6 +487,11 @@ def run(
         raise ValueError("interval penalty does not use gradient clipping")
     if interval_penalty and rate_penalty_weight != 0.0:
         raise ValueError("interval penalty weight is calibrated automatically")
+    if fixed_interval_penalty_weight is not None:
+        if not interval_penalty:
+            raise ValueError("fixed interval penalty weight requires interval penalty")
+        if fixed_interval_penalty_weight <= 0.0:
+            raise ValueError("fixed interval penalty weight must be positive")
     if interval_penalty and initial_rate_scale != RATE_INITIAL:
         raise ValueError(f"interval penalty requires initial_rate_scale={RATE_INITIAL}")
 
@@ -523,12 +530,21 @@ def run(
     problem = build_case0_problem(namespace.n_steps, namespace.chunk)
     penalty_probe = []
     if interval_penalty:
-        rate_penalty_weight, penalty_probe = _calibrate_interval_penalty(
-            problem,
-            vgg_bridge,
-            target,
-            namespace.seed,
-        )
+        if fixed_interval_penalty_weight is None:
+            rate_penalty_weight, penalty_probe = _calibrate_interval_penalty(
+                problem,
+                vgg_bridge,
+                target,
+                namespace.seed,
+            )
+        else:
+            rate_penalty_weight = float(fixed_interval_penalty_weight)
+            print(
+                f"fixed_rate_penalty_weight={rate_penalty_weight:.8e} "
+                f"observed_max_abs_vgg_grad_rho="
+                f"{OBSERVED_MAX_VGG_RATE_GRADIENT:.8e}",
+                flush=True,
+            )
     optimizer = optax.adam(namespace.lr)
     q_initializer = interval_initial_q if interval_penalty else initial_q
     parameterize = (
@@ -792,13 +808,38 @@ def run(
             ),
             "rate_penalty_weight_calibration": (
                 {
+                    "mode": (
+                        "runtime_probe"
+                        if penalty_probe
+                        else "fixed_from_prior_full_model_probe"
+                    ),
                     "relative_samples": list(PENALTY_PROBE_RELATIVES),
-                    "boundary_beta_samples": [
-                        beta for _, beta in BETA_SCHEDULE
-                    ],
+                    "boundary_beta_samples": [beta for _, beta in BETA_SCHEDULE],
                     "safety_factor": PENALTY_SAFETY_FACTOR,
                     "minimum_weight": 1.0,
-                    "rule": "max(1, safety_factor * max(abs(dVGG/drho)))",
+                    "observed_max_abs_vgg_gradient_rate_relative": (
+                        max(
+                            abs(row["vgg_gradient_rate_relative"])
+                            for row in penalty_probe
+                        )
+                        if penalty_probe
+                        else OBSERVED_MAX_VGG_RATE_GRADIENT
+                    ),
+                    "unrounded_safety_weight": (
+                        PENALTY_SAFETY_FACTOR
+                        * (
+                            max(
+                                abs(row["vgg_gradient_rate_relative"])
+                                for row in penalty_probe
+                            )
+                            if penalty_probe
+                            else OBSERVED_MAX_VGG_RATE_GRADIENT
+                        )
+                    ),
+                    "selected_weight": float(rate_penalty_weight),
+                    "rounding": (
+                        None if penalty_probe else "rounded_up_to_next_hundred"
+                    ),
                 }
                 if interval_penalty
                 else None

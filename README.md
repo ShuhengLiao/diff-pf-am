@@ -72,10 +72,12 @@ loss:
 L_total = L_VGG + lambda * (ReLU(-rho) + ReLU(rho - 1))
 ```
 
-The range penalty is exactly zero for `1e-4 <= rate_scale <= 1e-2`. Before optimization, the task
-measures the VGG gradient with respect to `rho` at five rate values and all four boundary-beta stages,
-then fixes `lambda` to ten times the largest measured magnitude (with a minimum of 1). No gradient
-clipping or projection is applied to `rho`; any temporary range violation is recorded in the report.
+The range penalty is exactly zero for `1e-4 <= rate_scale <= 1e-2`. A completed full-model probe over
+five rate values and all four boundary-beta stages measured
+`max(abs(dL_VGG / d rho)) = 33.6102`; ten times that value is `336.102`, so the production workflow
+rounds upward and fixes `lambda = 400`. Production runs enter optimization directly and do not repeat
+the probe. No gradient clipping or projection is applied to `rho`; any temporary range violation is
+recorded in the report.
 
 For the current `cuhk100` run, GPU 1 is the only allowed device. Do not fall back to GPU 0:
 
@@ -89,8 +91,8 @@ uv run python -m src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty \
 ```
 
 The default output is `data/local_results/pf/vgg_single_st_solid_rate_relu_i500/`, with logs,
-parameter/gradient histories, the penalty-gradient probe, full and final-100-iteration trends, final
-maps, seed validation, and JSON reports stored in type-specific subdirectories.
+parameter/gradient histories, full and final-100-iteration trends, final maps, seed validation, and
+JSON reports stored in type-specific subdirectories.
 
 The gradient-clipped entrypoints and
 `src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty_legacy` are historical experiments retained

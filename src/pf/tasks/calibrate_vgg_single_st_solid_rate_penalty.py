@@ -1,7 +1,10 @@
 """Main single-ST solid-mask calibration with a ReLU rate-range penalty."""
 from pathlib import Path
 
-from src.pf.calibration.vgg_rate_objective import RATE_INITIAL
+from src.pf.calibration.vgg_rate_objective import (
+    FIXED_INTERVAL_PENALTY_WEIGHT,
+    RATE_INITIAL,
+)
 from src.pf.tasks.vgg_single_st_solid_rate_common import parse_args, run
 
 
@@ -21,6 +24,7 @@ def main():
         namespace,
         initial_rate_scale=INITIAL_RATE_SCALE,
         interval_penalty=True,
+        fixed_interval_penalty_weight=FIXED_INTERVAL_PENALTY_WEIGHT,
     )
 
 
