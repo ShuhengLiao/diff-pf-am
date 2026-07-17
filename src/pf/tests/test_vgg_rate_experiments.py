@@ -20,6 +20,10 @@ from src.pf.tasks.calibrate_vgg_single_st_solid_rate_clip import (
     GRADIENT_CLIP_NORM,
     INITIAL_RATE_SCALE as CLIP_INITIAL_RATE_SCALE,
 )
+from src.pf.tasks.calibrate_vgg_single_st_solid_rate_clip_init1e2 import (
+    GRADIENT_CLIP_NORM as CLIP_INIT1E2_GRADIENT_CLIP_NORM,
+    INITIAL_RATE_SCALE as CLIP_INIT1E2_INITIAL_RATE_SCALE,
+)
 from src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty import (
     INITIAL_RATE_SCALE as PENALTY_INITIAL_RATE_SCALE,
 )
@@ -118,7 +122,9 @@ class VggRateExperimentTest(unittest.TestCase):
     def test_entrypoints_use_three_parameters_and_requested_initial_rates(self):
         self.assertEqual(initial_q().shape, (3,))
         self.assertEqual(GRADIENT_CLIP_NORM, 100.0)
+        self.assertEqual(CLIP_INIT1E2_GRADIENT_CLIP_NORM, 100.0)
         self.assertAlmostEqual(CLIP_INITIAL_RATE_SCALE, 1e-3)
+        self.assertAlmostEqual(CLIP_INIT1E2_INITIAL_RATE_SCALE, 1e-2)
         self.assertAlmostEqual(PENALTY_INITIAL_RATE_SCALE, 1e-2)
         self.assertAlmostEqual(
             float(parameters_from_q(initial_q(), CLIP_INITIAL_RATE_SCALE).rate_scale),
