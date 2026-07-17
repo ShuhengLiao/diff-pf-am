@@ -82,7 +82,14 @@ def _load(root: Path):
     return cases, arrays, colors, config, shards
 
 
-def _plot_montage(path: Path, cases: dict, arrays: dict, colors: np.ndarray) -> None:
+def _plot_montage(
+    path: Path,
+    cases: dict,
+    arrays: dict,
+    colors: np.ndarray,
+    calibrated_label: str,
+    title: str,
+) -> None:
     experiments = {
         case_id: _trim_white(
             np.asarray(Image.open(f"data/ambench/EBSD/{case_id}.tif").convert("RGB"))
@@ -92,8 +99,8 @@ def _plot_montage(path: Path, cases: dict, arrays: dict, colors: np.ndarray) -> 
     figure, axes = plt.subplots(3, 5, figsize=(17.5, 9.8))
     row_labels = (
         "AM-Bench\nEBSD",
-        "Baseline\n$(1,1)$",
-        "Single-ST + mask\ncalibrated",
+        "Baseline\n$(1,1,1)$",
+        calibrated_label,
     )
     for column, case_id in enumerate(CASES):
         case_report = cases[case_id]
@@ -111,7 +118,7 @@ def _plot_montage(path: Path, cases: dict, arrays: dict, colors: np.ndarray) -> 
         axes[row, 0].set_ylabel(
             label, fontsize=13, rotation=0, ha="right", va="center", labelpad=12
         )
-    figure.suptitle("AM-Bench cases 0–4 validation", fontsize=16)
+    figure.suptitle(title, fontsize=16)
     figure.tight_layout(rect=(0.03, 0.02, 1.0, 0.95), h_pad=0.5, w_pad=0.35)
     path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(path, dpi=220, bbox_inches="tight", facecolor="white")
@@ -166,11 +173,18 @@ def _plot_change_metrics(path: Path, cases: dict) -> None:
     plt.close(figure)
 
 
-def run(root: Path) -> None:
+def run(root: Path, calibrated_label: str, title: str) -> None:
     cases, arrays, colors, config, shards = _load(root)
     montage_path = root / "figures" / "ambbench_case0_4_validation_montage.png"
     metrics_path = root / "figures" / "ambbench_case0_4_validation_metrics.png"
-    _plot_montage(montage_path, cases, arrays, colors)
+    _plot_montage(
+        montage_path,
+        cases,
+        arrays,
+        colors,
+        calibrated_label=calibrated_label,
+        title=title,
+    )
     _plot_change_metrics(metrics_path, cases)
     merged = {"orientation_colors": colors}
     for case_id, case_arrays in arrays.items():
@@ -184,6 +198,10 @@ def run(root: Path) -> None:
     report = {
         "status": "complete",
         "config": config,
+        "plot": {
+            "calibrated_label": calibrated_label,
+            "title": title,
+        },
         "shards": shards,
         "figures": {
             "montage": str(montage_path.relative_to(root)),
@@ -202,8 +220,16 @@ def run(root: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument(
+        "--calibrated-label",
+        default="Single-ST + mask\ncalibrated",
+    )
+    parser.add_argument(
+        "--title",
+        default="AM-Bench cases 0–4 validation",
+    )
     namespace = parser.parse_args()
-    run(namespace.root)
+    run(namespace.root, namespace.calibrated_label, namespace.title)
 
 
 if __name__ == "__main__":

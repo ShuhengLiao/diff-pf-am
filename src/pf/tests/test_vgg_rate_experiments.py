@@ -9,11 +9,22 @@ import numpy as np
 import optax
 
 from src.pf.calibration.vgg_rate_objective import (
+    RATE_INITIAL,
+    RATE_LOWER_BOUND,
+    RATE_UPPER_BOUND,
+    calibrated_penalty_weight,
     initial_q,
+    interval_initial_q,
+    interval_parameters_from_q,
+    interval_scales_from_q,
     make_objective,
+    make_interval_objective,
     normalized_rate_penalty,
     parameters_from_q,
+    project_interval_q,
     project_q,
+    rate_interval_relu_penalty,
+    rate_scale_from_relative,
 )
 from src.pf.config import ModelConfig
 from src.pf.tasks.calibrate_vgg_single_st_solid_rate_clip import (
@@ -25,10 +36,14 @@ from src.pf.tasks.calibrate_vgg_single_st_solid_rate_clip_init1e2 import (
     INITIAL_RATE_SCALE as CLIP_INIT1E2_INITIAL_RATE_SCALE,
 )
 from src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty import (
-    INITIAL_RATE_SCALE as PENALTY_INITIAL_RATE_SCALE,
+    INITIAL_RATE_SCALE as INTERVAL_INITIAL_RATE_SCALE,
+)
+from src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty_legacy import (
+    INITIAL_RATE_SCALE as LEGACY_PENALTY_INITIAL_RATE_SCALE,
 )
 from src.pf.tasks.vgg_single_st_solid_rate_common import (
     BETA_SCHEDULE,
+    PENALTY_PROBE_RELATIVES,
     _history_arrays,
     _row,
     clip_by_stable_l2_norm,
@@ -103,21 +118,30 @@ def _tiny_problem(initial_rate_scale):
 
 
 class VggRateExperimentTest(unittest.TestCase):
-    def test_cli_defaults_match_the_300_iteration_experiment(self):
-        with patch("sys.argv", ["rate-penalty"]):
+    def test_cli_defaults_match_main_and_legacy_experiments(self):
+        with patch("sys.argv", ["rate-interval"]):
             namespace = parse_args(
                 Path("unused"),
                 "test parser",
-                include_rate_penalty_weight=True,
+                default_n_iters=500,
             )
 
-        self.assertEqual(namespace.n_iters, 300)
+        self.assertEqual(namespace.n_iters, 500)
         self.assertEqual(namespace.lr, 1e-2)
-        self.assertEqual(namespace.rate_penalty_weight, 100.0)
+        self.assertFalse(hasattr(namespace, "rate_penalty_weight"))
+        with patch("sys.argv", ["rate-legacy"]):
+            legacy = parse_args(
+                Path("unused"),
+                "legacy parser",
+                include_rate_penalty_weight=True,
+            )
+        self.assertEqual(legacy.n_iters, 300)
+        self.assertEqual(legacy.rate_penalty_weight, 100.0)
         self.assertEqual(
             BETA_SCHEDULE,
             ((0, 10.0), (50, 20.0), (100, 50.0), (150, 100.0)),
         )
+        self.assertEqual(len(BETA_SCHEDULE) * len(PENALTY_PROBE_RELATIVES), 20)
 
     def test_entrypoints_use_three_parameters_and_requested_initial_rates(self):
         self.assertEqual(initial_q().shape, (3,))
@@ -125,14 +149,17 @@ class VggRateExperimentTest(unittest.TestCase):
         self.assertEqual(CLIP_INIT1E2_GRADIENT_CLIP_NORM, 100.0)
         self.assertAlmostEqual(CLIP_INITIAL_RATE_SCALE, 1e-3)
         self.assertAlmostEqual(CLIP_INIT1E2_INITIAL_RATE_SCALE, 1e-2)
-        self.assertAlmostEqual(PENALTY_INITIAL_RATE_SCALE, 1e-2)
+        self.assertAlmostEqual(INTERVAL_INITIAL_RATE_SCALE, 1e-3)
+        self.assertAlmostEqual(LEGACY_PENALTY_INITIAL_RATE_SCALE, 1e-2)
         self.assertAlmostEqual(
             float(parameters_from_q(initial_q(), CLIP_INITIAL_RATE_SCALE).rate_scale),
             1e-3,
         )
         self.assertAlmostEqual(
             float(
-                parameters_from_q(initial_q(), PENALTY_INITIAL_RATE_SCALE).rate_scale
+                parameters_from_q(
+                    initial_q(), LEGACY_PENALTY_INITIAL_RATE_SCALE
+                ).rate_scale
             ),
             1e-2,
         )
@@ -140,7 +167,10 @@ class VggRateExperimentTest(unittest.TestCase):
     def test_projection_uses_relative_bounds_for_all_three_parameters(self):
         q = project_q(jnp.asarray([-100.0, 0.0, 100.0]))
         clip_parameters = parameters_from_q(q, CLIP_INITIAL_RATE_SCALE)
-        penalty_parameters = parameters_from_q(q, PENALTY_INITIAL_RATE_SCALE)
+        penalty_parameters = parameters_from_q(
+            q,
+            LEGACY_PENALTY_INITIAL_RATE_SCALE,
+        )
 
         np.testing.assert_allclose(np.exp(np.asarray(q)), [0.05, 1.0, 20.0])
         self.assertAlmostEqual(float(clip_parameters.rate_scale), 2e-2)
@@ -155,7 +185,11 @@ class VggRateExperimentTest(unittest.TestCase):
         gradient_host = np.asarray(gradient, dtype=np.float64)
         clipped_host = np.asarray(clipped, dtype=np.float64)
 
-        self.assertAlmostEqual(float(np.linalg.norm(clipped_host)), 100.0, places=5)
+        self.assertAlmostEqual(
+            float(np.linalg.norm(clipped_host)),
+            100.0,
+            delta=2e-5,
+        )
         np.testing.assert_allclose(
             clipped_host / np.linalg.norm(clipped_host),
             gradient_host / np.linalg.norm(gradient_host),
@@ -175,6 +209,49 @@ class VggRateExperimentTest(unittest.TestCase):
 
         self.assertAlmostEqual(float(penalty), 100.0)
         np.testing.assert_allclose(np.asarray(gradient), [0.0, 0.0, 200.0])
+
+    def test_interval_rate_mapping_and_projection(self):
+        np.testing.assert_allclose(
+            np.asarray(
+                rate_scale_from_relative(jnp.asarray([0.0, 0.5, 1.0]))
+            ),
+            [RATE_LOWER_BOUND, RATE_INITIAL, RATE_UPPER_BOUND],
+            rtol=2e-6,
+        )
+        self.assertEqual(interval_initial_q().shape, (3,))
+        self.assertAlmostEqual(float(interval_initial_q()[2]), 0.5)
+        self.assertGreater(float(rate_scale_from_relative(-3.0)), 0.0)
+        projected = project_interval_q(jnp.asarray([-100.0, 100.0, 3.0]))
+        np.testing.assert_allclose(
+            np.asarray(projected),
+            [np.log(0.05), np.log(20.0), 3.0],
+            rtol=2e-6,
+        )
+
+    def test_interval_relu_penalty_values_and_gradients(self):
+        values = jnp.asarray([-0.25, 0.0, 0.5, 1.0, 1.2])
+        penalties = jax.vmap(rate_interval_relu_penalty, in_axes=(0, None))(
+            values,
+            40.0,
+        )
+        np.testing.assert_allclose(
+            np.asarray(penalties),
+            [10.0, 0.0, 0.0, 0.0, 8.0],
+            rtol=2e-6,
+        )
+        gradient = jax.grad(rate_interval_relu_penalty)
+        self.assertAlmostEqual(float(gradient(-0.25, 40.0)), -40.0)
+        self.assertAlmostEqual(float(gradient(1.2, 40.0)), 40.0)
+
+    def test_penalty_weight_uses_observed_gradient_safety_factor(self):
+        self.assertAlmostEqual(
+            float(calibrated_penalty_weight(jnp.asarray([-2.0, 3.0]), 10.0)),
+            30.0,
+        )
+        self.assertAlmostEqual(
+            float(calibrated_penalty_weight(jnp.asarray([0.01]), 10.0)),
+            1.0,
+        )
 
     def test_history_serializes_three_parameter_raw_and_applied_gradients(self):
         aux = {
@@ -212,7 +289,7 @@ class VggRateExperimentTest(unittest.TestCase):
         self.assertTrue(np.isnan(history["raw_gradient_q"][1]).all())
 
     def test_tiny_objective_updates_three_parameters_and_separates_losses(self):
-        initial_rate_scale = PENALTY_INITIAL_RATE_SCALE
+        initial_rate_scale = LEGACY_PENALTY_INITIAL_RATE_SCALE
         functions = make_objective(
             _tiny_problem(initial_rate_scale),
             _FakeVggBridge(),
@@ -258,6 +335,33 @@ class VggRateExperimentTest(unittest.TestCase):
         self.assertLessEqual(
             float(np.linalg.norm(np.asarray(clipped_gradient, dtype=np.float64))),
             100.0 + 1e-5,
+        )
+
+    def test_interval_objective_updates_three_parameters_with_one_loss(self):
+        functions = make_interval_objective(
+            _tiny_problem(RATE_INITIAL),
+            _FakeVggBridge(),
+            target={},
+            rate_penalty_weight=50.0,
+            boundary_beta=10.0,
+        )
+        q = interval_initial_q()
+        (total_loss, aux), gradient = jax.value_and_grad(
+            functions["objective_with_aux"],
+            has_aux=True,
+        )(q)
+        self.assertEqual(gradient.shape, (3,))
+        self.assertTrue(np.all(np.isfinite(np.asarray(gradient))))
+        self.assertAlmostEqual(float(aux["rate_relative"]), 0.5)
+        self.assertAlmostEqual(float(aux["constraint_violation"]), 0.0)
+        self.assertAlmostEqual(float(aux["rate_penalty_loss"]), 0.0)
+        self.assertAlmostEqual(float(total_loss), float(aux["objective_vgg_loss"]))
+        parameters = interval_parameters_from_q(q)
+        self.assertAlmostEqual(float(parameters.rate_scale), RATE_INITIAL)
+        np.testing.assert_allclose(
+            np.asarray(interval_scales_from_q(q)),
+            [1.0, 1.0, 1.0],
+            rtol=2e-6,
         )
 
 

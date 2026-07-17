@@ -1,25 +1,26 @@
-"""Optimize three parameters with single ST, a solid mask, and a rate penalty."""
+"""Main single-ST solid-mask calibration with a ReLU rate-range penalty."""
 from pathlib import Path
 
+from src.pf.calibration.vgg_rate_objective import RATE_INITIAL
 from src.pf.tasks.vgg_single_st_solid_rate_common import parse_args, run
 
 
 DEFAULT_OUT_DIR = Path(
-    "data/local_results/pf/vgg_single_st_solid_rate_penalty_i300"
+    "data/local_results/pf/vgg_single_st_solid_rate_relu_i500"
 )
-INITIAL_RATE_SCALE = 1e-2
+INITIAL_RATE_SCALE = RATE_INITIAL
 
 
 def main():
     namespace = parse_args(
         DEFAULT_OUT_DIR,
         __doc__,
-        include_rate_penalty_weight=True,
+        default_n_iters=500,
     )
     run(
         namespace,
         initial_rate_scale=INITIAL_RATE_SCALE,
-        rate_penalty_weight=namespace.rate_penalty_weight,
+        interval_penalty=True,
     )
 
 

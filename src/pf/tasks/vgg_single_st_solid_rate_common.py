@@ -20,11 +20,20 @@ from src.pf.calibration import data_alignment, vgg_bridge
 from src.pf.calibration.vgg_rate_objective import (
     MAX_SCALE,
     MIN_SCALE,
+    RATE_INITIAL,
+    RATE_LOWER_BOUND,
+    RATE_UPPER_BOUND,
     SOLID_MASK_TAU,
     base_parameters,
+    calibrated_penalty_weight,
     initial_q,
+    interval_initial_q,
+    interval_parameters_from_q,
+    interval_scales_from_q,
     make_objective,
+    make_interval_objective,
     parameters_from_q,
+    project_interval_q,
     project_q,
     scales_from_q,
 )
@@ -43,6 +52,9 @@ from src.pf.tasks.calibrate_vgg_soft_boundary import (
 
 BETA_SCHEDULE = ((0, 10.0), (50, 20.0), (100, 50.0), (150, 100.0))
 DIAGNOSTICS_INTERVAL = 10
+PENALTY_PROBE_RELATIVES = (0.0, 0.25, 0.5, 0.75, 1.0)
+PENALTY_SAFETY_FACTOR = 10.0
+CONVERGENCE_TAIL_LENGTH = 100
 
 
 def clip_by_stable_l2_norm(values, max_norm):
@@ -93,6 +105,19 @@ def _row(
         "m_g_scale": _scalar(aux["m_g_scale"]),
         "kappa_g_scale": _scalar(aux["kappa_g_scale"]),
         "rate_scale_scale": _scalar(aux["rate_scale_scale"]),
+        "rate_relative": _scalar(aux.get("rate_relative", onp.nan)),
+        "constraint_violation": _scalar(
+            aux.get("constraint_violation", 0.0)
+        ),
+        "lower_constraint_violation": _scalar(
+            aux.get("lower_constraint_violation", 0.0)
+        ),
+        "upper_constraint_violation": _scalar(
+            aux.get("upper_constraint_violation", 0.0)
+        ),
+        "rate_penalty_weight": _scalar(
+            aux.get("rate_penalty_weight", 0.0)
+        ),
         "soft_boundary_density": _scalar(aux["soft_boundary_density"]),
         "objective_boundary_density": _scalar(aux["objective_boundary_density"]),
         "hard_nucleus_fraction": _scalar(aux["hard_nucleus_fraction"]),
@@ -132,6 +157,11 @@ def _history_arrays(rows):
         "m_g_scale",
         "kappa_g_scale",
         "rate_scale_scale",
+        "rate_relative",
+        "constraint_violation",
+        "lower_constraint_violation",
+        "upper_constraint_violation",
+        "rate_penalty_weight",
         "m_g",
         "kappa_g",
         "rate_scale",
@@ -193,12 +223,19 @@ def _save_trend(path, rows):
         [row["kappa_g_scale"] for row in rows],
         label="kappa_g",
     )
-    axes[0, 1].plot(
-        iterations,
-        [row["rate_scale_scale"] for row in rows],
-        label="rate_scale",
-    )
-    axes[0, 1].set_title("relative scales")
+    rate_relative = onp.asarray([row["rate_relative"] for row in rows])
+    if onp.all(onp.isfinite(rate_relative)):
+        axes[0, 1].plot(iterations, rate_relative, label="rate rho")
+        axes[0, 1].axhline(0.0, color="0.5", linestyle="--", linewidth=0.8)
+        axes[0, 1].axhline(1.0, color="0.5", linestyle="--", linewidth=0.8)
+        axes[0, 1].set_title("material scales and rate rho")
+    else:
+        axes[0, 1].plot(
+            iterations,
+            [row["rate_scale_scale"] for row in rows],
+            label="rate_scale",
+        )
+        axes[0, 1].set_title("relative scales")
     axes[0, 1].legend()
 
     axes[0, 2].plot(
@@ -254,13 +291,140 @@ def _save_trend(path, rows):
     plt.close(fig)
 
 
+def _calibrate_interval_penalty(problem, bridge, target, seed):
+    """Probe VGG-only rate gradients and return one fixed ReLU wall slope."""
+    probe_rows = []
+    rate_gradients = []
+    for _, boundary_beta in BETA_SCHEDULE:
+        functions = make_interval_objective(
+            problem,
+            bridge,
+            target,
+            rate_penalty_weight=0.0,
+            seed=seed,
+            boundary_beta=boundary_beta,
+        )
+        value_and_grad = jax.jit(
+            jax.value_and_grad(functions["objective_with_aux"], has_aux=True)
+        )
+        for rate_relative in PENALTY_PROBE_RELATIVES:
+            q = interval_initial_q().at[2].set(rate_relative)
+            (_, aux), gradient = value_and_grad(q)
+            jax.block_until_ready((aux, gradient))
+            row = {
+                "boundary_beta": float(boundary_beta),
+                "rate_relative": float(rate_relative),
+                "rate_scale": _scalar(aux["rate_scale"]),
+                "vgg_loss": _scalar(aux["objective_vgg_loss"]),
+                "vgg_gradient_rate_relative": _scalar(gradient[2]),
+            }
+            probe_rows.append(row)
+            rate_gradients.append(row["vgg_gradient_rate_relative"])
+            print(
+                "penalty_probe "
+                f"beta={boundary_beta:g} rho={rate_relative:.2f} "
+                f"rate={row['rate_scale']:.6g} "
+                f"vgg={row['vgg_loss']:.8e} "
+                f"grad_rho={row['vgg_gradient_rate_relative']:.8e}",
+                flush=True,
+            )
+        del value_and_grad, functions
+        jax.clear_caches()
+    weight = float(
+        calibrated_penalty_weight(
+            np.asarray(rate_gradients),
+            PENALTY_SAFETY_FACTOR,
+        )
+    )
+    print(
+        f"calibrated_rate_penalty_weight={weight:.8e} "
+        f"safety_factor={PENALTY_SAFETY_FACTOR:g}",
+        flush=True,
+    )
+    return weight, probe_rows
+
+
+def _linear_summary(iterations, values):
+    iterations = onp.asarray(iterations, dtype=onp.float64)
+    values = onp.asarray(values, dtype=onp.float64)
+    slope, intercept = onp.polyfit(iterations, values, 1)
+    return {
+        "slope_per_iteration": float(slope),
+        "intercept": float(intercept),
+        "minimum": float(values.min()),
+        "maximum": float(values.max()),
+        "span": float(values.max() - values.min()),
+        "first": float(values[0]),
+        "final": float(values[-1]),
+    }
+
+
+def _convergence_diagnostics(rows, tail_length=CONVERGENCE_TAIL_LENGTH):
+    tail = rows[-min(len(rows), tail_length) :]
+    iterations = [row["iteration"] for row in tail]
+    vgg_values = onp.asarray([row["objective_vgg_loss"] for row in rows])
+    total_values = onp.asarray([row["total_loss"] for row in rows])
+    relative_values = onp.asarray([row["rate_relative"] for row in rows])
+    violation_values = onp.asarray(
+        [row["constraint_violation"] for row in rows]
+    )
+    tail_m_log = onp.log([row["m_g_scale"] for row in tail])
+    tail_k_log = onp.log([row["kappa_g_scale"] for row in tail])
+    tail_relative = onp.asarray([row["rate_relative"] for row in tail])
+    best_vgg_index = int(vgg_values.argmin())
+    best_total_index = int(total_values.argmin())
+    return {
+        "tail_length": len(tail),
+        "tail_start_iteration": int(iterations[0]),
+        "tail_end_iteration": int(iterations[-1]),
+        "tail_vgg_loss": _linear_summary(
+            iterations,
+            [row["objective_vgg_loss"] for row in tail],
+        ),
+        "tail_total_loss": _linear_summary(
+            iterations,
+            [row["total_loss"] for row in tail],
+        ),
+        "tail_parameter_spans": {
+            "log_m_g_scale": float(tail_m_log.max() - tail_m_log.min()),
+            "log_kappa_g_scale": float(tail_k_log.max() - tail_k_log.min()),
+            "rate_relative": float(tail_relative.max() - tail_relative.min()),
+        },
+        "best_vgg": {
+            "iteration": int(rows[best_vgg_index]["iteration"]),
+            "loss": float(vgg_values[best_vgg_index]),
+            "final_minus_best": float(vgg_values[-1] - vgg_values[best_vgg_index]),
+        },
+        "best_total": {
+            "iteration": int(rows[best_total_index]["iteration"]),
+            "loss": float(total_values[best_total_index]),
+            "final_minus_best": float(
+                total_values[-1] - total_values[best_total_index]
+            ),
+        },
+        "constraint": {
+            "violating_evaluations": int(onp.count_nonzero(violation_values > 0.0)),
+            "maximum_relative_violation": float(violation_values.max()),
+            "minimum_rate_relative": float(relative_values.min()),
+            "maximum_rate_relative": float(relative_values.max()),
+            "minimum_rate_scale": float(
+                min(row["rate_scale"] for row in rows)
+            ),
+            "maximum_rate_scale": float(
+                max(row["rate_scale"] for row in rows)
+            ),
+        },
+    }
+
+
 def parse_args(
     default_out_dir,
     description,
     include_rate_penalty_weight=False,
+    default_n_iters=300,
 ):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--n-iters", type=int, default=300)
+    parser.add_argument("--n-iters", type=int, default=default_n_iters)
     parser.add_argument("--n-steps", type=int, default=7500)
     parser.add_argument("--chunk", type=int, default=75)
     parser.add_argument("--lr", type=float, default=1e-2)
@@ -301,6 +465,7 @@ def run(
     initial_rate_scale,
     gradient_clip_norm=None,
     rate_penalty_weight=0.0,
+    interval_penalty=False,
 ):
     from src.pf.calibration.ambbench_case0 import build_case0_problem
 
@@ -316,10 +481,19 @@ def run(
         raise ValueError("--rate-penalty-weight must be nonnegative")
     if gradient_clip_norm is not None and rate_penalty_weight != 0.0:
         raise ValueError("gradient clipping and rate penalty are separate experiments")
+    if interval_penalty and gradient_clip_norm is not None:
+        raise ValueError("interval penalty does not use gradient clipping")
+    if interval_penalty and rate_penalty_weight != 0.0:
+        raise ValueError("interval penalty weight is calibrated automatically")
+    if interval_penalty and initial_rate_scale != RATE_INITIAL:
+        raise ValueError(f"interval penalty requires initial_rate_scale={RATE_INITIAL}")
 
-    strategy = (
-        "global_l2_clip" if gradient_clip_norm is not None else "rate_penalty"
-    )
+    if interval_penalty:
+        strategy = "interval_relu_penalty"
+    elif gradient_clip_norm is not None:
+        strategy = "global_l2_clip"
+    else:
+        strategy = "normalized_square_rate_penalty"
     out_dir = namespace.out_dir
     reports_dir = out_dir / "reports"
     numpy_dir = out_dir / "numpy"
@@ -328,10 +502,12 @@ def run(
         numpy_dir / "parameter_history.npz",
         numpy_dir / "gradient_history.npz",
         numpy_dir / "final_state_summary.npz",
+        numpy_dir / "penalty_probe.npz",
         reports_dir / "calibration.json",
         reports_dir / "seed_validation.json",
         reports_dir / "final_parameters.json",
         figures_dir / "optimization_trend.png",
+        figures_dir / "optimization_tail.png",
         figures_dir / "boundary_comparison.png",
         figures_dir / "soft_experimental_alignment.png",
         figures_dir / "seed_validation.png",
@@ -345,8 +521,25 @@ def run(
     )
     target = vgg_bridge.target_metadata()
     problem = build_case0_problem(namespace.n_steps, namespace.chunk)
+    penalty_probe = []
+    if interval_penalty:
+        rate_penalty_weight, penalty_probe = _calibrate_interval_penalty(
+            problem,
+            vgg_bridge,
+            target,
+            namespace.seed,
+        )
     optimizer = optax.adam(namespace.lr)
-    q = initial_q()
+    q_initializer = interval_initial_q if interval_penalty else initial_q
+    parameterize = (
+        interval_parameters_from_q
+        if interval_penalty
+        else lambda values: parameters_from_q(values, initial_rate_scale)
+    )
+    scale_values = interval_scales_from_q if interval_penalty else scales_from_q
+    project_values = project_interval_q if interval_penalty else project_q
+    objective_builder = make_interval_objective if interval_penalty else make_objective
+    q = q_initializer()
     optimizer_state = optimizer.init(q)
     functions = None
     value_and_grad = None
@@ -362,14 +555,18 @@ def run(
             if value_and_grad is not None:
                 del value_and_grad, diagnostics_fn, functions
                 jax.clear_caches()
-            functions = make_objective(
+            objective_kwargs = {
+                "rate_penalty_weight": rate_penalty_weight,
+                "seed": namespace.seed,
+                "boundary_beta": boundary_beta,
+            }
+            if not interval_penalty:
+                objective_kwargs["initial_rate_scale"] = initial_rate_scale
+            functions = objective_builder(
                 problem,
                 vgg_bridge,
                 target,
-                initial_rate_scale=initial_rate_scale,
-                rate_penalty_weight=rate_penalty_weight,
-                seed=namespace.seed,
-                boundary_beta=boundary_beta,
+                **objective_kwargs,
             )
             value_and_grad = jax.jit(
                 jax.value_and_grad(functions["objective_with_aux"], has_aux=True)
@@ -416,7 +613,10 @@ def run(
             f"vgg={row['objective_vgg_loss']:.8e} "
             f"penalty={row['rate_penalty_loss']:.8e} "
             f"m={row['m_g_scale']:.6g} k={row['kappa_g_scale']:.6g} "
-            f"rate={row['rate_scale']:.6g} beta={current_boundary_beta:g} "
+            f"rate={row['rate_scale']:.6g} "
+            f"rho={row['rate_relative']:.6g} "
+            f"violation={row['constraint_violation']:.6g} "
+            f"beta={current_boundary_beta:g} "
             f"raw_grad_norm={row['raw_gradient_q_norm']:.6g} "
             f"applied_grad_norm={row['applied_gradient_q_norm']:.6g}",
             flush=True,
@@ -437,7 +637,7 @@ def run(
             optimizer_state,
             q,
         )
-        q_next = project_q(optax.apply_updates(q, updates))
+        q_next = project_values(optax.apply_updates(q, updates))
         if iteration == 0 and onp.array_equal(onp.asarray(q_next), onp.asarray(q)):
             raise FloatingPointError("optimizer produced no initial parameter update")
         q = q_next
@@ -459,7 +659,7 @@ def run(
     )
     if initial_diagnostics is None:
         initial_diagnostics = diagnostics_fn(
-            initial_q(),
+            q_initializer(),
             jax.random.PRNGKey(namespace.seed),
         )
         jax.block_until_ready(initial_diagnostics)
@@ -470,7 +670,7 @@ def run(
             seed_validation.append(
                 {
                     "seed": int(seed),
-                    "initial": _evaluate_seed(diagnostics_fn, initial_q(), seed),
+                    "initial": _evaluate_seed(diagnostics_fn, q_initializer(), seed),
                     "final": _evaluate_seed(diagnostics_fn, q, seed),
                 }
             )
@@ -507,7 +707,30 @@ def run(
         ),
         orientation_ids=onp.asarray(final_diagnostics["orientation_ids"]),
     )
+    if penalty_probe:
+        onp.savez(
+            numpy_dir / "penalty_probe.npz",
+            boundary_beta=onp.asarray(
+                [row["boundary_beta"] for row in penalty_probe]
+            ),
+            rate_relative=onp.asarray(
+                [row["rate_relative"] for row in penalty_probe]
+            ),
+            rate_scale=onp.asarray(
+                [row["rate_scale"] for row in penalty_probe]
+            ),
+            vgg_loss=onp.asarray([row["vgg_loss"] for row in penalty_probe]),
+            vgg_gradient_rate_relative=onp.asarray(
+                [row["vgg_gradient_rate_relative"] for row in penalty_probe]
+            ),
+            calibrated_penalty_weight=onp.asarray(rate_penalty_weight),
+            safety_factor=onp.asarray(PENALTY_SAFETY_FACTOR),
+        )
     _save_trend(figures_dir / "optimization_trend.png", rows)
+    _save_trend(
+        figures_dir / "optimization_tail.png",
+        rows[-min(len(rows), CONVERGENCE_TAIL_LENGTH) :],
+    )
     _save_boundary_figure(
         figures_dir / "boundary_comparison.png",
         target,
@@ -524,8 +747,8 @@ def run(
     if seed_validation:
         _save_seed_validation(figures_dir / "seed_validation.png", seed_validation)
 
-    scales = onp.asarray(scales_from_q(q))
-    parameters = parameters_from_q(q, initial_rate_scale)
+    scales = onp.asarray(scale_values(q))
+    parameters = parameterize(q)
     initial_total_loss = rows[0]["total_loss"]
     initial_vgg_loss = rows[0]["objective_vgg_loss"]
     parameter_update_l2 = float(
@@ -538,6 +761,7 @@ def run(
         and parameter_update_l2 > 0.0
     )
     base = base_parameters(initial_rate_scale)
+    convergence = _convergence_diagnostics(rows) if interval_penalty else None
     report = {
         "pass": operational_pass,
         "total_loss_improved": bool(rows[-1]["total_loss"] < initial_total_loss),
@@ -560,11 +784,28 @@ def run(
             "gradient_clip_norm": gradient_clip_norm,
             "rate_penalty_weight": float(rate_penalty_weight),
             "rate_penalty_formula": (
-                "weight * (rate_scale / initial_rate_scale)^2"
+                "weight * (relu(-rate_relative) + relu(rate_relative - 1))"
+                if interval_penalty
+                else "weight * (rate_scale / initial_rate_scale)^2"
                 if rate_penalty_weight != 0.0
                 else None
             ),
-            "rate_decrease_is_soft_only": bool(rate_penalty_weight != 0.0),
+            "rate_penalty_weight_calibration": (
+                {
+                    "relative_samples": list(PENALTY_PROBE_RELATIVES),
+                    "boundary_beta_samples": [
+                        beta for _, beta in BETA_SCHEDULE
+                    ],
+                    "safety_factor": PENALTY_SAFETY_FACTOR,
+                    "minimum_weight": 1.0,
+                    "rule": "max(1, safety_factor * max(abs(dVGG/drho)))",
+                }
+                if interval_penalty
+                else None
+            ),
+            "rate_decrease_is_soft_only": bool(
+                rate_penalty_weight != 0.0 and not interval_penalty
+            ),
             "seed": namespace.seed,
             "diagnostics_interval": namespace.diagnostics_interval,
             "boundary_beta": current_boundary_beta,
@@ -577,8 +818,20 @@ def run(
             "solid_mask_gradient_detached": False,
             "scale_min": MIN_SCALE,
             "scale_max": MAX_SCALE,
+            "rate_lower_bound": RATE_LOWER_BOUND if interval_penalty else None,
+            "rate_upper_bound": RATE_UPPER_BOUND if interval_penalty else None,
+            "rate_parameterization": (
+                "rate_scale = 1e-4 * 100 ** rate_relative"
+                if interval_penalty
+                else "rate_scale = initial_rate_scale * exp(q_rate)"
+            ),
+            "rate_relative_projected": False if interval_penalty else None,
             "bbox": list(namespace.bbox),
-            "loss": "vgg_soft_boundary_plus_optional_rate_penalty",
+            "loss": (
+                "vgg_soft_boundary_plus_interval_relu_rate_penalty"
+                if interval_penalty
+                else "vgg_soft_boundary_plus_optional_rate_penalty"
+            ),
             "observation_mode": "soft_image",
             "boundary_st": False,
             "nucleation_st": True,
@@ -594,6 +847,7 @@ def run(
         "initial": {
             "scales": [1.0, 1.0, 1.0],
             "rate_scale": float(initial_rate_scale),
+            "rate_relative": rows[0]["rate_relative"],
             "total_loss": initial_total_loss,
             "objective_vgg_loss": initial_vgg_loss,
             "rate_penalty_loss": rows[0]["rate_penalty_loss"],
@@ -603,12 +857,16 @@ def run(
             "m_g": float(parameters.m_g),
             "kappa_g": float(parameters.kappa_g),
             "rate_scale": float(parameters.rate_scale),
+            "rate_relative": rows[-1]["rate_relative"],
+            "constraint_violation": rows[-1]["constraint_violation"],
             "parameter_update_l2": parameter_update_l2,
             "total_loss": rows[-1]["total_loss"],
             "objective_vgg_loss": rows[-1]["objective_vgg_loss"],
             "rate_penalty_loss": rows[-1]["rate_penalty_loss"],
             "diagnostics": _scalar_diagnostics(final_diagnostics),
         },
+        "penalty_probe": penalty_probe,
+        "convergence_diagnostics": convergence,
         "history": rows,
         "seed_validation": seed_validation,
         "outputs": {"numpy": str(numpy_dir), "figures": str(figures_dir)},
@@ -624,6 +882,8 @@ def run(
                 "m_g": float(parameters.m_g),
                 "kappa_g": float(parameters.kappa_g),
                 "rate_scale": float(parameters.rate_scale),
+                "rate_relative": rows[-1]["rate_relative"],
+                "constraint_violation": rows[-1]["constraint_violation"],
                 "m_g_scale": float(scales[0]),
                 "kappa_g_scale": float(scales[1]),
                 "rate_scale_scale": float(scales[2]),
@@ -632,6 +892,12 @@ def run(
                 "experiment_strategy": strategy,
                 "gradient_clip_norm": gradient_clip_norm,
                 "rate_penalty_weight": float(rate_penalty_weight),
+                "rate_lower_bound": (
+                    RATE_LOWER_BOUND if interval_penalty else None
+                ),
+                "rate_upper_bound": (
+                    RATE_UPPER_BOUND if interval_penalty else None
+                ),
                 "anisotropy_epsilon": 1.0,
                 "boundary_type": "softmax_probability_tv_solid_only",
                 "boundary_beta": current_boundary_beta,

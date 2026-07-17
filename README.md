@@ -30,8 +30,7 @@ export NEPER_BIN=/path/to/neper
 ## Repository layout
 
 - `src/pf/` — current phase-field implementation, nucleation model, tasks, and tests.
-- `src/reference_code/` — retained heat-source calibration and VGG-ST phase-field parameter
-  calibration, which have not yet been ported to `src.pf`.
+- `src/reference_code/` — retained historical heat-source and VGG-ST calibration workflows.
 - `src/legacy/` — superseded implementations, exploratory diagnostics, and comparison workflows.
 - `src/allen_cahn.py`, `src/checkpoint.py`, `src/neper_mesh.py`, `src/arguments.py`, and `src/utils.py`
   — shared compatibility modules still used by the current tasks and reference workflows.
@@ -51,6 +50,52 @@ uv run python -m src.pf.tasks.check_power_gradient   # current full value-and-gr
 # Quick VGG-ST preflight
 uv run python -m src.reference_code.vgg_st.calibrate --n-steps 1 --chunk 1 --preflight-only
 ```
+
+## Current phase-field calibration
+
+The main calibration workflow is the `src.pf` single-ST + solid-mask model. The phase-field
+simulation uses hard-forward/soft-backward nucleation (the single straight-through estimator), while
+the VGG observation is the differentiable soft boundary restricted to solid material. It optimizes
+`m_g`, `kappa_g`, and `rate_scale` together for 500 iterations by default.
+
+The nucleation-rate coordinate is dimensionless:
+
+```text
+rho = log(rate_scale / 1e-4) / log(100)
+rate_scale = 1e-4 * 100**rho
+```
+
+Thus `rho = 0, 0.5, 1` corresponds to `rate_scale = 1e-4, 1e-3, 1e-2`. The optimizer sees one scalar
+loss:
+
+```text
+L_total = L_VGG + lambda * (ReLU(-rho) + ReLU(rho - 1))
+```
+
+The range penalty is exactly zero for `1e-4 <= rate_scale <= 1e-2`. Before optimization, the task
+measures the VGG gradient with respect to `rho` at five rate values and all four boundary-beta stages,
+then fixes `lambda` to ten times the largest measured magnitude (with a minimum of 1). No gradient
+clipping or projection is applied to `rho`; any temporary range violation is recorded in the report.
+
+For the current `cuhk100` run, GPU 1 is the only allowed device. Do not fall back to GPU 0:
+
+```bash
+export CUDA_VISIBLE_DEVICES=1
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.95
+export TF_GPU_ALLOCATOR=cuda_malloc_async
+uv run python -m src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty \
+  --vgg-device cuda
+```
+
+The default output is `data/local_results/pf/vgg_single_st_solid_rate_relu_i500/`, with logs,
+parameter/gradient histories, the penalty-gradient probe, full and final-100-iteration trends, final
+maps, seed validation, and JSON reports stored in type-specific subdirectories.
+
+The gradient-clipped entrypoints and
+`src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty_legacy` are historical experiments retained
+for reproducibility; they are not the recommended calibration path.
+
 ## Data
 `data/ambench/` holds the real **AM-Bench 2022** experimental inputs:
 - `melt_pool/exp{0-4}.npy` — melt-pool cross-sections for the 5 single-track cases (Example 1, step 1).
