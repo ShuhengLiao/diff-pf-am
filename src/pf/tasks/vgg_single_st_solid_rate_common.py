@@ -530,7 +530,7 @@ def run(
         figures_dir / "boundary_comparison_best.png",
         figures_dir / "boundary_comparison_final.png",
         figures_dir / "boundary_cld_best_final.png",
-        figures_dir / "boundary_agi_density_best_final.png",
+        figures_dir / "boundary_agi_best_final.png",
         figures_dir / "boundary_orientation_best_final.png",
         figures_dir / "seed_validation.png",
     )
@@ -1007,7 +1007,7 @@ def run(
             "report": str(reports_dir / "boundary_statistics_best_final.json"),
             "figures": [
                 str(figures_dir / "boundary_cld_best_final.png"),
-                str(figures_dir / "boundary_agi_density_best_final.png"),
+                str(figures_dir / "boundary_agi_best_final.png"),
                 str(figures_dir / "boundary_orientation_best_final.png"),
             ],
         },

@@ -425,26 +425,19 @@ def _save_orientation_figure(path, orientation_pdf, bin_centers_deg, labels):
     plt.close(fig)
 
 
-def _save_summary_figure(path, agi, density, labels):
+def _save_agi_figure(path, agi, labels):
     x = np.arange(len(labels))
     width = 0.36
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-    bars_width = axes[0].bar(x - width / 2, agi[:, 0], width, label="width AGI")
-    bars_depth = axes[0].bar(x + width / 2, agi[:, 1], width, label="depth AGI")
-    axes[0].set_ylabel("AGI (µm)")
-    axes[0].set_title("local band AGI")
-    axes[0].set_xticks(x, labels)
-    axes[0].legend()
-    axes[0].grid(axis="y", alpha=0.25)
-    axes[0].bar_label(bars_width, fmt="%.2f", padding=2, fontsize=8)
-    axes[0].bar_label(bars_depth, fmt="%.2f", padding=2, fontsize=8)
-
-    bars_density = axes[1].bar(x, density, color=METHOD_COLORS)
-    axes[1].set_ylabel("intercepts / µm")
-    axes[1].set_title("global boundary-intercept density")
-    axes[1].set_xticks(x, labels)
-    axes[1].grid(axis="y", alpha=0.25)
-    axes[1].bar_label(bars_density, fmt="%.4f", padding=2, fontsize=8)
+    fig, axis = plt.subplots(figsize=(6, 4))
+    bars_width = axis.bar(x - width / 2, agi[:, 0], width, label="width AGI")
+    bars_depth = axis.bar(x + width / 2, agi[:, 1], width, label="depth AGI")
+    axis.set_ylabel("AGI (µm)")
+    axis.set_title("local band AGI")
+    axis.set_xticks(x, labels)
+    axis.legend()
+    axis.grid(axis="y", alpha=0.25)
+    axis.bar_label(bars_width, fmt="%.2f", padding=2, fontsize=8)
+    axis.bar_label(bars_depth, fmt="%.2f", padding=2, fontsize=8)
     fig.tight_layout()
     fig.savefig(path, dpi=140, bbox_inches="tight")
     plt.close(fig)
@@ -519,13 +512,13 @@ def analyze_and_save(
     numpy_dir = result_dir / "numpy"
     reports_dir = result_dir / "reports"
     cld_figure = figures_dir / "boundary_cld_best_final.png"
-    summary_figure = figures_dir / "boundary_agi_density_best_final.png"
+    agi_figure = figures_dir / "boundary_agi_best_final.png"
     orientation_figure = figures_dir / "boundary_orientation_best_final.png"
     numpy_path = numpy_dir / "boundary_statistics_best_final.npz"
     report_path = reports_dir / "boundary_statistics_best_final.json"
     outputs = (
         cld_figure,
-        summary_figure,
+        agi_figure,
         orientation_figure,
         numpy_path,
         report_path,
@@ -538,7 +531,7 @@ def analyze_and_save(
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     _save_cld_figure(cld_figure, pdf, labels)
-    _save_summary_figure(summary_figure, agi, density, labels)
+    _save_agi_figure(agi_figure, agi, labels)
     _save_orientation_figure(
         orientation_figure,
         orientation_pdf,
@@ -662,7 +655,7 @@ def analyze_and_save(
         },
         "outputs": {
             "cld_figure": str(cld_figure),
-            "summary_figure": str(summary_figure),
+            "agi_figure": str(agi_figure),
             "orientation_figure": str(orientation_figure),
             "numpy": str(numpy_path),
         },
