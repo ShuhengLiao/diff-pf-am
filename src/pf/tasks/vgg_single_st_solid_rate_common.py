@@ -39,6 +39,7 @@ from src.pf.calibration.vgg_rate_objective import (
     scales_from_q,
 )
 from src.pf.calibration.vgg_soft_objective import align_boundary
+from src.pf.tasks.analyze_vgg_boundary_statistics import analyze_and_save
 from src.pf.tasks.calibrate_vgg_soft_boundary import (
     _boundary_beta_at_iteration,
     _evaluate_seed,
@@ -518,14 +519,19 @@ def run(
         numpy_dir / "gradient_history.npz",
         numpy_dir / "best_state_summary.npz",
         numpy_dir / "final_state_summary.npz",
+        numpy_dir / "boundary_statistics_best_final.npz",
         numpy_dir / "penalty_probe.npz",
         reports_dir / "calibration.json",
         reports_dir / "seed_validation.json",
         reports_dir / "final_parameters.json",
+        reports_dir / "boundary_statistics_best_final.json",
         figures_dir / "optimization_trend.png",
         figures_dir / "optimization_tail.png",
         figures_dir / "boundary_comparison_best.png",
         figures_dir / "boundary_comparison_final.png",
+        figures_dir / "boundary_cld_best_final.png",
+        figures_dir / "boundary_agi_density_best_final.png",
+        figures_dir / "boundary_orientation_best_final.png",
         figures_dir / "seed_validation.png",
     )
     _require_overwrite(expected_outputs, namespace.overwrite)
@@ -784,6 +790,13 @@ def run(
         ),
         orientation_ids=onp.asarray(final_diagnostics["orientation_ids"]),
     )
+    analyze_and_save(
+        out_dir,
+        best_state_path=numpy_dir / "best_state_summary.npz",
+        final_state_path=numpy_dir / "final_state_summary.npz",
+        bbox=tuple(namespace.bbox),
+        overwrite=namespace.overwrite,
+    )
     if penalty_probe:
         onp.savez(
             numpy_dir / "penalty_probe.npz",
@@ -990,6 +1003,14 @@ def run(
         },
         "penalty_probe": penalty_probe,
         "convergence_diagnostics": convergence,
+        "boundary_statistics": {
+            "report": str(reports_dir / "boundary_statistics_best_final.json"),
+            "figures": [
+                str(figures_dir / "boundary_cld_best_final.png"),
+                str(figures_dir / "boundary_agi_density_best_final.png"),
+                str(figures_dir / "boundary_orientation_best_final.png"),
+            ],
+        },
         "history": rows,
         "seed_validation": seed_validation,
         "outputs": {"numpy": str(numpy_dir), "figures": str(figures_dir)},
