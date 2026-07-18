@@ -16,7 +16,7 @@ import optax
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from src.pf.calibration import data_alignment, vgg_bridge
+from src.pf.calibration import boundary, data_alignment, vgg_bridge
 from src.pf.calibration.vgg_rate_objective import (
     MAX_SCALE,
     MIN_SCALE,
@@ -38,14 +38,13 @@ from src.pf.calibration.vgg_rate_objective import (
     project_q,
     scales_from_q,
 )
+from src.pf.calibration.vgg_soft_objective import align_boundary
 from src.pf.tasks.calibrate_vgg_soft_boundary import (
     _boundary_beta_at_iteration,
     _evaluate_seed,
     _finite_list,
     _require_overwrite,
-    _save_boundary_figure,
     _save_seed_validation,
-    _save_soft_experimental_figure,
     _scalar,
     _scalar_diagnostics,
 )
@@ -198,95 +197,104 @@ def _history_arrays(rows):
 
 def _save_trend(path, rows):
     iterations = onp.asarray([row["iteration"] for row in rows])
-    fig, axes = plt.subplots(2, 3, figsize=(13, 7))
-    axes[0, 0].plot(
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.5))
+    total_line = axes[0].plot(
         iterations,
         [row["total_loss"] for row in rows],
         marker="o",
         label="total",
-    )
-    axes[0, 0].plot(
+    )[0]
+    vgg_line = axes[0].plot(
         iterations,
         [row["objective_vgg_loss"] for row in rows],
         label="VGG",
-    )
-    axes[0, 0].plot(
+    )[0]
+    penalty_axis = axes[0].twinx()
+    penalty_line = penalty_axis.plot(
         iterations,
         [row["rate_penalty_loss"] for row in rows],
+        color="tab:green",
         label="rate penalty",
+    )[0]
+    axes[0].set_title("loss decomposition")
+    axes[0].set_ylabel("total / VGG loss")
+    penalty_axis.set_ylabel("rate penalty loss", color="tab:green")
+    penalty_axis.tick_params(axis="y", colors="tab:green")
+    axes[0].legend(
+        [total_line, vgg_line, penalty_line],
+        ["total", "VGG", "rate penalty"],
     )
-    axes[0, 0].set_title("loss decomposition")
-    axes[0, 0].legend()
 
-    axes[0, 1].plot(iterations, [row["m_g_scale"] for row in rows], label="m_g")
-    axes[0, 1].plot(
+    axes[1].plot(iterations, [row["m_g_scale"] for row in rows], label="m_g")
+    axes[1].plot(
         iterations,
         [row["kappa_g_scale"] for row in rows],
         label="kappa_g",
     )
-    rate_relative = onp.asarray([row["rate_relative"] for row in rows])
-    if onp.all(onp.isfinite(rate_relative)):
-        axes[0, 1].plot(iterations, rate_relative, label="rate rho")
-        axes[0, 1].axhline(0.0, color="0.5", linestyle="--", linewidth=0.8)
-        axes[0, 1].axhline(1.0, color="0.5", linestyle="--", linewidth=0.8)
-        axes[0, 1].set_title("material scales and rate rho")
-    else:
-        axes[0, 1].plot(
-            iterations,
-            [row["rate_scale_scale"] for row in rows],
-            label="rate_scale",
-        )
-        axes[0, 1].set_title("relative scales")
-    axes[0, 1].legend()
+    axes[1].plot(
+        iterations,
+        [row["rate_scale_scale"] for row in rows],
+        label="rate_scale",
+    )
+    axes[1].set_title("relative scales")
+    axes[1].legend()
 
-    axes[0, 2].plot(
+    axes[2].plot(
         iterations,
         [row["raw_gradient_q_norm"] for row in rows],
         label="raw",
     )
-    axes[0, 2].plot(
+    axes[2].plot(
         iterations,
         [row["applied_gradient_q_norm"] for row in rows],
         label="applied",
     )
-    axes[0, 2].set_yscale("log")
-    axes[0, 2].set_title("gradient norm")
-    axes[0, 2].legend()
+    axes[2].set_yscale("log")
+    axes[2].set_title("gradient norm")
+    axes[2].legend()
 
-    axes[1, 0].plot(
-        iterations,
-        [row["soft_boundary_density"] for row in rows],
-        label="soft boundary",
-    )
-    axes[1, 0].plot(
-        iterations,
-        [row.get("hard_boundary_density", onp.nan) for row in rows],
-        label="hard boundary",
-    )
-    axes[1, 0].set_title("boundary density")
-    axes[1, 0].legend()
-
-    axes[1, 1].plot(
-        iterations,
-        [row["hard_nucleus_fraction"] for row in rows],
-        label="hard nucleus",
-    )
-    axes[1, 1].plot(
-        iterations,
-        [row["soft_nucleus_fraction"] for row in rows],
-        label="soft nucleus",
-    )
-    axes[1, 1].set_title("nucleation diagnostics")
-    axes[1, 1].legend()
-
-    axes[1, 2].plot(
-        iterations,
-        [row.get("soft_experimental_mse", onp.nan) for row in rows],
-    )
-    axes[1, 2].set_title("soft-experimental MSE")
-    for axis in axes.flat:
+    for axis in axes:
         axis.grid(alpha=0.25)
         axis.set_xlabel("iteration")
+    fig.tight_layout()
+    fig.savefig(path, dpi=140, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _save_boundary_figure(path, target, state, problem, state_label):
+    experimental_boundary = onp.asarray(target["real_roi_np"])
+    soft_boundary = onp.asarray(state["soft_roi"])
+    orientation_ids = onp.asarray(state["orientation_ids"])
+    hard_boundary_unmasked = align_boundary(
+        boundary.hard_boundary_from_ids(orientation_ids),
+        target,
+        "nearest",
+    )
+
+    # ``unique_oris_rgb`` stores IPF colors for x/y/z directions; use IPF-z.
+    colors = onp.asarray(problem["poly"].unique_oris_rgb)[2]
+    if colors.max() > 1.0:
+        colors = colors / 255.0
+    ebsd = onp.rot90(colors[orientation_ids], 2)
+
+    images = (
+        experimental_boundary,
+        soft_boundary,
+        onp.asarray(hard_boundary_unmasked),
+        ebsd,
+    )
+    titles = (
+        "experimental boundary",
+        f"{state_label} soft (solid mask)",
+        f"{state_label} hard (no solid mask)",
+        f"{state_label} EBSD (IPF-z)",
+    )
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+    for axis, title, image in zip(axes, titles, images):
+        axis.imshow(image, origin="upper", cmap="gray", vmin=0.0, vmax=1.0)
+        axis.set_title(title, fontsize=14)
+        axis.set_xticks([])
+        axis.set_yticks([])
     fig.tight_layout()
     fig.savefig(path, dpi=140, bbox_inches="tight")
     plt.close(fig)
@@ -508,6 +516,7 @@ def run(
     expected_outputs = (
         numpy_dir / "parameter_history.npz",
         numpy_dir / "gradient_history.npz",
+        numpy_dir / "best_state_summary.npz",
         numpy_dir / "final_state_summary.npz",
         numpy_dir / "penalty_probe.npz",
         reports_dir / "calibration.json",
@@ -515,8 +524,8 @@ def run(
         reports_dir / "final_parameters.json",
         figures_dir / "optimization_trend.png",
         figures_dir / "optimization_tail.png",
-        figures_dir / "boundary_comparison.png",
-        figures_dir / "soft_experimental_alignment.png",
+        figures_dir / "boundary_comparison_best.png",
+        figures_dir / "boundary_comparison_final.png",
         figures_dir / "seed_validation.png",
     )
     _require_overwrite(expected_outputs, namespace.overwrite)
@@ -563,6 +572,10 @@ def run(
     current_boundary_beta = None
     rows = []
     initial_diagnostics = None
+    best_q = None
+    best_iteration = None
+    best_boundary_beta = None
+    best_total_loss = onp.inf
     start = time.time()
 
     for iteration in range(namespace.n_iters):
@@ -647,6 +660,11 @@ def run(
             applied_gradient_host != 0.0
         ):
             raise FloatingPointError("gradient transform produced a zero gradient")
+        if row["total_loss"] < best_total_loss:
+            best_q = onp.asarray(q).copy()
+            best_iteration = iteration
+            best_boundary_beta = current_boundary_beta
+            best_total_loss = row["total_loss"]
 
         updates, optimizer_state = optimizer.update(
             applied_gradient,
@@ -662,17 +680,41 @@ def run(
     jax.block_until_ready((final_aux, final_gradient))
     final_diagnostics = diagnostics_fn(q, jax.random.PRNGKey(namespace.seed))
     jax.block_until_ready(final_diagnostics)
-    rows.append(
-        _row(
-            namespace.n_iters,
-            final_aux,
-            None,
-            None,
-            time.time() - start,
-            current_boundary_beta,
-            final_diagnostics,
-        )
+    final_row = _row(
+        namespace.n_iters,
+        final_aux,
+        None,
+        None,
+        time.time() - start,
+        current_boundary_beta,
+        final_diagnostics,
     )
+    rows.append(final_row)
+    if final_row["total_loss"] < best_total_loss:
+        best_q = onp.asarray(q).copy()
+        best_iteration = namespace.n_iters
+        best_boundary_beta = current_boundary_beta
+        best_total_loss = final_row["total_loss"]
+
+    best_objective_kwargs = {
+        "rate_penalty_weight": rate_penalty_weight,
+        "seed": namespace.seed,
+        "boundary_beta": best_boundary_beta,
+    }
+    if not interval_penalty:
+        best_objective_kwargs["initial_rate_scale"] = initial_rate_scale
+    best_functions = objective_builder(
+        problem,
+        vgg_bridge,
+        target,
+        **best_objective_kwargs,
+    )
+    best_diagnostics_fn = jax.jit(best_functions["diagnostics"])
+    best_diagnostics = best_diagnostics_fn(
+        np.asarray(best_q),
+        jax.random.PRNGKey(namespace.seed),
+    )
+    jax.block_until_ready(best_diagnostics)
     if initial_diagnostics is None:
         initial_diagnostics = diagnostics_fn(
             q_initializer(),
@@ -711,7 +753,26 @@ def run(
         applied_gradient_q_norm=history["applied_gradient_q_norm"],
     )
     onp.savez(
+        numpy_dir / "best_state_summary.npz",
+        selection_iteration=onp.asarray(best_iteration),
+        selection_total_loss=onp.asarray(best_total_loss),
+        boundary_beta=onp.asarray(best_boundary_beta),
+        soft_boundary=onp.asarray(best_diagnostics["soft_boundary"]),
+        hard_boundary=onp.asarray(best_diagnostics["hard_boundary"]),
+        soft_roi=onp.asarray(best_diagnostics["soft_roi"]),
+        hard_roi=onp.asarray(best_diagnostics["hard_roi"]),
+        experimental_roi=onp.asarray(target["real_roi_np"]),
+        soft_experimental_error=(
+            onp.asarray(best_diagnostics["soft_roi"])
+            - onp.asarray(target["real_roi_np"])
+        ),
+        orientation_ids=onp.asarray(best_diagnostics["orientation_ids"]),
+    )
+    onp.savez(
         numpy_dir / "final_state_summary.npz",
+        selection_iteration=onp.asarray(namespace.n_iters),
+        selection_total_loss=onp.asarray(final_row["total_loss"]),
+        boundary_beta=onp.asarray(current_boundary_beta),
         soft_boundary=onp.asarray(final_diagnostics["soft_boundary"]),
         hard_boundary=onp.asarray(final_diagnostics["hard_boundary"]),
         soft_roi=onp.asarray(final_diagnostics["soft_roi"]),
@@ -748,21 +809,26 @@ def run(
         rows[-min(len(rows), CONVERGENCE_TAIL_LENGTH) :],
     )
     _save_boundary_figure(
-        figures_dir / "boundary_comparison.png",
+        figures_dir / "boundary_comparison_best.png",
         target,
-        initial_diagnostics,
+        best_diagnostics,
+        problem,
+        f"best (iter {best_iteration})",
+    )
+    _save_boundary_figure(
+        figures_dir / "boundary_comparison_final.png",
+        target,
         final_diagnostics,
         problem,
-    )
-    _save_soft_experimental_figure(
-        figures_dir / "soft_experimental_alignment.png",
-        target,
-        initial_diagnostics,
-        final_diagnostics,
+        f"final (iter {namespace.n_iters})",
     )
     if seed_validation:
         _save_seed_validation(figures_dir / "seed_validation.png", seed_validation)
 
+    best_q_array = np.asarray(best_q)
+    best_scales = onp.asarray(scale_values(best_q_array))
+    best_parameters = parameterize(best_q_array)
+    best_row = rows[best_iteration]
     scales = onp.asarray(scale_values(q))
     parameters = parameterize(q)
     initial_total_loss = rows[0]["total_loss"]
@@ -893,7 +959,23 @@ def run(
             "objective_vgg_loss": initial_vgg_loss,
             "rate_penalty_loss": rows[0]["rate_penalty_loss"],
         },
+        "best": {
+            "selection": "minimum_total_loss_over_recorded_history",
+            "iteration": int(best_iteration),
+            "boundary_beta": float(best_boundary_beta),
+            "scales": _finite_list(best_scales),
+            "m_g": float(best_parameters.m_g),
+            "kappa_g": float(best_parameters.kappa_g),
+            "rate_scale": float(best_parameters.rate_scale),
+            "rate_relative": best_row["rate_relative"],
+            "constraint_violation": best_row["constraint_violation"],
+            "total_loss": best_row["total_loss"],
+            "objective_vgg_loss": best_row["objective_vgg_loss"],
+            "rate_penalty_loss": best_row["rate_penalty_loss"],
+            "diagnostics": _scalar_diagnostics(best_diagnostics),
+        },
         "final": {
+            "iteration": int(namespace.n_iters),
             "scales": _finite_list(scales),
             "m_g": float(parameters.m_g),
             "kappa_g": float(parameters.kappa_g),
