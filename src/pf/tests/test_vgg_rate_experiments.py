@@ -8,6 +8,15 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from src.pf.calibration.vgg_rate_anisotropy_objective import (
+    ANISOTROPY_EPSILON_MAX,
+    ANISOTROPY_EPSILON_MIN,
+    initial_q as anisotropy_initial_q,
+    make_objective as make_anisotropy_objective,
+    parameters_from_q as anisotropy_parameters_from_q,
+    project_q as project_anisotropy_q,
+    scales_from_q as anisotropy_scales_from_q,
+)
 from src.pf.calibration.vgg_rate_objective import (
     FIXED_INTERVAL_PENALTY_WEIGHT,
     OBSERVED_MAX_VGG_RATE_GRADIENT,
@@ -39,6 +48,12 @@ from src.pf.tasks.calibrate_vgg_single_st_solid_rate_clip_init1e2 import (
 )
 from src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty import (
     INITIAL_RATE_SCALE as INTERVAL_INITIAL_RATE_SCALE,
+)
+from src.pf.tasks.calibrate_vgg_single_st_solid_rate_anisotropy import (
+    INITIAL_RATE_SCALE as ANISOTROPY_INTERVAL_INITIAL_RATE_SCALE,
+)
+from src.pf.tasks.calibrate_vgg_single_st_unmasked_rate_penalty import (
+    INITIAL_RATE_SCALE as UNMASKED_INTERVAL_INITIAL_RATE_SCALE,
 )
 from src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty_legacy import (
     INITIAL_RATE_SCALE as LEGACY_PENALTY_INITIAL_RATE_SCALE,
@@ -99,8 +114,13 @@ def _tiny_problem(initial_rate_scale):
         m_scale = parameters.m_g / 2.4e-4
         kappa_scale = parameters.kappa_g / 2.77e-9
         rate_scale = parameters.rate_scale / initial_rate_scale
+        epsilon_scale = (
+            1.0
+            if parameters.anisotropy_epsilon is None
+            else parameters.anisotropy_epsilon
+        )
         final_eta = eta * m_scale + spatial_weights * (
-            0.01 * kappa_scale + 0.02 * rate_scale
+            0.01 * kappa_scale + 0.02 * rate_scale + 0.005 * epsilon_scale
         )
         return _FinalState(
             eta=final_eta,
@@ -152,6 +172,8 @@ class VggRateExperimentTest(unittest.TestCase):
         self.assertAlmostEqual(CLIP_INITIAL_RATE_SCALE, 1e-3)
         self.assertAlmostEqual(CLIP_INIT1E2_INITIAL_RATE_SCALE, 1e-2)
         self.assertAlmostEqual(INTERVAL_INITIAL_RATE_SCALE, 1e-3)
+        self.assertAlmostEqual(ANISOTROPY_INTERVAL_INITIAL_RATE_SCALE, 1e-3)
+        self.assertAlmostEqual(UNMASKED_INTERVAL_INITIAL_RATE_SCALE, 1e-3)
         self.assertEqual(FIXED_INTERVAL_PENALTY_WEIGHT, 400.0)
         self.assertAlmostEqual(OBSERVED_MAX_VGG_RATE_GRADIENT, 33.6102257)
         self.assertAlmostEqual(LEGACY_PENALTY_INITIAL_RATE_SCALE, 1e-2)
@@ -232,6 +254,36 @@ class VggRateExperimentTest(unittest.TestCase):
             rtol=2e-6,
         )
 
+    def test_anisotropy_parameterization_and_projection(self):
+        q = anisotropy_initial_q()
+        parameters = anisotropy_parameters_from_q(q)
+        self.assertEqual(q.shape, (4,))
+        self.assertAlmostEqual(float(parameters.rate_scale), RATE_INITIAL)
+        self.assertAlmostEqual(float(parameters.anisotropy_epsilon), 1.0)
+        np.testing.assert_allclose(
+            np.asarray(anisotropy_scales_from_q(q)),
+            [1.0, 1.0, 1.0, 1.0],
+            rtol=2e-6,
+        )
+        lower = project_anisotropy_q(
+            jnp.asarray([-100.0, 100.0, 3.0, -100.0])
+        )
+        upper = project_anisotropy_q(
+            jnp.asarray([0.0, 0.0, -2.0, 100.0])
+        )
+        self.assertAlmostEqual(
+            float(anisotropy_parameters_from_q(lower).anisotropy_epsilon),
+            ANISOTROPY_EPSILON_MIN,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            float(anisotropy_parameters_from_q(upper).anisotropy_epsilon),
+            ANISOTROPY_EPSILON_MAX,
+            places=5,
+        )
+        self.assertAlmostEqual(float(lower[2]), 3.0)
+        self.assertAlmostEqual(float(upper[2]), -2.0)
+
     def test_interval_relu_penalty_values_and_gradients(self):
         values = jnp.asarray([-0.25, 0.0, 0.5, 1.0, 1.2])
         penalties = jax.vmap(rate_interval_relu_penalty, in_axes=(0, None))(
@@ -291,6 +343,42 @@ class VggRateExperimentTest(unittest.TestCase):
         self.assertEqual(row["raw_grad_q_rate"], 3.0)
         self.assertEqual(row["applied_grad_q_rate"], 0.3)
         self.assertTrue(np.isnan(history["raw_gradient_q"][1]).all())
+
+    def test_history_serializes_anisotropy_value_and_gradient(self):
+        aux = {
+            "total_loss": 1.0,
+            "objective_vgg_loss": 1.0,
+            "rate_penalty_loss": 0.0,
+            "m_g": 2.4e-4,
+            "kappa_g": 2.77e-9,
+            "rate_scale": 1e-3,
+            "anisotropy_epsilon": 1.0,
+            "m_g_scale": 1.0,
+            "kappa_g_scale": 1.0,
+            "rate_scale_scale": 1.0,
+            "anisotropy_epsilon_scale": 1.0,
+            "soft_boundary_density": 0.2,
+            "objective_boundary_density": 0.2,
+            "hard_nucleus_fraction": 0.3,
+            "soft_nucleus_fraction": 0.4,
+            "melted_fraction": 0.5,
+            "nucleus_coverage_of_melted_cells": 0.6,
+        }
+        row = _row(
+            0,
+            aux,
+            np.asarray([1.0, 2.0, 3.0, 4.0]),
+            np.asarray([0.1, 0.2, 0.3, 0.4]),
+            1.0,
+            10.0,
+        )
+        final_row = _row(1, aux, None, None, 2.0, 10.0)
+        history = _history_arrays([row, final_row])
+
+        self.assertEqual(history["raw_gradient_q"].shape, (2, 4))
+        self.assertEqual(row["raw_grad_q_epsilon"], 4.0)
+        self.assertEqual(row["applied_grad_q_epsilon"], 0.4)
+        self.assertEqual(row["anisotropy_epsilon"], 1.0)
 
     def test_tiny_objective_updates_three_parameters_and_separates_losses(self):
         initial_rate_scale = LEGACY_PENALTY_INITIAL_RATE_SCALE
@@ -367,6 +455,54 @@ class VggRateExperimentTest(unittest.TestCase):
             [1.0, 1.0, 1.0],
             rtol=2e-6,
         )
+
+    def test_anisotropy_objective_updates_all_four_parameters(self):
+        functions = make_anisotropy_objective(
+            _tiny_problem(RATE_INITIAL),
+            _FakeVggBridge(),
+            target={},
+            rate_penalty_weight=FIXED_INTERVAL_PENALTY_WEIGHT,
+            boundary_beta=10.0,
+            solid_only=True,
+        )
+        q = anisotropy_initial_q()
+        (total_loss, aux), gradient = jax.value_and_grad(
+            functions["objective_with_aux"],
+            has_aux=True,
+        )(q)
+        gradient_host = np.asarray(gradient)
+        self.assertEqual(gradient.shape, (4,))
+        self.assertTrue(np.isfinite(gradient_host).all())
+        self.assertTrue(np.all(gradient_host != 0.0))
+        self.assertAlmostEqual(float(aux["anisotropy_epsilon"]), 1.0)
+        self.assertAlmostEqual(float(aux["rate_penalty_loss"]), 0.0)
+        self.assertAlmostEqual(float(total_loss), float(aux["objective_vgg_loss"]))
+
+        optimizer = optax.adam(1e-2)
+        optimizer_state = optimizer.init(q)
+        updates, _ = optimizer.update(gradient, optimizer_state, q)
+        q_next = project_anisotropy_q(optax.apply_updates(q, updates))
+        self.assertTrue(np.all(np.asarray(q_next) != np.asarray(q)))
+
+    def test_unmasked_interval_objective_disables_only_the_solid_mask(self):
+        with patch(
+            "src.pf.calibration.vgg_rate_objective.make_soft_boundary_objective"
+        ) as builder:
+            builder.return_value = {
+                "objective_with_aux": lambda q: (jnp.asarray(0.0), {}),
+            }
+            make_interval_objective(
+                _tiny_problem(RATE_INITIAL),
+                _FakeVggBridge(),
+                target={},
+                rate_penalty_weight=FIXED_INTERVAL_PENALTY_WEIGHT,
+                boundary_beta=10.0,
+                solid_only=False,
+            )
+
+        self.assertFalse(builder.call_args.kwargs["solid_only"])
+        self.assertFalse(builder.call_args.kwargs["image_st"])
+        self.assertFalse(builder.call_args.kwargs["detach_solid_mask_gradient"])
 
 
 if __name__ == "__main__":

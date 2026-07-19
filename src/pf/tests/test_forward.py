@@ -81,6 +81,23 @@ class ForwardTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(gradient)))
         self.assertTrue(np.all(gradient != 0.0))
 
+    def test_allen_cahn_has_finite_dynamic_anisotropy_gradient(self):
+        config = tiny_config()
+        eta = jax.nn.one_hot(jnp.arange(27) % 3, 3, dtype=jnp.float32)
+        temperature = jnp.full((27,), 1600.0)
+        rhs = make_allen_cahn_rhs(config)
+        cotangent = jnp.linspace(0.5, 1.5, eta.size).reshape(eta.shape)
+
+        def loss(log_epsilon):
+            parameters = ModelParameters(
+                anisotropy_epsilon=jnp.exp(log_epsilon)
+            )
+            return jnp.sum(rhs(eta, temperature, parameters) * cotangent)
+
+        gradient = jax.grad(loss)(jnp.asarray(0.0))
+        self.assertTrue(np.isfinite(float(gradient)))
+        self.assertNotEqual(float(gradient), 0.0)
+
     def test_episode_draws_change_only_on_new_episode(self):
         config = tiny_config()
         eta_solid = jax.nn.one_hot(jnp.zeros((27,), dtype=jnp.int32), 3)

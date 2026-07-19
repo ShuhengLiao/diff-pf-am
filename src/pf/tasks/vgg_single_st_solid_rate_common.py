@@ -17,6 +17,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from src.pf.calibration import boundary, data_alignment, vgg_bridge
+from src.pf.calibration.vgg_rate_anisotropy_objective import (
+    ANISOTROPY_EPSILON_INITIAL,
+    ANISOTROPY_EPSILON_MAX,
+    ANISOTROPY_EPSILON_MIN,
+    initial_q as anisotropy_initial_q,
+    make_objective as make_anisotropy_objective,
+    parameters_from_q as anisotropy_parameters_from_q,
+    project_q as project_anisotropy_q,
+    scales_from_q as anisotropy_scales_from_q,
+)
 from src.pf.calibration.vgg_rate_objective import (
     MAX_SCALE,
     MIN_SCALE,
@@ -103,9 +113,15 @@ def _row(
         "m_g": _scalar(aux["m_g"]),
         "kappa_g": _scalar(aux["kappa_g"]),
         "rate_scale": _scalar(aux["rate_scale"]),
+        "anisotropy_epsilon": _scalar(
+            aux.get("anisotropy_epsilon", onp.nan)
+        ),
         "m_g_scale": _scalar(aux["m_g_scale"]),
         "kappa_g_scale": _scalar(aux["kappa_g_scale"]),
         "rate_scale_scale": _scalar(aux["rate_scale_scale"]),
+        "anisotropy_epsilon_scale": _scalar(
+            aux.get("anisotropy_epsilon_scale", onp.nan)
+        ),
         "rate_relative": _scalar(aux.get("rate_relative", onp.nan)),
         "constraint_violation": _scalar(
             aux.get("constraint_violation", 0.0)
@@ -132,6 +148,9 @@ def _row(
         "raw_grad_q_m": None if raw_values is None else raw_values[0],
         "raw_grad_q_kappa": None if raw_values is None else raw_values[1],
         "raw_grad_q_rate": None if raw_values is None else raw_values[2],
+        "raw_grad_q_epsilon": (
+            None if raw_values is None or len(raw_values) < 4 else raw_values[3]
+        ),
         "applied_grad_q_m": None if applied_values is None else applied_values[0],
         "applied_grad_q_kappa": None
         if applied_values is None
@@ -139,6 +158,11 @@ def _row(
         "applied_grad_q_rate": None
         if applied_values is None
         else applied_values[2],
+        "applied_grad_q_epsilon": (
+            None
+            if applied_values is None or len(applied_values) < 4
+            else applied_values[3]
+        ),
         "raw_gradient_q_norm": _host_l2_norm(raw_gradient),
         "applied_gradient_q_norm": _host_l2_norm(applied_gradient),
         "boundary_beta": float(boundary_beta),
@@ -158,6 +182,7 @@ def _history_arrays(rows):
         "m_g_scale",
         "kappa_g_scale",
         "rate_scale_scale",
+        "anisotropy_epsilon_scale",
         "rate_relative",
         "constraint_violation",
         "lower_constraint_violation",
@@ -166,15 +191,18 @@ def _history_arrays(rows):
         "m_g",
         "kappa_g",
         "rate_scale",
+        "anisotropy_epsilon",
         "boundary_beta",
         "raw_gradient_q_norm",
         "applied_gradient_q_norm",
         "raw_grad_q_m",
         "raw_grad_q_kappa",
         "raw_grad_q_rate",
+        "raw_grad_q_epsilon",
         "applied_grad_q_m",
         "applied_grad_q_kappa",
         "applied_grad_q_rate",
+        "applied_grad_q_epsilon",
     )
     arrays = {
         key: onp.asarray(
@@ -184,9 +212,12 @@ def _history_arrays(rows):
         for key in scalar_keys
     }
     for key in ("raw_gradient_q", "applied_gradient_q"):
+        gradient_size = max(
+            len(row[key]) for row in rows if row[key] is not None
+        )
         arrays[key] = onp.asarray(
             [
-                [onp.nan, onp.nan, onp.nan]
+                [onp.nan] * gradient_size
                 if row[key] is None
                 else row[key]
                 for row in rows
@@ -237,6 +268,15 @@ def _save_trend(path, rows):
         [row["rate_scale_scale"] for row in rows],
         label="rate_scale",
     )
+    epsilon_scales = onp.asarray(
+        [row["anisotropy_epsilon_scale"] for row in rows]
+    )
+    if onp.isfinite(epsilon_scales).any():
+        axes[1].plot(
+            iterations,
+            epsilon_scales,
+            label="anisotropy_epsilon",
+        )
     axes[1].set_title("relative scales")
     axes[1].legend()
 
@@ -262,7 +302,14 @@ def _save_trend(path, rows):
     plt.close(fig)
 
 
-def _save_boundary_figure(path, target, state, problem, state_label):
+def _save_boundary_figure(
+    path,
+    target,
+    state,
+    problem,
+    state_label,
+    solid_only_boundary=True,
+):
     experimental_boundary = onp.asarray(target["real_roi_np"])
     soft_boundary = onp.asarray(state["soft_roi"])
     orientation_ids = onp.asarray(state["orientation_ids"])
@@ -286,7 +333,11 @@ def _save_boundary_figure(path, target, state, problem, state_label):
     )
     titles = (
         "experimental boundary",
-        f"{state_label} soft (solid mask)",
+        (
+            f"{state_label} soft (solid mask)"
+            if solid_only_boundary
+            else f"{state_label} soft (no solid mask)"
+        ),
         f"{state_label} hard (no solid mask)",
         f"{state_label} EBSD (IPF-z)",
     )
@@ -301,7 +352,13 @@ def _save_boundary_figure(path, target, state, problem, state_label):
     plt.close(fig)
 
 
-def _calibrate_interval_penalty(problem, bridge, target, seed):
+def _calibrate_interval_penalty(
+    problem,
+    bridge,
+    target,
+    seed,
+    solid_only_boundary=True,
+):
     """Probe VGG-only rate gradients and return one fixed ReLU wall slope."""
     probe_rows = []
     rate_gradients = []
@@ -313,6 +370,7 @@ def _calibrate_interval_penalty(problem, bridge, target, seed):
             rate_penalty_weight=0.0,
             seed=seed,
             boundary_beta=boundary_beta,
+            solid_only=solid_only_boundary,
         )
         value_and_grad = jax.jit(
             jax.value_and_grad(functions["objective_with_aux"], has_aux=True)
@@ -381,6 +439,20 @@ def _convergence_diagnostics(rows, tail_length=CONVERGENCE_TAIL_LENGTH):
     tail_m_log = onp.log([row["m_g_scale"] for row in tail])
     tail_k_log = onp.log([row["kappa_g_scale"] for row in tail])
     tail_relative = onp.asarray([row["rate_relative"] for row in tail])
+    tail_epsilon = onp.asarray(
+        [row["anisotropy_epsilon"] for row in tail],
+        dtype=onp.float64,
+    )
+    parameter_spans = {
+        "log_m_g_scale": float(tail_m_log.max() - tail_m_log.min()),
+        "log_kappa_g_scale": float(tail_k_log.max() - tail_k_log.min()),
+        "rate_relative": float(tail_relative.max() - tail_relative.min()),
+    }
+    if onp.isfinite(tail_epsilon).all():
+        tail_epsilon_log = onp.log(tail_epsilon)
+        parameter_spans["log_anisotropy_epsilon"] = float(
+            tail_epsilon_log.max() - tail_epsilon_log.min()
+        )
     best_vgg_index = int(vgg_values.argmin())
     best_total_index = int(total_values.argmin())
     return {
@@ -395,11 +467,7 @@ def _convergence_diagnostics(rows, tail_length=CONVERGENCE_TAIL_LENGTH):
             iterations,
             [row["total_loss"] for row in tail],
         ),
-        "tail_parameter_spans": {
-            "log_m_g_scale": float(tail_m_log.max() - tail_m_log.min()),
-            "log_kappa_g_scale": float(tail_k_log.max() - tail_k_log.min()),
-            "rate_relative": float(tail_relative.max() - tail_relative.min()),
-        },
+        "tail_parameter_spans": parameter_spans,
         "best_vgg": {
             "iteration": int(rows[best_vgg_index]["iteration"]),
             "loss": float(vgg_values[best_vgg_index]),
@@ -477,6 +545,8 @@ def run(
     rate_penalty_weight=0.0,
     interval_penalty=False,
     fixed_interval_penalty_weight=None,
+    solid_only_boundary=True,
+    optimize_anisotropy_epsilon=False,
 ):
     from src.pf.calibration.ambbench_case0 import build_case0_problem
 
@@ -503,8 +573,14 @@ def run(
             raise ValueError("fixed interval penalty weight must be positive")
     if interval_penalty and initial_rate_scale != RATE_INITIAL:
         raise ValueError(f"interval penalty requires initial_rate_scale={RATE_INITIAL}")
+    if optimize_anisotropy_epsilon and not interval_penalty:
+        raise ValueError("anisotropy optimization requires the interval penalty")
+    if optimize_anisotropy_epsilon and fixed_interval_penalty_weight is None:
+        raise ValueError("anisotropy optimization requires a fixed interval penalty")
 
-    if interval_penalty:
+    if optimize_anisotropy_epsilon:
+        strategy = "interval_relu_penalty_with_anisotropy"
+    elif interval_penalty:
         strategy = "interval_relu_penalty"
     elif gradient_clip_norm is not None:
         strategy = "global_l2_clip"
@@ -531,6 +607,7 @@ def run(
         figures_dir / "boundary_comparison_final.png",
         figures_dir / "boundary_cld_best_final.png",
         figures_dir / "boundary_agi_best_final.png",
+        figures_dir / "mean_softmax_agi_best_final.png",
         figures_dir / "boundary_orientation_best_final.png",
         figures_dir / "seed_validation.png",
     )
@@ -551,6 +628,7 @@ def run(
                 vgg_bridge,
                 target,
                 namespace.seed,
+                solid_only_boundary=solid_only_boundary,
             )
         else:
             rate_penalty_weight = float(fixed_interval_penalty_weight)
@@ -561,15 +639,24 @@ def run(
                 flush=True,
             )
     optimizer = optax.adam(namespace.lr)
-    q_initializer = interval_initial_q if interval_penalty else initial_q
-    parameterize = (
-        interval_parameters_from_q
-        if interval_penalty
-        else lambda values: parameters_from_q(values, initial_rate_scale)
-    )
-    scale_values = interval_scales_from_q if interval_penalty else scales_from_q
-    project_values = project_interval_q if interval_penalty else project_q
-    objective_builder = make_interval_objective if interval_penalty else make_objective
+    if optimize_anisotropy_epsilon:
+        q_initializer = anisotropy_initial_q
+        parameterize = anisotropy_parameters_from_q
+        scale_values = anisotropy_scales_from_q
+        project_values = project_anisotropy_q
+        objective_builder = make_anisotropy_objective
+    else:
+        q_initializer = interval_initial_q if interval_penalty else initial_q
+        parameterize = (
+            interval_parameters_from_q
+            if interval_penalty
+            else lambda values: parameters_from_q(values, initial_rate_scale)
+        )
+        scale_values = interval_scales_from_q if interval_penalty else scales_from_q
+        project_values = project_interval_q if interval_penalty else project_q
+        objective_builder = (
+            make_interval_objective if interval_penalty else make_objective
+        )
     q = q_initializer()
     optimizer_state = optimizer.init(q)
     functions = None
@@ -594,6 +681,7 @@ def run(
                 "rate_penalty_weight": rate_penalty_weight,
                 "seed": namespace.seed,
                 "boundary_beta": boundary_beta,
+                "solid_only": solid_only_boundary,
             }
             if not interval_penalty:
                 objective_kwargs["initial_rate_scale"] = initial_rate_scale
@@ -643,6 +731,11 @@ def run(
             diagnostics,
         )
         rows.append(row)
+        epsilon_text = (
+            f"epsilon={row['anisotropy_epsilon']:.6g} "
+            if onp.isfinite(row["anisotropy_epsilon"])
+            else ""
+        )
         print(
             f"iteration={iteration:04d} total={row['total_loss']:.8e} "
             f"vgg={row['objective_vgg_loss']:.8e} "
@@ -650,6 +743,7 @@ def run(
             f"m={row['m_g_scale']:.6g} k={row['kappa_g_scale']:.6g} "
             f"rate={row['rate_scale']:.6g} "
             f"rho={row['rate_relative']:.6g} "
+            f"{epsilon_text}"
             f"violation={row['constraint_violation']:.6g} "
             f"beta={current_boundary_beta:g} "
             f"raw_grad_norm={row['raw_gradient_q_norm']:.6g} "
@@ -706,6 +800,7 @@ def run(
         "rate_penalty_weight": rate_penalty_weight,
         "seed": namespace.seed,
         "boundary_beta": best_boundary_beta,
+        "solid_only": solid_only_boundary,
     }
     if not interval_penalty:
         best_objective_kwargs["initial_rate_scale"] = initial_rate_scale
@@ -763,6 +858,8 @@ def run(
         selection_iteration=onp.asarray(best_iteration),
         selection_total_loss=onp.asarray(best_total_loss),
         boundary_beta=onp.asarray(best_boundary_beta),
+        agi_a=onp.asarray(best_diagnostics["agi_a"]),
+        agi_b=onp.asarray(best_diagnostics["agi_b"]),
         soft_boundary=onp.asarray(best_diagnostics["soft_boundary"]),
         hard_boundary=onp.asarray(best_diagnostics["hard_boundary"]),
         soft_roi=onp.asarray(best_diagnostics["soft_roi"]),
@@ -779,6 +876,8 @@ def run(
         selection_iteration=onp.asarray(namespace.n_iters),
         selection_total_loss=onp.asarray(final_row["total_loss"]),
         boundary_beta=onp.asarray(current_boundary_beta),
+        agi_a=onp.asarray(final_diagnostics["agi_a"]),
+        agi_b=onp.asarray(final_diagnostics["agi_b"]),
         soft_boundary=onp.asarray(final_diagnostics["soft_boundary"]),
         hard_boundary=onp.asarray(final_diagnostics["hard_boundary"]),
         soft_roi=onp.asarray(final_diagnostics["soft_roi"]),
@@ -827,6 +926,7 @@ def run(
         best_diagnostics,
         problem,
         f"best (iter {best_iteration})",
+        solid_only_boundary=solid_only_boundary,
     )
     _save_boundary_figure(
         figures_dir / "boundary_comparison_final.png",
@@ -834,6 +934,7 @@ def run(
         final_diagnostics,
         problem,
         f"final (iter {namespace.n_iters})",
+        solid_only_boundary=solid_only_boundary,
     )
     if seed_validation:
         _save_seed_validation(figures_dir / "seed_validation.png", seed_validation)
@@ -856,6 +957,12 @@ def run(
         and parameter_update_l2 > 0.0
     )
     base = base_parameters(initial_rate_scale)
+    base_epsilon = float(problem["config"].anisotropy_epsilon)
+
+    def epsilon_value(values):
+        epsilon = values.anisotropy_epsilon
+        return base_epsilon if epsilon is None else float(epsilon)
+
     convergence = _convergence_diagnostics(rows) if interval_penalty else None
     report = {
         "pass": operational_pass,
@@ -933,8 +1040,8 @@ def run(
                 {"start_iteration": start_iteration, "beta": beta}
                 for start_iteration, beta in BETA_SCHEDULE
             ],
-            "solid_only_boundary": True,
-            "solid_mask_tau": SOLID_MASK_TAU,
+            "solid_only_boundary": bool(solid_only_boundary),
+            "solid_mask_tau": SOLID_MASK_TAU if solid_only_boundary else None,
             "solid_mask_gradient_detached": False,
             "scale_min": MIN_SCALE,
             "scale_max": MAX_SCALE,
@@ -946,6 +1053,18 @@ def run(
                 else "rate_scale = initial_rate_scale * exp(q_rate)"
             ),
             "rate_relative_projected": False if interval_penalty else None,
+            "anisotropy_epsilon_optimized": bool(optimize_anisotropy_epsilon),
+            "anisotropy_epsilon_parameterization": (
+                "epsilon = exp(q_epsilon)"
+                if optimize_anisotropy_epsilon
+                else None
+            ),
+            "anisotropy_epsilon_lower_bound": (
+                ANISOTROPY_EPSILON_MIN if optimize_anisotropy_epsilon else None
+            ),
+            "anisotropy_epsilon_upper_bound": (
+                ANISOTROPY_EPSILON_MAX if optimize_anisotropy_epsilon else None
+            ),
             "bbox": list(namespace.bbox),
             "loss": (
                 "vgg_soft_boundary_plus_interval_relu_rate_penalty"
@@ -955,7 +1074,11 @@ def run(
             "observation_mode": "soft_image",
             "boundary_st": False,
             "nucleation_st": True,
-            "optimized_parameters": ["m_g", "kappa_g", "rate_scale"],
+            "optimized_parameters": (
+                ["m_g", "kappa_g", "rate_scale", "anisotropy_epsilon"]
+                if optimize_anisotropy_epsilon
+                else ["m_g", "kappa_g", "rate_scale"]
+            ),
             "fixed_parameters": {},
             **vgg_bridge.config_metadata(),
         },
@@ -963,10 +1086,12 @@ def run(
             "m_g": base.m_g,
             "kappa_g": base.kappa_g,
             "rate_scale": base.rate_scale,
+            "anisotropy_epsilon": base_epsilon,
         },
         "initial": {
-            "scales": [1.0, 1.0, 1.0],
+            "scales": _finite_list(scale_values(q_initializer())),
             "rate_scale": float(initial_rate_scale),
+            "anisotropy_epsilon": ANISOTROPY_EPSILON_INITIAL,
             "rate_relative": rows[0]["rate_relative"],
             "total_loss": initial_total_loss,
             "objective_vgg_loss": initial_vgg_loss,
@@ -980,6 +1105,7 @@ def run(
             "m_g": float(best_parameters.m_g),
             "kappa_g": float(best_parameters.kappa_g),
             "rate_scale": float(best_parameters.rate_scale),
+            "anisotropy_epsilon": epsilon_value(best_parameters),
             "rate_relative": best_row["rate_relative"],
             "constraint_violation": best_row["constraint_violation"],
             "total_loss": best_row["total_loss"],
@@ -993,6 +1119,7 @@ def run(
             "m_g": float(parameters.m_g),
             "kappa_g": float(parameters.kappa_g),
             "rate_scale": float(parameters.rate_scale),
+            "anisotropy_epsilon": epsilon_value(parameters),
             "rate_relative": rows[-1]["rate_relative"],
             "constraint_violation": rows[-1]["constraint_violation"],
             "parameter_update_l2": parameter_update_l2,
@@ -1008,6 +1135,7 @@ def run(
             "figures": [
                 str(figures_dir / "boundary_cld_best_final.png"),
                 str(figures_dir / "boundary_agi_best_final.png"),
+                str(figures_dir / "mean_softmax_agi_best_final.png"),
                 str(figures_dir / "boundary_orientation_best_final.png"),
             ],
         },
@@ -1031,6 +1159,12 @@ def run(
                 "m_g_scale": float(scales[0]),
                 "kappa_g_scale": float(scales[1]),
                 "rate_scale_scale": float(scales[2]),
+                "anisotropy_epsilon_scale": (
+                    float(scales[3]) if optimize_anisotropy_epsilon else 1.0
+                ),
+                "anisotropy_epsilon_optimized": bool(
+                    optimize_anisotropy_epsilon
+                ),
                 "rate_scale_optimized": True,
                 "initial_rate_scale": float(initial_rate_scale),
                 "experiment_strategy": strategy,
@@ -1042,15 +1176,31 @@ def run(
                 "rate_upper_bound": (
                     RATE_UPPER_BOUND if interval_penalty else None
                 ),
-                "anisotropy_epsilon": 1.0,
-                "boundary_type": "softmax_probability_tv_solid_only",
+                "anisotropy_epsilon": epsilon_value(parameters),
+                "anisotropy_epsilon_lower_bound": (
+                    ANISOTROPY_EPSILON_MIN
+                    if optimize_anisotropy_epsilon
+                    else None
+                ),
+                "anisotropy_epsilon_upper_bound": (
+                    ANISOTROPY_EPSILON_MAX
+                    if optimize_anisotropy_epsilon
+                    else None
+                ),
+                "boundary_type": (
+                    "softmax_probability_tv_solid_only"
+                    if solid_only_boundary
+                    else "softmax_probability_tv"
+                ),
                 "boundary_beta": current_boundary_beta,
                 "boundary_beta_schedule": [
                     {"start_iteration": start_iteration, "beta": beta}
                     for start_iteration, beta in BETA_SCHEDULE
                 ],
-                "solid_only_boundary": True,
-                "solid_mask_tau": SOLID_MASK_TAU,
+                "solid_only_boundary": bool(solid_only_boundary),
+                "solid_mask_tau": (
+                    SOLID_MASK_TAU if solid_only_boundary else None
+                ),
                 "solid_mask_gradient_detached": False,
                 "calibration_seed": namespace.seed,
             },

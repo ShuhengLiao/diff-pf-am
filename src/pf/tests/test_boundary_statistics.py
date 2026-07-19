@@ -130,6 +130,12 @@ class BoundaryStatisticsTests(unittest.TestCase):
                     5,
                 )
 
+    def test_mean_softmax_agi_uses_width_b_and_depth_a(self):
+        values = statistics._mean_softmax_agi_from_diagnostics(
+            {"agi_a": 9.17, "agi_b": 8.94}
+        )
+        np.testing.assert_allclose(values, [8.94, 9.17])
+
 
 if __name__ == "__main__":
     unittest.main()

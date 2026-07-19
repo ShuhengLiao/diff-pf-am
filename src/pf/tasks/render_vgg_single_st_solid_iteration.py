@@ -115,6 +115,8 @@ def main():
         selection_total_loss=onp.asarray(history["total_loss"][index]),
         boundary_beta=onp.asarray(history["boundary_beta"][index]),
         q=onp.asarray(q),
+        agi_a=onp.asarray(diagnostics["agi_a"]),
+        agi_b=onp.asarray(diagnostics["agi_b"]),
         soft_boundary=onp.asarray(diagnostics["soft_boundary"]),
         hard_boundary=onp.asarray(diagnostics["hard_boundary"]),
         soft_roi=onp.asarray(diagnostics["soft_roi"]),

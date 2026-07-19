@@ -25,6 +25,7 @@ ORIENTATION_BIN_WIDTH_DEG = 5
 ORIENTATION_WINDOW_RADIUS = 3
 WIDTH_AGI_DEPTH_FRACTIONS = (0.52, 0.59)
 DEPTH_AGI_WIDTH_FRACTIONS = (0.36, 0.43)
+EXPERIMENTAL_MEAN_AGI_UM = np.asarray([8.94, 9.17], dtype=np.float64)
 
 
 def hard_boundary_from_ids(ids):
@@ -339,6 +340,39 @@ def _orientation_summary(bin_centers_deg, pdf):
     }
 
 
+def _mean_softmax_agi_from_diagnostics(diagnostics):
+    return np.asarray(
+        [diagnostics["agi_b"], diagnostics["agi_a"]],
+        dtype=np.float64,
+    )
+
+
+def _load_mean_softmax_agi(result_dir, state, state_path, kind):
+    if "agi_a" in state and "agi_b" in state:
+        return _mean_softmax_agi_from_diagnostics(state)
+
+    state_report = result_dir / "reports" / f"{state_path.stem}.json"
+    if state_report.exists():
+        with state_report.open() as stream:
+            report = json.load(stream)
+        diagnostics = report.get("diagnostics", {})
+        if "agi_a" in diagnostics and "agi_b" in diagnostics:
+            return _mean_softmax_agi_from_diagnostics(diagnostics)
+
+    calibration_report = result_dir / "reports" / "calibration.json"
+    if calibration_report.exists():
+        with calibration_report.open() as stream:
+            report = json.load(stream)
+        diagnostics = report.get(kind, {}).get("diagnostics", {})
+        if "agi_a" in diagnostics and "agi_b" in diagnostics:
+            return _mean_softmax_agi_from_diagnostics(diagnostics)
+
+    raise FileNotFoundError(
+        f"could not find 100-section mean softmax AGI for {kind}; expected "
+        "agi_a/agi_b in the state NPZ or its JSON diagnostics report"
+    )
+
+
 def _iteration_from_state(state, path, result_dir, default_label):
     if "selection_iteration" in state:
         return int(np.asarray(state["selection_iteration"]))
@@ -443,14 +477,35 @@ def _save_agi_figure(path, agi, labels):
     plt.close(fig)
 
 
+def _save_softmax_agi_figure(path, agi, labels, title):
+    x = np.arange(len(labels))
+    width = 0.36
+    fig, axis = plt.subplots(figsize=(6, 4))
+    bars_width = axis.bar(x - width / 2, agi[:, 0], width, label="width AGI")
+    bars_depth = axis.bar(x + width / 2, agi[:, 1], width, label="depth AGI")
+    axis.set_ylabel("AGI (µm)")
+    axis.set_title(title)
+    axis.set_xticks(x, labels)
+    axis.legend()
+    axis.grid(axis="y", alpha=0.25)
+    axis.bar_label(bars_width, fmt="%.2f", padding=2, fontsize=8)
+    axis.bar_label(bars_depth, fmt="%.2f", padding=2, fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=140, bbox_inches="tight")
+    plt.close(fig)
+
+
 def analyze_and_save(
     result_dir,
     best_state_path=None,
     final_state_path=None,
     bbox=data_alignment.DEFAULT_BBOX,
     overwrite=False,
+    softmax_agi_scope="mean_100_sections",
 ):
     result_dir = Path(result_dir)
+    if softmax_agi_scope not in ("mean_100_sections", "single_section"):
+        raise ValueError(f"unknown softmax AGI scope {softmax_agi_scope!r}")
     bbox = tuple(int(value) for value in bbox)
     best_state_path = _resolve_state_path(result_dir, best_state_path, "best")
     final_state_path = _resolve_state_path(result_dir, final_state_path, "final")
@@ -486,6 +541,17 @@ def analyze_and_save(
         f"Best i{best_iteration}",
         f"Final i{final_iteration}",
     )
+    mean_softmax_agi = np.stack(
+        [
+            EXPERIMENTAL_MEAN_AGI_UM,
+            _load_mean_softmax_agi(
+                result_dir, best_state, best_state_path, "best"
+            ),
+            _load_mean_softmax_agi(
+                result_dir, final_state, final_state_path, "final"
+            ),
+        ]
+    )
 
     pdf_rows = []
     cdf_rows = []
@@ -504,7 +570,9 @@ def analyze_and_save(
         orientation_rows.append(orientation_pdf)
     pdf = np.stack(pdf_rows)
     cdf = np.stack(cdf_rows)
-    agi = np.stack(agi_rows)
+    measured_binary_agi = np.stack(agi_rows)
+    agi = measured_binary_agi.copy()
+    agi[0] = EXPERIMENTAL_MEAN_AGI_UM
     density = np.asarray(density_rows)
     orientation_pdf = np.stack(orientation_rows)
 
@@ -513,12 +581,19 @@ def analyze_and_save(
     reports_dir = result_dir / "reports"
     cld_figure = figures_dir / "boundary_cld_best_final.png"
     agi_figure = figures_dir / "boundary_agi_best_final.png"
+    if softmax_agi_scope == "single_section":
+        softmax_agi_figure = figures_dir / "single_section_softmax_agi_best_final.png"
+        softmax_agi_title = "single-section softmax AGI"
+    else:
+        softmax_agi_figure = figures_dir / "mean_softmax_agi_best_final.png"
+        softmax_agi_title = "100-section mean softmax AGI"
     orientation_figure = figures_dir / "boundary_orientation_best_final.png"
     numpy_path = numpy_dir / "boundary_statistics_best_final.npz"
     report_path = reports_dir / "boundary_statistics_best_final.json"
     outputs = (
         cld_figure,
         agi_figure,
+        softmax_agi_figure,
         orientation_figure,
         numpy_path,
         report_path,
@@ -532,6 +607,12 @@ def analyze_and_save(
 
     _save_cld_figure(cld_figure, pdf, labels)
     _save_agi_figure(agi_figure, agi, labels)
+    _save_softmax_agi_figure(
+        softmax_agi_figure,
+        mean_softmax_agi,
+        labels,
+        softmax_agi_title,
+    )
     _save_orientation_figure(
         orientation_figure,
         orientation_pdf,
@@ -551,6 +632,10 @@ def analyze_and_save(
         cld_pdf=pdf,
         cld_cdf=cdf,
         agi_um=agi,
+        measured_binary_agi_um=measured_binary_agi,
+        mean_softmax_agi_um=mean_softmax_agi,
+        softmax_agi_um=mean_softmax_agi,
+        softmax_agi_scope=np.asarray(softmax_agi_scope),
         global_boundary_intercept_density_per_um=density,
         boundary_orientation_bin_centers_deg=orientation_bin_centers_deg,
         boundary_orientation_pdf=orientation_pdf,
@@ -603,6 +688,14 @@ def analyze_and_save(
             "boundary_run_collapse": "each contiguous boundary band counts as one intercept",
             "width_agi_depth_fractions": list(WIDTH_AGI_DEPTH_FRACTIONS),
             "depth_agi_width_fractions": list(DEPTH_AGI_WIDTH_FRACTIONS),
+            "agi_experimental_default_um": {
+                "width": float(EXPERIMENTAL_MEAN_AGI_UM[0]),
+                "depth": float(EXPERIMENTAL_MEAN_AGI_UM[1]),
+            },
+            "agi_experimental_default_source": "AM-Bench Step-2 targets",
+            "agi_experimental_binary_measurement_retained_as": (
+                "measured_binary_agi_um in the NPZ report"
+            ),
             "boundary_density": (
                 "horizontal plus vertical boundary-run intercepts divided by total "
                 "valid sampled length"
@@ -623,6 +716,20 @@ def analyze_and_save(
             "best": best_iteration,
             "final": final_iteration,
         },
+        "measured_experimental_binary_agi": {
+            "width_um": float(measured_binary_agi[0, 0]),
+            "depth_um": float(measured_binary_agi[0, 1]),
+            "used_as_plot_default": False,
+        },
+        "mean_softmax_agi": {
+            key: {
+                "label": label,
+                "width_agi_b_um": float(mean_softmax_agi[index, 0]),
+                "depth_agi_a_um": float(mean_softmax_agi[index, 1]),
+            }
+            for index, (key, label) in enumerate(zip(METHOD_KEYS, labels))
+        },
+        "softmax_agi_scope": softmax_agi_scope,
         "methods": methods,
         "periodicity_check_max_abs_cdf_0_vs_180": {
             key: float(
@@ -656,6 +763,12 @@ def analyze_and_save(
         "outputs": {
             "cld_figure": str(cld_figure),
             "agi_figure": str(agi_figure),
+            "softmax_agi_figure": str(softmax_agi_figure),
+            "mean_softmax_agi_figure": (
+                str(softmax_agi_figure)
+                if softmax_agi_scope == "mean_100_sections"
+                else None
+            ),
             "orientation_figure": str(orientation_figure),
             "numpy": str(numpy_path),
         },
@@ -677,6 +790,11 @@ def _parse_args():
         default=data_alignment.DEFAULT_BBOX,
     )
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--softmax-agi-scope",
+        choices=("mean_100_sections", "single_section"),
+        default="mean_100_sections",
+    )
     return parser.parse_args()
 
 
@@ -688,6 +806,7 @@ def main():
         final_state_path=args.final_state,
         bbox=args.bbox,
         overwrite=args.overwrite,
+        softmax_agi_scope=args.softmax_agi_scope,
     )
     print(json.dumps(report["methods"], indent=2, sort_keys=True), flush=True)
 

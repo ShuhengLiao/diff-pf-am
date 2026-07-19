@@ -1,4 +1,4 @@
-"""Three-parameter single-ST solid-mask VGG calibration objectives."""
+"""Three-parameter single-ST VGG calibration objectives."""
 from functools import partial
 
 import jax
@@ -123,8 +123,9 @@ def make_objective(
     rate_penalty_weight=0.0,
     seed=0,
     boundary_beta=BOUNDARY_BETA,
+    solid_only=True,
 ):
-    """Build the isolated three-parameter single-ST solid-mask objective."""
+    """Build the isolated three-parameter single-ST objective."""
     parameterize = partial(
         parameters_from_q,
         initial_rate_scale=float(initial_rate_scale),
@@ -136,7 +137,7 @@ def make_objective(
         seed=seed,
         boundary_beta=boundary_beta,
         image_st=False,
-        solid_only=True,
+        solid_only=solid_only,
         solid_mask_tau=SOLID_MASK_TAU,
         detach_solid_mask_gradient=False,
         parameters_from_q_fn=parameterize,
@@ -168,6 +169,7 @@ def make_interval_objective(
     rate_penalty_weight,
     seed=0,
     boundary_beta=BOUNDARY_BETA,
+    solid_only=True,
 ):
     """Build the main three-parameter objective with a range-only penalty."""
     functions = make_soft_boundary_objective(
@@ -177,7 +179,7 @@ def make_interval_objective(
         seed=seed,
         boundary_beta=boundary_beta,
         image_st=False,
-        solid_only=True,
+        solid_only=solid_only,
         solid_mask_tau=SOLID_MASK_TAU,
         detach_solid_mask_gradient=False,
         parameters_from_q_fn=interval_parameters_from_q,

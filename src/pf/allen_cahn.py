@@ -16,13 +16,22 @@ def make_allen_cahn_rhs(config: ModelConfig, dtype=np.float32):
     hx, hy, hz = config.spacing
     material = config.material
     orientation_bank = build_orientation_bank(num_orientations, seed=1)
-    shape_factors = anisotropy_shape_factors(orientation_bank.euler_angles)
-    anisotropy = normalized_anisotropy_coefficients(
+    shape_factors = anisotropy_shape_factors(orientation_bank.euler_angles).astype(
+        dtype
+    )
+    fixed_anisotropy = normalized_anisotropy_coefficients(
         shape_factors, config.anisotropy_epsilon
     ).astype(dtype).reshape((1, 1, 1, num_orientations, 1))
 
     def rhs(eta, temperature, parameters: ModelParameters):
         temperature = np.reshape(temperature, (-1, 1))
+        if parameters.anisotropy_epsilon is None:
+            anisotropy = fixed_anisotropy
+        else:
+            anisotropy = normalized_anisotropy_coefficients(
+                shape_factors,
+                parameters.anisotropy_epsilon,
+            ).astype(dtype).reshape((1, 1, 1, num_orientations, 1))
         zeta = 0.5 * (1.0 - np.tanh(1e2 * (temperature / material.melting_temperature - 1.0)))
 
         def local_energy(values):

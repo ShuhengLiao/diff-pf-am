@@ -46,3 +46,4 @@ class ModelParameters(NamedTuple):
     m_g: float = 2.4e-4
     kappa_g: float = 2.77e-9
     rate_scale: float = 1e-3
+    anisotropy_epsilon: float | None = None
