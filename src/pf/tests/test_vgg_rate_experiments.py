@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from src.pf.calibration.boundary import EDGE_CENTERED_RENDERER
 from src.pf.calibration.vgg_rate_anisotropy_objective import (
     ANISOTROPY_EPSILON_MAX,
     ANISOTROPY_EPSILON_MIN,
@@ -51,6 +52,9 @@ from src.pf.tasks.calibrate_vgg_single_st_solid_rate_penalty import (
 )
 from src.pf.tasks.calibrate_vgg_single_st_solid_rate_anisotropy import (
     INITIAL_RATE_SCALE as ANISOTROPY_INTERVAL_INITIAL_RATE_SCALE,
+)
+from src.pf.tasks.calibrate_vgg_single_st_solid_rate_edge_centered import (
+    INITIAL_RATE_SCALE as EDGE_CENTERED_INTERVAL_INITIAL_RATE_SCALE,
 )
 from src.pf.tasks.calibrate_vgg_single_st_unmasked_rate_penalty import (
     INITIAL_RATE_SCALE as UNMASKED_INTERVAL_INITIAL_RATE_SCALE,
@@ -455,6 +459,37 @@ class VggRateExperimentTest(unittest.TestCase):
             [1.0, 1.0, 1.0],
             rtol=2e-6,
         )
+
+    def test_edge_centered_interval_objective_updates_three_parameters(self):
+        problem = _tiny_problem(EDGE_CENTERED_INTERVAL_INITIAL_RATE_SCALE)
+        functions = make_interval_objective(
+            problem,
+            _FakeVggBridge(),
+            target={},
+            rate_penalty_weight=FIXED_INTERVAL_PENALTY_WEIGHT,
+            boundary_beta=10.0,
+            solid_only=True,
+            boundary_renderer=EDGE_CENTERED_RENDERER,
+        )
+        q = interval_initial_q()
+        (loss, aux), gradient = jax.value_and_grad(
+            functions["objective_with_aux"],
+            has_aux=True,
+        )(q)
+        boundary_map = functions["soft_boundary_from_eta"](
+            problem["simulate"](
+                problem["initial_eta"],
+                None,
+                interval_parameters_from_q(q),
+                jax.random.PRNGKey(0),
+            ).eta
+        )
+        self.assertEqual(functions["boundary_renderer"], EDGE_CENTERED_RENDERER)
+        self.assertEqual(boundary_map.shape, (5, 5))
+        self.assertTrue(np.isfinite(float(loss)))
+        self.assertTrue(np.isfinite(np.asarray(gradient)).all())
+        self.assertTrue(np.all(np.asarray(gradient) != 0.0))
+        self.assertAlmostEqual(float(aux["rate_penalty_loss"]), 0.0)
 
     def test_anisotropy_objective_updates_all_four_parameters(self):
         functions = make_anisotropy_objective(

@@ -107,7 +107,6 @@ def _render_frame(
     track_view_bounds,
     path,
     step,
-    counts,
     transparent=True,
 ):
     plotter = pv.Plotter(off_screen=True, window_size=WINDOW_SIZE)
@@ -129,19 +128,11 @@ def _render_frame(
         )
     time_microseconds = step * DT * 1e6
     plotter.add_text(
-        f"step {step:04d}   t={time_microseconds:.1f} us\n"
-        f"active={counts['active']}  merged={counts['merged']}  "
-        f"vanished={counts['vanished']}",
+        f"step {step:04d}  |  t={time_microseconds:.1f} us",
         position="upper_left",
-        font_size=12,
+        font_size=16,
+        font="arial",
         color="black",
-    )
-    plotter.add_text(
-        "color: nucleated-grain ID    gray: merged/ambiguous    "
-        "pale envelope: melted track so far",
-        position="lower_left",
-        font_size=11,
-        color="#303030",
     )
     plotter.show_bounds(
         bounds=track_view_bounds,
@@ -152,8 +143,10 @@ def _render_frame(
         ytitle="y (um)",
         ztitle="z (um)",
         fmt="%.0f",
-        color="#505050",
-        font_size=10,
+        color="black",
+        font_size=14,
+        bold=True,
+        all_edges=True,
     )
     x0, x1, y0, y1, z0, z1 = track_view_bounds
     center = (
@@ -361,7 +354,6 @@ def render(input_dir=DEFAULT_INPUT_DIR, fps=FPS):
             track_view_bounds,
             frame_path,
             int(frame_step),
-            counts,
             transparent=True,
         )
         print(

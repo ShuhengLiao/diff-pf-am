@@ -3,12 +3,14 @@ JAX-to-torchvision VGG feature-loss bridge for phase-field calibration.
 
 The public JAX API is:
 
-    vgg_feature_loss(B_sim_100x100)
+    vgg_feature_loss(B_sim)
 
-where the input is the differentiable 100x100 simulated soft-boundary map.
+where the input is a differentiable simulated soft-boundary map. The current
+renderers provide either a 100x100 two-sided map or a 201x201 edge-centered
+map; both are aligned to the same experimental field of view below.
 The bridge aligns it to the AM-Bench real grain-boundary ROI, evaluates a
 frozen VGG19 style/content loss in PyTorch, and returns a custom VJP gradient
-with respect to the original 100x100 map.
+with respect to the original native boundary map.
 '''
 import importlib.util
 import os
@@ -404,4 +406,3 @@ def _vgg_feature_loss_bwd(grad_residual, cotangent):
 
 
 vgg_feature_loss.defvjp(_vgg_feature_loss_fwd, _vgg_feature_loss_bwd)
-

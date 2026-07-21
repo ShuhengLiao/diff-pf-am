@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as np
 
+from src.pf.calibration.boundary import TWO_SIDED_RENDERER
 from src.pf.calibration.vgg_rate_objective import (
     BASE_KAPPA_G,
     BASE_M_G,
@@ -76,6 +77,7 @@ def make_objective(
     seed=0,
     boundary_beta=BOUNDARY_BETA,
     solid_only=True,
+    boundary_renderer=TWO_SIDED_RENDERER,
 ):
     """Build the exploratory four-parameter solid-mask objective."""
     functions = make_soft_boundary_objective(
@@ -90,6 +92,7 @@ def make_objective(
         detach_solid_mask_gradient=False,
         parameters_from_q_fn=parameters_from_q,
         scales_from_q_fn=scales_from_q,
+        boundary_renderer=boundary_renderer,
     )
     vgg_objective_with_aux = functions["objective_with_aux"]
 

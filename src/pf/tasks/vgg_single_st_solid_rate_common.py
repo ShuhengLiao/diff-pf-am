@@ -309,12 +309,16 @@ def _save_boundary_figure(
     problem,
     state_label,
     solid_only_boundary=True,
+    boundary_renderer=boundary.TWO_SIDED_RENDERER,
 ):
     experimental_boundary = onp.asarray(target["real_roi_np"])
     soft_boundary = onp.asarray(state["soft_roi"])
     orientation_ids = onp.asarray(state["orientation_ids"])
     hard_boundary_unmasked = align_boundary(
-        boundary.hard_boundary_from_ids(orientation_ids),
+        boundary.hard_boundary_from_ids(
+            orientation_ids,
+            boundary_renderer=boundary_renderer,
+        ),
         target,
         "nearest",
     )
@@ -334,11 +338,11 @@ def _save_boundary_figure(
     titles = (
         "experimental boundary",
         (
-            f"{state_label} soft (solid mask)"
+            f"{state_label} soft (solid mask, {boundary_renderer})"
             if solid_only_boundary
-            else f"{state_label} soft (no solid mask)"
+            else f"{state_label} soft (no solid mask, {boundary_renderer})"
         ),
-        f"{state_label} hard (no solid mask)",
+        f"{state_label} hard (no solid mask, {boundary_renderer})",
         f"{state_label} EBSD (IPF-z)",
     )
     fig, axes = plt.subplots(1, 4, figsize=(16, 4))
@@ -358,6 +362,7 @@ def _calibrate_interval_penalty(
     target,
     seed,
     solid_only_boundary=True,
+    boundary_renderer=boundary.TWO_SIDED_RENDERER,
 ):
     """Probe VGG-only rate gradients and return one fixed ReLU wall slope."""
     probe_rows = []
@@ -371,6 +376,7 @@ def _calibrate_interval_penalty(
             seed=seed,
             boundary_beta=boundary_beta,
             solid_only=solid_only_boundary,
+            boundary_renderer=boundary_renderer,
         )
         value_and_grad = jax.jit(
             jax.value_and_grad(functions["objective_with_aux"], has_aux=True)
@@ -547,6 +553,7 @@ def run(
     fixed_interval_penalty_weight=None,
     solid_only_boundary=True,
     optimize_anisotropy_epsilon=False,
+    boundary_renderer=boundary.TWO_SIDED_RENDERER,
 ):
     from src.pf.calibration.ambbench_case0 import build_case0_problem
 
@@ -554,6 +561,11 @@ def run(
         raise ValueError("--n-iters must be positive")
     if namespace.diagnostics_interval < 1:
         raise ValueError("--diagnostics-interval must be positive")
+    if boundary_renderer not in boundary.BOUNDARY_RENDERERS:
+        raise ValueError(
+            f"unknown boundary renderer {boundary_renderer!r}; expected one of "
+            f"{boundary.BOUNDARY_RENDERERS}"
+        )
     if initial_rate_scale <= 0.0:
         raise ValueError("initial_rate_scale must be positive")
     if gradient_clip_norm is not None and gradient_clip_norm <= 0.0:
@@ -629,6 +641,7 @@ def run(
                 target,
                 namespace.seed,
                 solid_only_boundary=solid_only_boundary,
+                boundary_renderer=boundary_renderer,
             )
         else:
             rate_penalty_weight = float(fixed_interval_penalty_weight)
@@ -682,6 +695,7 @@ def run(
                 "seed": namespace.seed,
                 "boundary_beta": boundary_beta,
                 "solid_only": solid_only_boundary,
+                "boundary_renderer": boundary_renderer,
             }
             if not interval_penalty:
                 objective_kwargs["initial_rate_scale"] = initial_rate_scale
@@ -801,6 +815,7 @@ def run(
         "seed": namespace.seed,
         "boundary_beta": best_boundary_beta,
         "solid_only": solid_only_boundary,
+        "boundary_renderer": boundary_renderer,
     }
     if not interval_penalty:
         best_objective_kwargs["initial_rate_scale"] = initial_rate_scale
@@ -835,6 +850,18 @@ def run(
             )
 
     history = _history_arrays(rows)
+    npz_metadata = {
+        "boundary_renderer": onp.asarray(boundary_renderer),
+        "boundary_native_shape": onp.asarray(
+            onp.asarray(best_diagnostics["soft_boundary"]).shape,
+            dtype=onp.int64,
+        ),
+        "solid_only_boundary": onp.asarray(solid_only_boundary),
+        "solid_mask_tau": onp.asarray(
+            SOLID_MASK_TAU if solid_only_boundary else onp.nan
+        ),
+        "solid_mask_gradient_detached": onp.asarray(False),
+    }
     numpy_dir.mkdir(parents=True, exist_ok=True)
     reports_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
@@ -845,6 +872,7 @@ def run(
             for key, value in history.items()
             if key not in ("raw_gradient_q", "applied_gradient_q")
         },
+        **npz_metadata,
     )
     onp.savez(
         numpy_dir / "gradient_history.npz",
@@ -852,12 +880,14 @@ def run(
         applied_gradient_q=history["applied_gradient_q"],
         raw_gradient_q_norm=history["raw_gradient_q_norm"],
         applied_gradient_q_norm=history["applied_gradient_q_norm"],
+        **npz_metadata,
     )
     onp.savez(
         numpy_dir / "best_state_summary.npz",
         selection_iteration=onp.asarray(best_iteration),
         selection_total_loss=onp.asarray(best_total_loss),
         boundary_beta=onp.asarray(best_boundary_beta),
+        **npz_metadata,
         agi_a=onp.asarray(best_diagnostics["agi_a"]),
         agi_b=onp.asarray(best_diagnostics["agi_b"]),
         soft_boundary=onp.asarray(best_diagnostics["soft_boundary"]),
@@ -876,6 +906,7 @@ def run(
         selection_iteration=onp.asarray(namespace.n_iters),
         selection_total_loss=onp.asarray(final_row["total_loss"]),
         boundary_beta=onp.asarray(current_boundary_beta),
+        **npz_metadata,
         agi_a=onp.asarray(final_diagnostics["agi_a"]),
         agi_b=onp.asarray(final_diagnostics["agi_b"]),
         soft_boundary=onp.asarray(final_diagnostics["soft_boundary"]),
@@ -905,6 +936,7 @@ def run(
             rate_relative=onp.asarray(
                 [row["rate_relative"] for row in penalty_probe]
             ),
+            **npz_metadata,
             rate_scale=onp.asarray(
                 [row["rate_scale"] for row in penalty_probe]
             ),
@@ -927,6 +959,7 @@ def run(
         problem,
         f"best (iter {best_iteration})",
         solid_only_boundary=solid_only_boundary,
+        boundary_renderer=boundary_renderer,
     )
     _save_boundary_figure(
         figures_dir / "boundary_comparison_final.png",
@@ -935,6 +968,7 @@ def run(
         problem,
         f"final (iter {namespace.n_iters})",
         solid_only_boundary=solid_only_boundary,
+        boundary_renderer=boundary_renderer,
     )
     if seed_validation:
         _save_seed_validation(figures_dir / "seed_validation.png", seed_validation)
@@ -1041,6 +1075,10 @@ def run(
                 for start_iteration, beta in BETA_SCHEDULE
             ],
             "solid_only_boundary": bool(solid_only_boundary),
+            "boundary_renderer": boundary_renderer,
+            "boundary_native_shape": list(
+                onp.asarray(best_diagnostics["soft_boundary"]).shape
+            ),
             "solid_mask_tau": SOLID_MASK_TAU if solid_only_boundary else None,
             "solid_mask_gradient_detached": False,
             "scale_min": MIN_SCALE,
@@ -1188,9 +1226,13 @@ def run(
                     else None
                 ),
                 "boundary_type": (
-                    "softmax_probability_tv_solid_only"
+                    f"softmax_probability_tv_solid_only_{boundary_renderer}"
                     if solid_only_boundary
-                    else "softmax_probability_tv"
+                    else f"softmax_probability_tv_{boundary_renderer}"
+                ),
+                "boundary_renderer": boundary_renderer,
+                "boundary_native_shape": list(
+                    onp.asarray(final_diagnostics["soft_boundary"]).shape
                 ),
                 "boundary_beta": current_boundary_beta,
                 "boundary_beta_schedule": [

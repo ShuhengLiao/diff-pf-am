@@ -13,6 +13,11 @@ from src.pf.calibration.vgg_soft_objective import (
     scales_from_q,
 )
 from src.pf.tasks.calibrate_vgg_soft_boundary import stable_l2_norm
+from src.pf.tasks.collect_st_nucleation_gradient_validation import (
+    central_offsets,
+    cosine_similarity,
+    parameters_from_log_offsets,
+)
 from src.pf.config import (
     MaterialConfig,
     ModelConfig,
@@ -27,6 +32,32 @@ from src.pf.nucleation.common import (
 
 
 class CalibrationParameterTest(unittest.TestCase):
+    def test_log_physical_offsets_scale_all_three_parameters(self):
+        point = jnp.asarray([2.4e-4, 2.77e-9, 1e-3], dtype=jnp.float32)
+        offsets = jnp.log(jnp.asarray([2.0, 0.5, 1.25], dtype=jnp.float32))
+        parameters = parameters_from_log_offsets(point, offsets)
+
+        np.testing.assert_allclose(float(parameters.m_g), 4.8e-4, rtol=1e-6)
+        np.testing.assert_allclose(float(parameters.kappa_g), 1.385e-9, rtol=1e-6)
+        np.testing.assert_allclose(float(parameters.rate_scale), 1.25e-3, rtol=1e-6)
+
+    def test_central_offsets_are_symmetric_and_parameter_specific(self):
+        for index in range(3):
+            minus, plus = central_offsets(index, 0.02)
+            np.testing.assert_array_equal(minus, -plus)
+            self.assertAlmostEqual(float(plus[index]), 0.02)
+            self.assertEqual(int(np.count_nonzero(plus)), 1)
+
+    def test_cosine_similarity_handles_direction_and_zero_norm(self):
+        cosine, left_norm, right_norm = cosine_similarity(
+            [1.0, 2.0, 3.0], [2.0, 4.0, 6.0]
+        )
+        self.assertAlmostEqual(cosine, 1.0)
+        self.assertGreater(left_norm, 0.0)
+        self.assertGreater(right_norm, 0.0)
+        cosine, _, _ = cosine_similarity([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+        self.assertIsNone(cosine)
+
     def test_stable_gradient_norm_does_not_overflow(self):
         gradient = jnp.asarray(
             [-2.7040809e28, 6.6575628e29, 3.4507591e30], dtype=jnp.float32

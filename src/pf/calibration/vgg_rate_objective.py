@@ -10,6 +10,7 @@ from src.pf.calibration.vgg_soft_objective import (
     MIN_SCALE,
     make_objective as make_soft_boundary_objective,
 )
+from src.pf.calibration.boundary import TWO_SIDED_RENDERER
 from src.pf.config import ModelParameters
 
 
@@ -124,6 +125,7 @@ def make_objective(
     seed=0,
     boundary_beta=BOUNDARY_BETA,
     solid_only=True,
+    boundary_renderer=TWO_SIDED_RENDERER,
 ):
     """Build the isolated three-parameter single-ST objective."""
     parameterize = partial(
@@ -142,6 +144,7 @@ def make_objective(
         detach_solid_mask_gradient=False,
         parameters_from_q_fn=parameterize,
         scales_from_q_fn=scales_from_q,
+        boundary_renderer=boundary_renderer,
     )
     vgg_objective_with_aux = functions["objective_with_aux"]
 
@@ -170,6 +173,7 @@ def make_interval_objective(
     seed=0,
     boundary_beta=BOUNDARY_BETA,
     solid_only=True,
+    boundary_renderer=TWO_SIDED_RENDERER,
 ):
     """Build the main three-parameter objective with a range-only penalty."""
     functions = make_soft_boundary_objective(
@@ -184,6 +188,7 @@ def make_interval_objective(
         detach_solid_mask_gradient=False,
         parameters_from_q_fn=interval_parameters_from_q,
         scales_from_q_fn=interval_scales_from_q,
+        boundary_renderer=boundary_renderer,
     )
     vgg_objective_with_aux = functions["objective_with_aux"]
 

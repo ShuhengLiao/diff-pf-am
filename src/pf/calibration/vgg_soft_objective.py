@@ -114,6 +114,7 @@ def make_objective(
     hard_forward_solid_only=True,
     parameters_from_q_fn=None,
     scales_from_q_fn=None,
+    boundary_renderer=boundary.TWO_SIDED_RENDERER,
 ):
     if parameters_from_q_fn is None:
         parameters_from_q_fn = parameters_from_q
@@ -142,10 +143,14 @@ def make_objective(
                 liquid_q_max=config.nucleation.liquid_q_max,
                 x_slice=x_slice,
                 shape=boundary_shape,
+                boundary_renderer=boundary_renderer,
             )
             if image_st and not hard_forward_solid_only:
                 hard_map = boundary.hard_boundary_from_eta(
-                    eta, x_slice=x_slice, shape=boundary_shape
+                    eta,
+                    x_slice=x_slice,
+                    shape=boundary_shape,
+                    boundary_renderer=boundary_renderer,
                 )
             else:
                 hard_map = solid_hard_map
@@ -157,9 +162,13 @@ def make_objective(
                 mode="softmax",
                 x_slice=x_slice,
                 shape=boundary_shape,
+                boundary_renderer=boundary_renderer,
             ),
             boundary.hard_boundary_from_eta(
-                eta, x_slice=x_slice, shape=boundary_shape
+                eta,
+                x_slice=x_slice,
+                shape=boundary_shape,
+                boundary_renderer=boundary_renderer,
             ),
         )
 
@@ -247,6 +256,7 @@ def make_objective(
 
     return {
         "observation_mode": "image_st" if image_st else "soft_image",
+        "boundary_renderer": boundary_renderer,
         "objective_with_aux": objective_with_aux,
         "state_from_q": state_from_q,
         "soft_boundary_from_eta": soft_boundary_from_eta,
