@@ -33,6 +33,8 @@ diff_PF.pptx
 
 # Data / generated outputs
 data/
+!figures/icces_figs/**/data/
+!figures/icces_figs/**/data/**
 logs/
 log/
 results/
@@ -61,6 +63,7 @@ checkpoints/
 *.onnx
 *.npy
 *.npz
+!figures/icces_figs/**/data/*.npz
 
 # Archives / packaged artifacts
 *.zip
@@ -88,3 +91,4 @@ AGENTS.md
 
 reference_codes
 diagnostics
+figures

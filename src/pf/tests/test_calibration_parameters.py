@@ -1,4 +1,6 @@
 import unittest
+import importlib.util
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -13,17 +15,26 @@ from src.pf.calibration.vgg_soft_objective import (
     scales_from_q,
 )
 from src.pf.tasks.calibrate_vgg_soft_boundary import stable_l2_norm
-from src.pf.tasks.collect_st_nucleation_gradient_validation import (
-    central_offsets,
-    cosine_similarity,
-    parameters_from_log_offsets,
-)
 from src.pf.config import (
     MaterialConfig,
     ModelConfig,
     ModelParameters,
     NucleationConfig,
 )
+
+
+COLLECTOR_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "figures/icces_figs/phase_field_model_gradient_validation/collect/collect.py"
+)
+COLLECTOR_SPEC = importlib.util.spec_from_file_location(
+    "phase_field_model_gradient_validation_collect", COLLECTOR_PATH
+)
+COLLECTOR = importlib.util.module_from_spec(COLLECTOR_SPEC)
+COLLECTOR_SPEC.loader.exec_module(COLLECTOR)
+central_offsets = COLLECTOR.central_offsets
+metrics_from_reductions = COLLECTOR.metrics_from_reductions
+parameters_from_log_offsets = COLLECTOR.parameters_from_log_offsets
 from src.pf.nucleation.common import (
     _log_rate,
     candidate_fields,
@@ -35,7 +46,7 @@ class CalibrationParameterTest(unittest.TestCase):
     def test_log_physical_offsets_scale_all_three_parameters(self):
         point = jnp.asarray([2.4e-4, 2.77e-9, 1e-3], dtype=jnp.float32)
         offsets = jnp.log(jnp.asarray([2.0, 0.5, 1.25], dtype=jnp.float32))
-        parameters = parameters_from_log_offsets(point, offsets)
+        parameters = parameters_from_log_offsets(offsets, point)
 
         np.testing.assert_allclose(float(parameters.m_g), 4.8e-4, rtol=1e-6)
         np.testing.assert_allclose(float(parameters.kappa_g), 1.385e-9, rtol=1e-6)
@@ -48,15 +59,19 @@ class CalibrationParameterTest(unittest.TestCase):
             self.assertAlmostEqual(float(plus[index]), 0.02)
             self.assertEqual(int(np.count_nonzero(plus)), 1)
 
-    def test_cosine_similarity_handles_direction_and_zero_norm(self):
-        cosine, left_norm, right_norm = cosine_similarity(
-            [1.0, 2.0, 3.0], [2.0, 4.0, 6.0]
+    def test_gradient_metrics_handle_direction_and_zero_norm(self):
+        metrics = metrics_from_reductions(
+            dot_product=28.0,
+            st_squared_norm=14.0,
+            fd_squared_norm=56.0,
+            difference_squared_norm=14.0,
         )
-        self.assertAlmostEqual(cosine, 1.0)
-        self.assertGreater(left_norm, 0.0)
-        self.assertGreater(right_norm, 0.0)
-        cosine, _, _ = cosine_similarity([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
-        self.assertIsNone(cosine)
+        self.assertAlmostEqual(metrics["cosine_similarity"], 1.0)
+        self.assertAlmostEqual(metrics["norm_ratio"], 0.5)
+        self.assertAlmostEqual(metrics["relative_l2"], 0.5)
+        zero = metrics_from_reductions(0.0, 0.0, 1.0, 1.0)
+        self.assertEqual(zero["metric_status"], "st_zero")
+        self.assertIsNone(zero["cosine_similarity"])
 
     def test_stable_gradient_norm_does_not_overflow(self):
         gradient = jnp.asarray(

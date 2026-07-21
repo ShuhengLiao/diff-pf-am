@@ -141,6 +141,13 @@ class CubeNucleationTest(unittest.TestCase):
         soft_gradient = jax.grad(lambda x: jnp.sum(soft_fn(x)))(jnp.asarray(2.0))
         self.assertEqual(float(st_gradient), float(soft_gradient))
 
+        stopped_gradient = jax.grad(
+            lambda x: jnp.sum(
+                straight_through(hard_value, jax.lax.stop_gradient(soft_fn(x)))
+            )
+        )(jnp.asarray(2.0))
+        self.assertEqual(float(stopped_gradient), 0.0)
+
     def test_soft_cube_expansion_matches_shift_reference(self):
         config = ModelConfig(
             grid_shape=self.shape,
