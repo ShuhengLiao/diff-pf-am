@@ -179,8 +179,9 @@ class PhaseFieldGradientValidationTest(unittest.TestCase):
         both_zero = collect.metrics_from_reductions(0.0, 0.0, 0.0, 0.0)
         self.assertEqual(both_zero["metric_status"], "both_zero")
 
-    def test_formal_schema_has_ninety_rows(self):
-        self.assertEqual(collect.expected_row_count(), 90)
+    def test_formal_schema_has_sixty_rows(self):
+        self.assertEqual(collect.expected_row_count(), 60)
+        self.assertNotIn("rate_scale", collect.PARAMETER_NAMES)
         self.assertEqual(
             set(("cosine_similarity", "norm_ratio", "relative_l2"))
             <= set(collect.CSV_FIELDS),
@@ -201,7 +202,7 @@ class PhaseFieldGradientValidationTest(unittest.TestCase):
         for parameter in collect.PARAMETER_NAMES:
             for delta in collect.DEFAULT_DELTAS:
                 for seed in (0, 1):
-                    is_na = parameter == "rate_scale" and delta == 0.05 and seed == 1
+                    is_na = parameter == "kappa_g" and delta == 0.05 and seed == 1
                     rows.append(
                         {
                             "seed": seed,

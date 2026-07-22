@@ -92,3 +92,6 @@ AGENTS.md
 reference_codes
 diagnostics
 figures
+
+# Reproducible ICCES gradient-validation source (data and renders stay ignored).
+figures

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
+import matplotlib.pyplot as plt
 import numpy as np
 import optax
 
@@ -67,6 +68,7 @@ from src.pf.tasks.vgg_single_st_solid_rate_common import (
     PENALTY_PROBE_RELATIVES,
     _history_arrays,
     _row,
+    _save_trend,
     clip_by_stable_l2_norm,
     parse_args,
 )
@@ -144,6 +146,37 @@ def _tiny_problem(initial_rate_scale):
 
 
 class VggRateExperimentTest(unittest.TestCase):
+    def test_trend_axis_ends_at_actual_iteration(self):
+        rows = [
+            {
+                "iteration": iteration,
+                "total_loss": 2.0 - 0.001 * iteration,
+                "objective_vgg_loss": 1.5 - 0.001 * iteration,
+                "rate_penalty_loss": 0.5,
+                "m_g_scale": 1.0,
+                "kappa_g_scale": 1.0,
+                "rate_scale_scale": 1.0,
+                "anisotropy_epsilon_scale": np.nan,
+                "raw_gradient_q_norm": 1.0,
+                "applied_gradient_q_norm": 1.0,
+            }
+            for iteration in range(301)
+        ]
+        with patch("matplotlib.figure.Figure.savefig"), patch(
+            "matplotlib.pyplot.close"
+        ):
+            _save_trend(Path("unused.png"), rows)
+            figure = plt.gcf()
+
+        iteration_axes = [
+            axis for axis in figure.axes if axis.get_xlabel() == "iteration"
+        ]
+        self.assertEqual(len(iteration_axes), 3)
+        for axis in iteration_axes:
+            np.testing.assert_allclose(axis.get_xlim(), (0.0, 300.0))
+            self.assertIn(300, axis.get_xticks())
+        plt.close(figure)
+
     def test_cli_defaults_match_main_and_legacy_experiments(self):
         with patch("sys.argv", ["rate-interval"]):
             namespace = parse_args(

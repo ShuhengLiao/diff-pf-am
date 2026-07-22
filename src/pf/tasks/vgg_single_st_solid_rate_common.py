@@ -229,6 +229,17 @@ def _history_arrays(rows):
 
 def _save_trend(path, rows):
     iterations = onp.asarray([row["iteration"] for row in rows])
+    iteration_start = int(iterations[0])
+    iteration_end = int(iterations[-1])
+    iteration_ticks = onp.unique(
+        onp.rint(
+            onp.linspace(
+                iteration_start,
+                iteration_end,
+                min(5, iteration_end - iteration_start + 1),
+            )
+        ).astype(onp.int64)
+    )
     fig, axes = plt.subplots(1, 3, figsize=(13, 3.5))
     total_line = axes[0].plot(
         iterations,
@@ -297,6 +308,8 @@ def _save_trend(path, rows):
     for axis in axes:
         axis.grid(alpha=0.25)
         axis.set_xlabel("iteration")
+        axis.set_xlim(iteration_start, iteration_end)
+        axis.set_xticks(iteration_ticks)
     fig.tight_layout()
     fig.savefig(path, dpi=140, bbox_inches="tight")
     plt.close(fig)
@@ -614,7 +627,6 @@ def run(
         reports_dir / "final_parameters.json",
         reports_dir / "boundary_statistics_best_final.json",
         figures_dir / "optimization_trend.png",
-        figures_dir / "optimization_tail.png",
         figures_dir / "boundary_comparison_best.png",
         figures_dir / "boundary_comparison_final.png",
         figures_dir / "boundary_cld_best_final.png",
@@ -948,10 +960,6 @@ def run(
             safety_factor=onp.asarray(PENALTY_SAFETY_FACTOR),
         )
     _save_trend(figures_dir / "optimization_trend.png", rows)
-    _save_trend(
-        figures_dir / "optimization_tail.png",
-        rows[-min(len(rows), CONVERGENCE_TAIL_LENGTH) :],
-    )
     _save_boundary_figure(
         figures_dir / "boundary_comparison_best.png",
         target,
