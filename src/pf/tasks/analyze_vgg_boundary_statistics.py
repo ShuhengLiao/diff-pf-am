@@ -8,6 +8,7 @@ import matplotlib
 import numpy as np
 import scipy.ndimage as ndi
 
+from src.pf.calibration import boundary as boundary_ops
 from src.pf.calibration import data_alignment
 
 
@@ -28,16 +29,44 @@ DEPTH_AGI_WIDTH_FRACTIONS = (0.36, 0.43)
 EXPERIMENTAL_MEAN_AGI_UM = np.asarray([8.94, 9.17], dtype=np.float64)
 
 
-def hard_boundary_from_ids(ids):
-    ids = np.asarray(ids)
-    edge_y = ids[:, 1:] != ids[:, :-1]
-    edge_z = ids[1:, :] != ids[:-1, :]
-    boundary = np.zeros(ids.shape, dtype=bool)
-    boundary[:, :-1] |= edge_y
-    boundary[:, 1:] |= edge_y
-    boundary[:-1, :] |= edge_z
-    boundary[1:, :] |= edge_z
-    return boundary
+def hard_boundary_from_ids(
+    ids,
+    boundary_renderer=boundary_ops.TWO_SIDED_RENDERER,
+):
+    """Build a hard boundary with the renderer recorded by calibration."""
+    return np.asarray(
+        boundary_ops.hard_boundary_from_ids(
+            ids,
+            boundary_renderer=boundary_renderer,
+        ),
+        dtype=bool,
+    )
+
+
+def _state_boundary_renderer(state):
+    if "boundary_renderer" not in state:
+        return boundary_ops.TWO_SIDED_RENDERER
+    value = np.asarray(state["boundary_renderer"]).item()
+    if isinstance(value, bytes):
+        value = value.decode()
+    renderer = str(value)
+    if renderer not in boundary_ops.BOUNDARY_RENDERERS:
+        raise ValueError(
+            f"unknown boundary renderer {renderer!r}; expected one of "
+            f"{boundary_ops.BOUNDARY_RENDERERS}"
+        )
+    return renderer
+
+
+def _matched_boundary_renderer(best_state, final_state):
+    best_renderer = _state_boundary_renderer(best_state)
+    final_renderer = _state_boundary_renderer(final_state)
+    if best_renderer != final_renderer:
+        raise ValueError(
+            "best/final boundary renderer mismatch: "
+            f"{best_renderer!r} != {final_renderer!r}"
+        )
+    return best_renderer
 
 
 def align_hard_boundary(boundary, bbox, mask_roi, flip_surface_up):
@@ -179,6 +208,77 @@ def _line_agi(boundary, mask, indices, axis, pixel_size_um):
         intercepts = count_true_runs(line_boundary & line_mask)
         values.append(valid_length * pixel_size_um / max(intercepts, 1))
     return float(np.mean(values)) if values else 0.0
+
+
+def spatial_agi_profile(
+    boundary,
+    mask,
+    measurement_axis,
+    window_lines=5,
+    pixel_size_um=PIXEL_SIZE_UM,
+):
+    """Return a pooled mean-intercept profile along the orthogonal position axis.
+
+    ``measurement_axis="x"`` measures horizontal intercepts and returns one value
+    for each valid mask row. ``measurement_axis="y"`` measures vertical
+    intercepts and returns one value for each valid mask column. Each value pools
+    the valid length and boundary-run count over an odd, centered line window.
+    """
+    boundary = np.asarray(boundary, dtype=bool)
+    mask = np.asarray(mask, dtype=bool)
+    if boundary.ndim != 2 or mask.ndim != 2:
+        raise ValueError("boundary and mask must both be two-dimensional")
+    if boundary.shape != mask.shape:
+        raise ValueError(
+            f"boundary shape {boundary.shape} != mask shape {mask.shape}"
+        )
+    if measurement_axis not in ("x", "y"):
+        raise ValueError("measurement_axis must be 'x' or 'y'")
+    if (
+        not isinstance(window_lines, (int, np.integer))
+        or window_lines <= 0
+        or window_lines % 2 == 0
+    ):
+        raise ValueError("window_lines must be a positive odd integer")
+    if pixel_size_um <= 0:
+        raise ValueError("pixel_size_um must be positive")
+
+    horizontal = measurement_axis == "x"
+    position_count = boundary.shape[0] if horizontal else boundary.shape[1]
+    line_valid_pixels = mask.sum(axis=1 if horizontal else 0)
+    indices = np.flatnonzero(line_valid_pixels >= 2)
+    half_window = window_lines // 2
+    agi_um = np.full(indices.size, np.nan, dtype=np.float64)
+    valid_lengths_um = np.zeros(indices.size, dtype=np.float64)
+    intercept_counts = np.zeros(indices.size, dtype=np.int64)
+
+    for output_index, center in enumerate(indices):
+        start = max(0, int(center) - half_window)
+        stop = min(position_count, int(center) + half_window + 1)
+        for line_index in range(start, stop):
+            line_mask = mask[line_index] if horizontal else mask[:, line_index]
+            valid_pixels = int(np.count_nonzero(line_mask))
+            if valid_pixels < 2:
+                continue
+            line_boundary = (
+                boundary[line_index] if horizontal else boundary[:, line_index]
+            )
+            valid_lengths_um[output_index] += valid_pixels * pixel_size_um
+            intercept_counts[output_index] += count_true_runs(
+                line_boundary & line_mask
+            )
+        if intercept_counts[output_index] > 0:
+            agi_um[output_index] = (
+                valid_lengths_um[output_index]
+                / intercept_counts[output_index]
+            )
+
+    return {
+        "indices": indices.astype(np.int64, copy=False),
+        "agi_um": agi_um,
+        "valid_lengths_um": valid_lengths_um,
+        "intercept_counts": intercept_counts,
+    }
 
 
 def band_agi(boundary, mask, pixel_size_um=PIXEL_SIZE_UM):
@@ -513,18 +613,27 @@ def analyze_and_save(
         best_state = {key: saved[key] for key in saved.files}
     with np.load(final_state_path) as saved:
         final_state = {key: saved[key] for key in saved.files}
+    boundary_renderer = _matched_boundary_renderer(best_state, final_state)
 
     real_full, exp0, mask_roi, _ = data_alignment.load_real_and_mask(bbox)
     experimental = (data_alignment.crop(real_full, bbox) > 0.5) & mask_roi
     flip_surface_up = bool(exp0[0].sum() < exp0[-1].sum())
+    best_native_boundary = hard_boundary_from_ids(
+        best_state["orientation_ids"],
+        boundary_renderer=boundary_renderer,
+    )
+    final_native_boundary = hard_boundary_from_ids(
+        final_state["orientation_ids"],
+        boundary_renderer=boundary_renderer,
+    )
     best = align_hard_boundary(
-        hard_boundary_from_ids(best_state["orientation_ids"]),
+        best_native_boundary,
         bbox,
         mask_roi,
         flip_surface_up,
     )
     final = align_hard_boundary(
-        hard_boundary_from_ids(final_state["orientation_ids"]),
+        final_native_boundary,
         bbox,
         mask_roi,
         flip_surface_up,
@@ -623,6 +732,11 @@ def analyze_and_save(
         numpy_path,
         method_keys=np.asarray(METHOD_KEYS),
         method_labels=np.asarray(labels),
+        boundary_renderer=np.asarray(boundary_renderer),
+        boundary_native_shapes=np.asarray(
+            (best_native_boundary.shape, final_native_boundary.shape),
+            dtype=np.int64,
+        ),
         iterations=np.asarray([-1, best_iteration, final_iteration], dtype=np.int32),
         angle_centers_deg=ANGLE_CENTERS_DEG,
         angle_offsets_deg=ANGLE_OFFSETS_DEG,
@@ -674,6 +788,7 @@ def analyze_and_save(
         }
     report = {
         "comparison": list(METHOD_KEYS),
+        "boundary_renderer": boundary_renderer,
         "definitions": {
             "pixel_size_um": PIXEL_SIZE_UM,
             "cld_angle_centers_deg": ANGLE_CENTERS_DEG.tolist(),
@@ -710,6 +825,11 @@ def analyze_and_save(
             ),
             "boundary_orientation_bin_width_deg": ORIENTATION_BIN_WIDTH_DEG,
             "input": "experimental, best hard, and final hard binary boundaries only",
+            "boundary_renderer": boundary_renderer,
+            "boundary_native_shapes": {
+                "best": list(best_native_boundary.shape),
+                "final": list(final_native_boundary.shape),
+            },
         },
         "iterations": {
             "experimental": None,

@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from src.pf.calibration.boundary import EDGE_CENTERED_RENDERER
 from src.pf.tasks import analyze_vgg_boundary_statistics as statistics
 
 
@@ -51,6 +52,107 @@ class BoundaryStatisticsTests(unittest.TestCase):
             self.thick, self.mask
         )
         np.testing.assert_allclose(thin_orientation, thick_orientation)
+
+    def test_spatial_agi_profiles_have_known_directional_values(self):
+        horizontal = np.zeros_like(self.mask)
+        horizontal[[5, 10, 15], :] = True
+        x_profile = statistics.spatial_agi_profile(
+            self.thin,
+            self.mask,
+            measurement_axis="x",
+        )
+        y_profile = statistics.spatial_agi_profile(
+            horizontal,
+            self.mask,
+            measurement_axis="y",
+        )
+        np.testing.assert_array_equal(x_profile["indices"], np.arange(20))
+        np.testing.assert_array_equal(y_profile["indices"], np.arange(20))
+        np.testing.assert_allclose(x_profile["agi_um"], 20.0 / 3.0)
+        np.testing.assert_allclose(y_profile["agi_um"], 20.0 / 3.0)
+
+    def test_spatial_agi_uses_pooled_lengths_and_intersections(self):
+        mask = np.zeros((3, 12), dtype=bool)
+        mask[0, :4] = True
+        mask[1, :8] = True
+        mask[2, :12] = True
+        boundary = np.zeros_like(mask)
+        boundary[0, 1] = True
+        boundary[1, 1] = True
+        boundary[2, [1, 5, 9]] = True
+        profile = statistics.spatial_agi_profile(
+            boundary,
+            mask,
+            measurement_axis="x",
+            window_lines=3,
+        )
+        self.assertAlmostEqual(profile["agi_um"][1], 24.0 / 5.0)
+        self.assertNotAlmostEqual(
+            profile["agi_um"][1],
+            np.mean((4.0 / 1.0, 8.0 / 1.0, 12.0 / 3.0)),
+        )
+        self.assertEqual(profile["valid_lengths_um"][1], 24.0)
+        self.assertEqual(profile["intercept_counts"][1], 5)
+
+    def test_spatial_agi_collapses_thick_boundary_bands(self):
+        thin = statistics.spatial_agi_profile(
+            self.thin,
+            self.mask,
+            measurement_axis="x",
+        )
+        thick = statistics.spatial_agi_profile(
+            self.thick,
+            self.mask,
+            measurement_axis="x",
+        )
+        np.testing.assert_array_equal(
+            thin["intercept_counts"],
+            thick["intercept_counts"],
+        )
+        np.testing.assert_allclose(thin["agi_um"], thick["agi_um"])
+
+    def test_spatial_agi_handles_irregular_mask_edges_and_zero_intercepts(self):
+        mask = np.zeros((5, 8), dtype=bool)
+        mask[1, 1:5] = True
+        mask[2, 1:7] = True
+        mask[3, 2:7] = True
+        boundary = np.zeros_like(mask)
+        profile = statistics.spatial_agi_profile(
+            boundary,
+            mask,
+            measurement_axis="x",
+            window_lines=5,
+        )
+        np.testing.assert_array_equal(profile["indices"], (1, 2, 3))
+        np.testing.assert_array_equal(profile["valid_lengths_um"], 15.0)
+        np.testing.assert_array_equal(profile["intercept_counts"], 0)
+        self.assertTrue(np.isnan(profile["agi_um"]).all())
+
+        empty = statistics.spatial_agi_profile(
+            boundary,
+            np.zeros_like(mask),
+            measurement_axis="y",
+        )
+        self.assertEqual(empty["indices"].size, 0)
+        self.assertEqual(empty["agi_um"].size, 0)
+
+    def test_spatial_agi_validates_shape_axis_and_window(self):
+        with self.assertRaisesRegex(ValueError, "shape"):
+            statistics.spatial_agi_profile(
+                np.zeros((2, 2)),
+                np.zeros((3, 3)),
+                "x",
+            )
+        with self.assertRaisesRegex(ValueError, "measurement_axis"):
+            statistics.spatial_agi_profile(self.thin, self.mask, "z")
+        for window in (0, 2, 2.5):
+            with self.assertRaisesRegex(ValueError, "positive odd integer"):
+                statistics.spatial_agi_profile(
+                    self.thin,
+                    self.mask,
+                    "x",
+                    window_lines=window,
+                )
 
     def test_boundary_orientation_detects_horizontal_and_vertical_lines(self):
         horizontal = np.zeros_like(self.mask)
@@ -135,6 +237,30 @@ class BoundaryStatisticsTests(unittest.TestCase):
             {"agi_a": 9.17, "agi_b": 8.94}
         )
         np.testing.assert_allclose(values, [8.94, 9.17])
+
+    def test_hard_boundary_renderer_follows_state_metadata(self):
+        ids = np.asarray([[0, 1], [0, 1]], dtype=np.int32)
+        two_sided = statistics.hard_boundary_from_ids(ids)
+        edge_centered = statistics.hard_boundary_from_ids(
+            ids,
+            boundary_renderer=EDGE_CENTERED_RENDERER,
+        )
+        self.assertEqual(two_sided.shape, (2, 2))
+        self.assertEqual(edge_centered.shape, (5, 5))
+        self.assertEqual(
+            statistics._matched_boundary_renderer(
+                {"boundary_renderer": np.asarray(EDGE_CENTERED_RENDERER)},
+                {"boundary_renderer": np.asarray(EDGE_CENTERED_RENDERER)},
+            ),
+            EDGE_CENTERED_RENDERER,
+        )
+
+    def test_mismatched_state_renderers_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "renderer mismatch"):
+            statistics._matched_boundary_renderer(
+                {"boundary_renderer": np.asarray("two_sided")},
+                {"boundary_renderer": np.asarray("edge_centered")},
+            )
 
 
 if __name__ == "__main__":
