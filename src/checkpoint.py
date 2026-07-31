@@ -151,10 +151,11 @@ def chunk(ode_fn, obj_func_partial, y_combo_ini, chunksize, num_total_steps,tmp_
 
 def remat_scan(step, y0, n_steps, chunk_size):
     '''Two-level (sqrt-memory) checkpointed integration via jax.checkpoint (remat): an outer lax.scan
-    over chunks, each an inner jax.checkpoint'd lax.scan. Reverse-mode differentiation stores only
-    ~(n_steps/chunk_size + chunk_size) carries instead of all n_steps, so long trajectories fit in GPU
-    memory. `step(eta, n) -> eta_next` advances one time step (n = integer step index). Returns the
-    final state; wrap in jax.value_and_grad for gradients (in-GPU, no disk, unlike `chunk`).'''
+    over chunks, each an inner jax.checkpoint'd lax.scan unrolled five steps at a time. Reverse-mode
+    differentiation stores only ~(n_steps/chunk_size + chunk_size) carries instead of all n_steps, so
+    long trajectories fit in GPU memory. `step(eta, n) -> eta_next` advances one time step (n =
+    integer step index). Returns the final state; wrap in jax.value_and_grad for gradients (in-GPU,
+    no disk, unlike `chunk`).'''
     assert n_steps % chunk_size == 0, f"n_steps {n_steps} must be divisible by chunk_size {chunk_size}"
 
     @jax.checkpoint
@@ -163,7 +164,12 @@ def remat_scan(step, y0, n_steps, chunk_size):
 
     @jax.checkpoint
     def chunk_fn(eta, n0):
-        eta2, _ = jax.lax.scan(one, eta, n0 + np.arange(chunk_size))
+        eta2, _ = jax.lax.scan(
+            one,
+            eta,
+            n0 + np.arange(chunk_size),
+            unroll=5,
+        )
         return eta2, None
 
     eta, _ = jax.lax.scan(chunk_fn, y0, np.arange(0, n_steps, chunk_size))

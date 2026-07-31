@@ -42,10 +42,14 @@ def make_rhs(shape, h, *, L0, Qg, gas_const, T_melt):
         epy = np.concatenate((e[:, 1:, :, :], e[:, -1:, :, :]), axis=1)
         enz = np.concatenate((e[:1, :, :, :], e[:-1, :, :, :]), axis=0)
         epz = np.concatenate((e[1:, :, :, :], e[-1:, :, :, :]), axis=0)
-        lap = -np.stack(((epx - 2 * e + enx) / h_x**2,
-                         (epy - 2 * e + eny) / h_y**2,
-                         (epz - 2 * e + enz) / h_z**2), axis=-1) * kappa_g
-        lap = np.sum(lap.reshape(-1, num_oris, args.dim), axis=-1)
+        lap = (
+            -kappa_g
+            * (
+                (epx - 2 * e + enx) / h_x**2
+                + (epy - 2 * e + eny) / h_y**2
+                + (epz - 2 * e + enz) / h_z**2
+            )
+        ).reshape(-1, num_oris)
         Lg = L0 * np.exp(-Qg / (T * gas_const))
         return -Lg * (lg + lap)
     return rhs
