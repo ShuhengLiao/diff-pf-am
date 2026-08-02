@@ -71,6 +71,7 @@ def build_gaussian_case0_problem(
     chunk=75,
     bank_seed=0,
     implantation="single_cell",
+    diffuse_sphere_config=None,
 ):
     n_steps = int(n_steps)
     chunk = int(chunk)
@@ -115,6 +116,7 @@ def build_gaussian_case0_problem(
         bank=bank,
         implantation=implantation,
         chunk=chunk,
+        diffuse_sphere_config=diffuse_sphere_config,
     )
     return {
         "poly": poly,
@@ -127,6 +129,7 @@ def build_gaussian_case0_problem(
         "bank": bank,
         "bank_summary": summarize_gaussian_bank(bank, config),
         "implantation": implantation,
+        "diffuse_sphere_config": diffuse_sphere_config,
         "melt_pool_mask": onp.load(
             "data/ambench/melt_pool/exp0.npy"
         ).astype(onp.float32),

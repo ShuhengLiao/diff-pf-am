@@ -14,9 +14,48 @@ from src.pf.gaussian_nucleation.config import (
     GaussianModelConfig,
     GaussianNucleationConfig,
 )
+from src.pf.gaussian_nucleation.crn_density import (
+    build_nested_gaussian_bank,
+)
 
 
 class GaussianBankTest(unittest.TestCase):
+    def test_nested_density_bank_preserves_reference_draws(self):
+        config = GaussianModelConfig(
+            grid_shape=(20, 20, 20),
+            spacing=(0.002, 0.002, 0.002),
+            dt=2e-7,
+            num_orientations=5,
+            nucleation=GaussianNucleationConfig(
+                site_density_m3=2.65e14
+            ),
+        )
+        reference = build_gaussian_bank(config, seed=7)
+        nested_reference = build_nested_gaussian_bank(config, seed=7)
+        for field in reference._fields:
+            np.testing.assert_array_equal(
+                np.asarray(getattr(reference, field)),
+                np.asarray(getattr(nested_reference, field)),
+            )
+
+        lower_config = config._replace(
+            nucleation=config.nucleation._replace(
+                site_density_m3=1e13
+            )
+        )
+        lower = build_nested_gaussian_bank(lower_config, seed=7)
+        lower_mask = np.asarray(lower.site_mask)
+        reference_mask = np.asarray(reference.site_mask)
+        self.assertFalse(np.any(lower_mask & ~reference_mask))
+        np.testing.assert_array_equal(
+            np.asarray(lower.threshold_noise)[lower_mask],
+            np.asarray(reference.threshold_noise)[lower_mask],
+        )
+        np.testing.assert_array_equal(
+            np.asarray(lower.orientation_draw)[lower_mask],
+            np.asarray(reference.orientation_draw)[lower_mask],
+        )
+
     def test_si_volume_and_site_probability(self):
         config = GaussianModelConfig(
             grid_shape=(100, 100, 100),

@@ -143,8 +143,24 @@ def _phase_field_step(
     return next_state, diagnostics
 
 
-def make_gaussian_stepper(config, bank, implantation="single_cell"):
+def make_gaussian_stepper(
+    config,
+    bank,
+    implantation="single_cell",
+    diffuse_sphere_config=None,
+):
     """Return initialization and one-step functions for diagnostics/tests."""
+    if implantation == "diffuse_sphere":
+        from src.pf.gaussian_nucleation.diffuse_sphere import (
+            GaussianDiffuseSphereConfig,
+            make_gaussian_diffuse_sphere_stepper,
+        )
+
+        if diffuse_sphere_config is None:
+            diffuse_sphere_config = GaussianDiffuseSphereConfig()
+        return make_gaussian_diffuse_sphere_stepper(
+            config, bank, diffuse_sphere_config
+        )
     validate_gaussian_config(config)
     _validate_bank(bank, config)
     initialize_implantation, apply_implantation = _resolve_implantation(
@@ -182,8 +198,25 @@ def make_gaussian_simulator(
     bank,
     implantation="single_cell",
     chunk=None,
+    diffuse_sphere_config=None,
 ):
     """Build ``simulate(initial_eta, process_inputs, parameters)``."""
+    if implantation == "diffuse_sphere":
+        from src.pf.gaussian_nucleation.diffuse_sphere import (
+            GaussianDiffuseSphereConfig,
+            make_gaussian_diffuse_sphere_simulator,
+        )
+
+        if diffuse_sphere_config is None:
+            diffuse_sphere_config = GaussianDiffuseSphereConfig()
+        return make_gaussian_diffuse_sphere_simulator(
+            temperature_at_step,
+            n_steps,
+            config,
+            bank,
+            diffuse_sphere_config,
+            chunk=chunk,
+        )
     validate_gaussian_config(config)
     _validate_bank(bank, config)
     initialize_implantation, apply_implantation = _resolve_implantation(
