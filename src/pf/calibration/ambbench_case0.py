@@ -26,24 +26,24 @@ T_AMBIENT = 300.0
 CASE = "full1"
 
 
-def configure_mesh_arguments():
+def configure_mesh_arguments(dt=DT):
     args.case = CASE
     args.num_grains = N_GRAINS
     args.num_oris = NUM_ORIENTATIONS
     args.domain_length = L
     args.domain_width = L
     args.domain_height = L
-    args.dt = DT
+    args.dt = float(dt)
     args.T_melt = SOLIDUS_TEMPERATURE
     args.T_ambient = T_AMBIENT
     args.dim = 3
 
 
-def model_config():
+def model_config(dt=DT):
     return ModelConfig(
         grid_shape=(NZ, NY, NX),
         spacing=(L / NX, L / NY, L / NZ),
-        dt=DT,
+        dt=float(dt),
         num_orientations=NUM_ORIENTATIONS,
         material=MaterialConfig(
             L0=3.5e12,
@@ -58,15 +58,23 @@ def model_config():
     )
 
 
-def build_case0_problem(n_steps=N_STEPS, chunk=75):
+def build_case0_problem(
+    n_steps=N_STEPS,
+    chunk=75,
+    *,
+    dt=DT,
+    total_time=TOTAL_TIME,
+):
     n_steps = int(n_steps)
     chunk = int(chunk)
-    if n_steps <= 0 or chunk <= 0:
-        raise ValueError("n_steps and chunk must be positive")
+    dt = float(dt)
+    total_time = float(total_time)
+    if n_steps <= 0 or chunk <= 0 or dt <= 0.0 or total_time <= 0.0:
+        raise ValueError("n_steps, chunk, dt, and total_time must be positive")
     if n_steps % chunk != 0:
         raise ValueError(f"n_steps {n_steps} must be divisible by chunk {chunk}")
 
-    configure_mesh_arguments()
+    configure_mesh_arguments(dt)
     poly = neper_domain(
         CASE, N_GRAINS, L, L, L, NX, NY, NZ, seed=1, regenerate=False
     )
@@ -81,9 +89,9 @@ def build_case0_problem(n_steps=N_STEPS, chunk=75):
         alpha=3.2,
         rho=8.19e-6,
         cp=435.0,
-        total_time=TOTAL_TIME,
-        t_off=TOTAL_TIME,
-        dt=DT,
+        total_time=total_time,
+        t_off=total_time,
+        dt=dt,
         integral_steps=50,
         z_surface=L,
         T0=T_AMBIENT,
@@ -91,9 +99,9 @@ def build_case0_problem(n_steps=N_STEPS, chunk=75):
 
     def temperature_at_step(step, thermal_parameters):
         efficiency, phi1, phi2 = thermal_parameters
-        return temperature_model(step * DT, efficiency, phi1, phi2)
+        return temperature_model(step * dt, efficiency, phi1, phi2)
 
-    config = model_config()
+    config = model_config(dt)
     simulate = make_simulator(
         temperature_at_step, n_steps=n_steps, config=config, chunk=chunk
     )
@@ -108,4 +116,5 @@ def build_case0_problem(n_steps=N_STEPS, chunk=75):
         "melt_pool_mask": onp.load("data/ambench/melt_pool/exp0.npy").astype(onp.float32),
         "n_steps": n_steps,
         "chunk": chunk,
+        "total_time": total_time,
     }

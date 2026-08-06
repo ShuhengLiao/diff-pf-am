@@ -34,6 +34,7 @@ from src.pf.statistical_design.problem import (
     load_initial_eta,
     power_control_times,
     power_control_values,
+    power_from_control_logits,
     tesr_sha256,
 )
 from src.pf.statistical_design.workflow import (
@@ -95,6 +96,11 @@ def run(output_directory, *, seed=2, learning_rate=None, iterations=5000):
             )
         learning_rate = select_learning_rate(preflight)
     parameters = initialize_power_controls(jax.random.PRNGKey(1))
+    initial_parameters = parameters
+    initial_power = power_from_control_logits(
+        initial_parameters, problem.time_grid
+    )
+    initial_controls = np.asarray(power_control_values(initial_parameters))
     best_parameters, history = optimize(
         parameters,
         loss_function,
@@ -143,9 +149,11 @@ def run(output_directory, *, seed=2, learning_rate=None, iterations=5000):
     np.savez_compressed(
         output / "numpy" / "evaluation.npz",
         power=np.asarray(power),
+        initial_power=np.asarray(initial_power),
         control_times_s=control_times,
         control_indices=control_indices,
         baseline_control_values_w=baseline_controls,
+        initial_control_values_w=initial_controls,
         designed_control_values_w=designed_controls,
         **descriptor_numpy_dict("initial_hard", initial_hard),
         **descriptor_numpy_dict("reference", reference.descriptor),
@@ -170,10 +178,12 @@ def run(output_directory, *, seed=2, learning_rate=None, iterations=5000):
         baseline_hard,
         candidate_hard,
         initial=initial_hard,
+        initial_power=initial_power,
         comparison_power=baseline_power,
         comparison_power_label="Baseline",
         control_indices=control_indices,
         reference_control_values=baseline_controls,
+        initial_control_values=initial_controls,
         candidate_control_values=designed_controls,
         power_stop_index=int(control_indices[-1]),
         reference_label="Baseline",

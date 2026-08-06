@@ -12,7 +12,11 @@ import numpy as np
 from src.pf.statistical_design.config import make_reduced_descriptor_config
 from src.pf.statistical_design.descriptors import describe_statistical_volume
 from src.pf.statistical_design.plotting import plot_diagnostics
-from src.pf.statistical_design.problem import load_initial_eta
+from src.pf.statistical_design.problem import (
+    initialize_power_controls,
+    load_initial_eta,
+    power_control_values,
+)
 from src.pf.statistical_design.workflow import evaluation_config, harden_eta
 
 
@@ -89,8 +93,30 @@ def replot_result(result_directory):
                 candidate_label="Recovered",
             )
         else:
-            initial = _initial_descriptor(result_directory)
+            initial = (
+                _descriptor(arrays, "initial_hard")
+                if "initial_hard_aspect_xz_by_x" in arrays
+                else _initial_descriptor(result_directory)
+            )
             power = arrays["power"]
+            initial_controls = (
+                arrays["initial_control_values_w"]
+                if "initial_control_values_w" in arrays
+                else np.asarray(
+                    power_control_values(
+                        initialize_power_controls(jax.random.PRNGKey(1))
+                    )
+                )
+            )
+            initial_power = (
+                arrays["initial_power"]
+                if "initial_power" in arrays
+                else np.interp(
+                    np.arange(power.size),
+                    control_indices,
+                    initial_controls,
+                )
+            )
             plot_diagnostics(
                 result_directory / "figures" / "diagnostics.png",
                 history,
@@ -98,6 +124,7 @@ def replot_result(result_directory):
                 _descriptor(arrays, "baseline_hard"),
                 _descriptor(arrays, "candidate_hard"),
                 initial=initial,
+                initial_power=initial_power,
                 comparison_power=np.full_like(power, 200.0),
                 control_indices=control_indices,
                 reference_control_values=(
@@ -110,6 +137,7 @@ def replot_result(result_directory):
                     if "designed_control_values_w" in arrays
                     else None
                 ),
+                initial_control_values=initial_controls,
                 power_stop_index=(
                     int(control_indices[-1]) if control_indices is not None else None
                 ),
