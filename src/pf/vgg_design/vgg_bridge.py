@@ -260,10 +260,14 @@ def _torch_components_and_grad(boundaries, need_grad):
     cache = _ensure_cache()
     torch = cache["torch"]
     values = onp.asarray(boundaries, dtype=onp.float32)
-    if values.shape != settings["target"].shape:
+    if (
+        values.ndim != 3
+        or values.shape[0] < 1
+        or values.shape[0] != settings["target"].shape[0]
+    ):
         raise ValueError(
-            f"candidate shape {values.shape} does not match target "
-            f"{settings['target'].shape}"
+            "candidate and target must have the same nonzero section count; "
+            f"got candidate {values.shape} and target {settings['target'].shape}"
         )
 
     total_parts = []

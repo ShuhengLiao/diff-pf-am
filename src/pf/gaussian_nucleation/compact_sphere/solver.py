@@ -53,6 +53,7 @@ def _phase_field_step(
     sphere_config,
     stencil,
     integrate_ac,
+    fused_scatter=False,
 ):
     eta_ac = integrate_ac(
         state.eta,
@@ -77,6 +78,7 @@ def _phase_field_step(
         threshold_diagnostics.event_soft,
         stencil,
         sphere_config,
+        fused_scatter=fused_scatter,
     )
     eta_next = eta_soft + jax.lax.stop_gradient(eta_hard - eta_soft)
     return (
@@ -101,7 +103,9 @@ def _critical_undercooling(stencil, parameters):
     )
 
 
-def make_compact_sphere_stepper(model_config, bank, sphere_config):
+def make_compact_sphere_stepper(
+    model_config, bank, sphere_config, *, fused_scatter=False
+):
     validate_gaussian_config(model_config)
     validate_compact_sphere_config(sphere_config)
     stencil = build_compact_sphere_stencil(
@@ -122,6 +126,7 @@ def make_compact_sphere_stepper(model_config, bank, sphere_config):
             sphere_config,
             stencil,
             integrate_ac,
+            fused_scatter=fused_scatter,
         )
 
     return initialize, step
@@ -169,6 +174,7 @@ def make_compact_sphere_simulator(
                 sphere_config,
                 stencil,
                 integrate_ac,
+                fused_scatter=False,
             )
             return state_next
 

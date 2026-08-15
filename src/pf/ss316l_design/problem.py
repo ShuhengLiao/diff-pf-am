@@ -213,6 +213,8 @@ def build_grid_case(
     density_m3=PARENT_DENSITY_M3,
     *,
     grid="full",
+    radius_um=None,
+    reference_density_m3=None,
 ):
     """Build one phase-two fixed-track SS316L grid-search problem."""
     from src.pf.ss316l_design.grid_config import (
@@ -226,12 +228,17 @@ def build_grid_case(
     power_W = float(power_W)
     velocity = float(scan_velocity_mm_per_s)
     density = float(density_m3)
+    reference_density = float(
+        PARENT_DENSITY_M3
+        if reference_density_m3 is None
+        else reference_density_m3
+    )
     if power_W <= 0.0:
         raise ValueError("power_W must be positive")
     if velocity <= 0.0:
         raise ValueError("scan_velocity_mm_per_s must be positive")
-    if not 0.0 <= density <= PARENT_DENSITY_M3:
-        raise ValueError("density_m3 must lie in [0, 1.5e14]")
+    if not 0.0 <= density <= reference_density:
+        raise ValueError("density_m3 must lie in [0, reference_density_m3]")
     if grid not in ("full", "reduced"):
         raise ValueError("grid must be 'full' or 'reduced'")
 
@@ -239,7 +246,7 @@ def build_grid_case(
     grain_ids, orientations = _grain_and_orientation_fields(grid)
     centroids = _cell_centers(shape)
     config = _model_config(SIM_TO_REAL_CODE_EFFECTIVE, shape)
-    sphere = _sphere_config(RADIUS_UM)
+    sphere = _sphere_config(RADIUS_UM if radius_um is None else radius_um)
     parameters = _physical_parameters(SIM_TO_REAL_CODE_EFFECTIVE)
     initial_eta = initialization(orientations, NUM_ORIENTATIONS)
     bank = build_compact_sphere_bank(
@@ -248,7 +255,7 @@ def build_grid_case(
         orientations,
         density,
         int(bank_seed),
-        reference_proposal_density_m3=PARENT_DENSITY_M3,
+        reference_proposal_density_m3=reference_density,
     )
     stencil = build_compact_sphere_stencil(config, bank, sphere)
     on_time = laser_on_time_s(velocity)
@@ -291,4 +298,5 @@ def build_grid_case(
         "thermal_integral_steps": integral_count,
         "simulation_time_s": simulation_time_s(velocity),
         "bank_seed": int(bank_seed),
+        "reference_density_m3": reference_density,
     }
