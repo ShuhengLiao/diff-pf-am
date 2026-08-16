@@ -160,6 +160,67 @@ def _exact_primal_surrogate_jvp(primals, tangents):
     return hard_value, surrogate_tangent
 
 
+def _scheduled_hard_event_step(
+    eta_ac,
+    temperature_previous,
+    temperature,
+    hard_state,
+    schedule_steps,
+    selected_sites,
+    step_number,
+    stencil,
+    model_config,
+    sphere_config,
+):
+    """Evaluate the shared hard lifecycle for a prescribed event schedule."""
+    previous_flat = jnp.reshape(temperature_previous, (-1,))
+    current_flat = jnp.reshape(temperature, (-1,))
+    q_dense = jnp.sum(eta_ac**2, axis=1)
+    q_site = q_dense[stencil.site_linear_indices]
+    previous_site = previous_flat[stencil.site_linear_indices]
+    current_site = current_flat[stencil.site_linear_indices]
+    molten = (
+        selected_sites
+        & stencil.site_valid
+        & (current_site > model_config.nucleation.liquidus_temperature)
+        & (q_site < sphere_config.q_arm_max)
+    )
+    armed = hard_state.armed | molten
+    available = (
+        selected_sites
+        & stencil.site_valid
+        & armed
+        & (~hard_state.fired)
+        & (~hard_state.captured)
+    )
+    due = schedule_steps == step_number
+    cooling = current_site < previous_site
+    q_nucleation_pass = q_site < sphere_config.q_nucleation_max
+    event_hard = available & due & cooling & q_nucleation_pass
+    captured_now = (
+        available
+        & (~event_hard)
+        & (q_site >= sphere_config.q_capture_min)
+    )
+    hard_next = CompactSphereHardState(
+        armed=armed,
+        fired=hard_state.fired | event_hard,
+        captured=hard_state.captured | captured_now,
+    )
+    diagnostics = {
+        "q_site": q_site,
+        "molten": molten,
+        "armed": armed,
+        "available": available,
+        "due": due,
+        "cooling": cooling,
+        "q_nucleation_pass": q_nucleation_pass,
+        "event_hard": event_hard,
+        "captured_now": captured_now,
+    }
+    return hard_next, diagnostics
+
+
 def _make_replay_forward(
     problem,
     target,
@@ -230,48 +291,21 @@ def _make_replay_forward(
                 temperature,
                 parameters,
             )
-            previous_flat = jnp.reshape(state_value.temperature_prev, (-1,))
             current_flat = jnp.reshape(temperature, (-1,))
-            q_dense = jnp.sum(eta_ac**2, axis=1)
-            q_site = q_dense[stencil.site_linear_indices]
-            previous_site = previous_flat[stencil.site_linear_indices]
-            current_site = current_flat[stencil.site_linear_indices]
-            molten = (
-                selected_sites
-                & stencil.site_valid
-                & (
-                    current_site
-                    > model_config.nucleation.liquidus_temperature
-                )
-                & (q_site < sphere_config.q_arm_max)
-            )
-            armed = state_value.hard.armed | molten
-            available = (
-                selected_sites
-                & stencil.site_valid
-                & armed
-                & (~state_value.hard.fired)
-                & (~state_value.hard.captured)
-            )
             step_number = step_id.astype(jnp.int32) + 1
-            due = schedule_steps == step_number
-            cooling = current_site < previous_site
-            event_hard = (
-                available
-                & due
-                & cooling
-                & (q_site < sphere_config.q_nucleation_max)
+            hard_next, event = _scheduled_hard_event_step(
+                eta_ac,
+                state_value.temperature_prev,
+                temperature,
+                state_value.hard,
+                schedule_steps,
+                selected_sites,
+                step_number,
+                stencil,
+                model_config,
+                sphere_config,
             )
-            captured_now = (
-                available
-                & (~event_hard)
-                & (q_site >= sphere_config.q_capture_min)
-            )
-            hard_next = CompactSphereHardState(
-                armed=armed,
-                fired=state_value.hard.fired | event_hard,
-                captured=state_value.hard.captured | captured_now,
-            )
+            event_hard = event["event_hard"]
             eta_hard, _, implantation = apply_compact_spheres(
                 eta_ac,
                 event_hard,
@@ -436,48 +470,21 @@ def _make_firing_step_st_forward(
                 temperature,
                 parameters,
             )
-            previous_flat = jnp.reshape(state_value.temperature_prev, (-1,))
             current_flat = jnp.reshape(temperature, (-1,))
-            q_dense = jnp.sum(eta_ac**2, axis=1)
-            q_site = q_dense[stencil.site_linear_indices]
-            previous_site = previous_flat[stencil.site_linear_indices]
-            current_site = current_flat[stencil.site_linear_indices]
-            molten = (
-                selected_sites
-                & stencil.site_valid
-                & (
-                    current_site
-                    > model_config.nucleation.liquidus_temperature
-                )
-                & (q_site < sphere_config.q_arm_max)
-            )
-            armed = state_value.hard.armed | molten
-            available = (
-                selected_sites
-                & stencil.site_valid
-                & armed
-                & (~state_value.hard.fired)
-                & (~state_value.hard.captured)
-            )
             step_number = step_id.astype(jnp.int32) + 1
-            due = schedule_steps == step_number
-            cooling = current_site < previous_site
-            event_hard = (
-                available
-                & due
-                & cooling
-                & (q_site < sphere_config.q_nucleation_max)
+            hard_next, event = _scheduled_hard_event_step(
+                eta_ac,
+                state_value.temperature_prev,
+                temperature,
+                state_value.hard,
+                schedule_steps,
+                selected_sites,
+                step_number,
+                stencil,
+                model_config,
+                sphere_config,
             )
-            captured_now = (
-                available
-                & (~event_hard)
-                & (q_site >= sphere_config.q_capture_min)
-            )
-            hard_next = CompactSphereHardState(
-                armed=armed,
-                fired=state_value.hard.fired | event_hard,
-                captured=state_value.hard.captured | captured_now,
-            )
+            event_hard = event["event_hard"]
             eta_hard, _, _ = apply_compact_spheres(
                 eta_ac,
                 event_hard,
