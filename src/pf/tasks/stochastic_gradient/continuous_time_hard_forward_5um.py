@@ -111,6 +111,30 @@ def _advance_continuous_event(
     )
 
 
+def _commit_or_discard_attempt_pf(
+    main_eta,
+    main_fraction,
+    attempted_eta,
+    attempted_fraction,
+    hard_after_attempt,
+    written_after_attempt,
+    commit_pf,
+):
+    """Keep hard lifecycle updates while optionally discarding trial PF/time."""
+    eta_next, fraction_next = jax.lax.cond(
+        commit_pf,
+        lambda _: (attempted_eta, attempted_fraction),
+        lambda _: (main_eta, main_fraction),
+        operand=None,
+    )
+    return (
+        eta_next,
+        fraction_next,
+        hard_after_attempt,
+        written_after_attempt,
+    )
+
+
 def _step_end_lifecycle(
     eta,
     temperature_next,
@@ -184,6 +208,7 @@ def make_continuous_hard_forward(
     return_event_diagnostics=False,
     return_attempt_stream=False,
     replay_attempt_stream=False,
+    neutralize_rejected_attempt_segmentation=False,
     boundary_neutral_steps=(),
 ):
     shape = tuple(int(x) for x in problem["shape_zyx"])
@@ -198,6 +223,8 @@ def make_continuous_hard_forward(
     )
     if boundary_neutral_steps and not replay_attempt_stream:
         raise ValueError("boundary-neutral integration requires attempt replay")
+    if neutralize_rejected_attempt_segmentation and not replay_attempt_stream:
+        raise ValueError("rejected-attempt neutralization requires attempt replay")
     if any(value <= 0 or value >= POC_N_STEPS for value in boundary_neutral_steps):
         raise ValueError("boundary-neutral step lies outside the simulation")
     integrate = make_fractional_subcycled_ac_integrator(
@@ -230,6 +257,7 @@ def make_continuous_hard_forward(
         replay_fractions=None,
         replay_valid=None,
         replay_allowed_fired=None,
+        replay_attempt_fired=None,
     ):
         if replay_attempt_stream:
             if any(
@@ -260,6 +288,14 @@ def make_continuous_hard_forward(
                 raise ValueError("replay validity has the wrong shape")
             if replay_allowed_fired.shape != (accepted,):
                 raise ValueError("replay allowed-fired mask has the wrong shape")
+            if neutralize_rejected_attempt_segmentation:
+                if replay_attempt_fired is None:
+                    raise ValueError("per-attempt fired labels are required")
+                replay_attempt_fired = jnp.asarray(
+                    replay_attempt_fired, dtype=bool
+                )
+                if replay_attempt_fired.shape != (POC_N_STEPS, capacity):
+                    raise ValueError("per-attempt fired labels have the wrong shape")
         process = _locked_process(q - jnp.asarray(Q13, dtype=q.dtype))
         t0 = temperature(0, process)
         flat0 = jnp.reshape(t0, (-1,))
@@ -317,6 +353,16 @@ def make_continuous_hard_forward(
                     ),
                     "attempt_valid": jnp.zeros(
                         (POC_N_STEPS, capacity), dtype=bool
+                    ),
+                }
+            if neutralize_rejected_attempt_segmentation:
+                diagnostics = {
+                    **diagnostics,
+                    "baseline_fired_eligibility_failures": jnp.asarray(
+                        0, dtype=jnp.int32
+                    ),
+                    "baseline_rejected_became_eligible": jnp.asarray(
+                        0, dtype=jnp.int32
                     ),
                 }
         else:
@@ -539,10 +585,10 @@ def make_continuous_hard_forward(
                         current_diagnostics,
                     ) = state
                     (
-                        eta_after,
-                        next_start,
-                        next_hard,
-                        written_after,
+                        attempted_eta,
+                        attempted_fraction,
+                        hard_after_attempt,
+                        written_after_attempt,
                         event_diagnostics,
                     ) = _advance_continuous_event(
                         current_eta,
@@ -559,15 +605,46 @@ def make_continuous_hard_forward(
                         stencil,
                         sphere,
                         (
-                            replay_allowed_fired[event_id]
-                            if replay_attempt_stream
-                            else True
+                            replay_attempt_fired[step_id, slot]
+                            if neutralize_rejected_attempt_segmentation
+                            else (
+                                replay_allowed_fired[event_id]
+                                if replay_attempt_stream
+                                else True
+                            )
                         ),
                     )
-                    if return_event_diagnostics:
-                        armed, prior_captured, qpass, fires = (
-                            event_diagnostics
+                    armed, prior_captured, qpass, fires = event_diagnostics
+                    if neutralize_rejected_attempt_segmentation:
+                        fired_label = replay_attempt_fired[step_id, slot]
+                        eligible_without_label = (
+                            armed
+                            & (~current_hard.fired[event_id])
+                            & (~prior_captured)
+                            & qpass
                         )
+                        (
+                            eta_after,
+                            next_start,
+                            next_hard,
+                            written_after,
+                        ) = _commit_or_discard_attempt_pf(
+                            current_eta,
+                            current_start,
+                            attempted_eta,
+                            attempted_fraction,
+                            hard_after_attempt,
+                            written_after_attempt,
+                            fired_label & fires,
+                        )
+                    else:
+                        fired_label = jnp.asarray(False)
+                        eligible_without_label = jnp.asarray(False)
+                        eta_after = attempted_eta
+                        next_start = attempted_fraction
+                        next_hard = hard_after_attempt
+                        written_after = written_after_attempt
+                    if return_event_diagnostics:
                         is_first_crossing = (
                             current_diagnostics["first_crossing_interval"][
                                 event_id
@@ -670,6 +747,25 @@ def make_continuous_hard_forward(
                             ]
                             + fires.astype(jnp.int32),
                         }
+                        if neutralize_rejected_attempt_segmentation:
+                            current_diagnostics = {
+                                **current_diagnostics,
+                                "baseline_fired_eligibility_failures": (
+                                    current_diagnostics[
+                                        "baseline_fired_eligibility_failures"
+                                    ]
+                                    + (fired_label & (~fires)).astype(jnp.int32)
+                                ),
+                                "baseline_rejected_became_eligible": (
+                                    current_diagnostics[
+                                        "baseline_rejected_became_eligible"
+                                    ]
+                                    + (
+                                        (~fired_label)
+                                        & eligible_without_label
+                                    ).astype(jnp.int32)
+                                ),
+                            }
                     return (
                         eta_after,
                         next_start,
