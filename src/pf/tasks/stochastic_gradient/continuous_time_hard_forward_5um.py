@@ -135,6 +135,34 @@ def _commit_or_discard_attempt_pf(
     )
 
 
+def _commit_base_substeps_before_attempt(
+    eta,
+    fraction_start,
+    attempt_fraction,
+    temperature_previous,
+    temperature_next,
+    integrate,
+    parameters,
+    substeps,
+):
+    """Commit fixed-grid evolution before locally probing one attempt."""
+    substeps_value = jnp.asarray(substeps, dtype=eta.dtype)
+    base_fraction = (
+        jnp.floor(attempt_fraction * substeps_value) / substeps_value
+    )
+    base_fraction = jnp.clip(base_fraction, 0.0, 1.0)
+    committed_fraction = jnp.maximum(fraction_start, base_fraction)
+    committed_eta = integrate(
+        eta,
+        temperature_previous,
+        temperature_next,
+        parameters,
+        fraction_start,
+        committed_fraction,
+    )
+    return committed_eta, committed_fraction
+
+
 def _step_end_lifecycle(
     eta,
     temperature_next,
@@ -209,6 +237,7 @@ def make_continuous_hard_forward(
     return_attempt_stream=False,
     replay_attempt_stream=False,
     neutralize_rejected_attempt_segmentation=False,
+    legacy_rejected_attempt_segmentation=False,
     boundary_neutral_steps=(),
 ):
     shape = tuple(int(x) for x in problem["shape_zyx"])
@@ -225,6 +254,8 @@ def make_continuous_hard_forward(
         raise ValueError("boundary-neutral integration requires attempt replay")
     if neutralize_rejected_attempt_segmentation and not replay_attempt_stream:
         raise ValueError("rejected-attempt neutralization requires attempt replay")
+    if legacy_rejected_attempt_segmentation and replay_attempt_stream:
+        raise ValueError("legacy segmentation is only defined for dynamic forward")
     if any(value <= 0 or value >= POC_N_STEPS for value in boundary_neutral_steps):
         raise ValueError("boundary-neutral step lies outside the simulation")
     integrate = make_fractional_subcycled_ac_integrator(
@@ -244,6 +275,7 @@ def make_continuous_hard_forward(
     parameters = problem["parameters"]
     config = problem["config"]
     sphere = problem["sphere_config"]
+    ac_substeps = int(sphere.ac_substeps)
     initial_eta = jnp.asarray(problem["initial_eta"])
     site_indices = stencil.site_linear_indices[:accepted]
     event_ids = jnp.arange(accepted, dtype=jnp.int32)
@@ -584,6 +616,26 @@ def make_continuous_hard_forward(
                         current_written,
                         current_diagnostics,
                     ) = state
+                    corrected_dynamic = (
+                        (not replay_attempt_stream)
+                        and (not legacy_rejected_attempt_segmentation)
+                    )
+                    if corrected_dynamic:
+                        probe_eta, probe_start = (
+                            _commit_base_substeps_before_attempt(
+                                current_eta,
+                                current_start,
+                                end,
+                                tprev,
+                                tnext,
+                                integrate_current,
+                                parameters,
+                                ac_substeps,
+                            )
+                        )
+                    else:
+                        probe_eta = current_eta
+                        probe_start = current_start
                     (
                         attempted_eta,
                         attempted_fraction,
@@ -591,8 +643,8 @@ def make_continuous_hard_forward(
                         written_after_attempt,
                         event_diagnostics,
                     ) = _advance_continuous_event(
-                        current_eta,
-                        current_start,
+                        probe_eta,
+                        probe_start,
                         current_hard,
                         current_written,
                         event_id,
@@ -636,6 +688,23 @@ def make_continuous_hard_forward(
                             hard_after_attempt,
                             written_after_attempt,
                             fired_label & fires,
+                        )
+                    elif corrected_dynamic:
+                        fired_label = jnp.asarray(False)
+                        eligible_without_label = jnp.asarray(False)
+                        (
+                            eta_after,
+                            next_start,
+                            next_hard,
+                            written_after,
+                        ) = _commit_or_discard_attempt_pf(
+                            probe_eta,
+                            probe_start,
+                            attempted_eta,
+                            attempted_fraction,
+                            hard_after_attempt,
+                            written_after_attempt,
+                            fires,
                         )
                     else:
                         fired_label = jnp.asarray(False)
