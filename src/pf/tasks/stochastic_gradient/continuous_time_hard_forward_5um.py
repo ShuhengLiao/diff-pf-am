@@ -4,7 +4,10 @@ from math import prod
 import jax
 import jax.numpy as jnp
 
-from src.pf.gaussian_nucleation.compact_sphere.integrator import make_fractional_subcycled_ac_integrator
+from src.pf.gaussian_nucleation.compact_sphere.integrator import (
+    make_boundary_neutral_fractional_ac_integrator,
+    make_fractional_subcycled_ac_integrator,
+)
 from src.pf.gaussian_nucleation.compact_sphere.state import CompactSphereHardState
 from src.pf.gaussian_nucleation.compact_sphere.stencil import build_compact_sphere_stencil
 from src.pf.gaussian_nucleation.compact_sphere.threshold import truncated_gaussian_undercooling
@@ -179,13 +182,37 @@ def make_continuous_hard_forward(
     capacity,
     *,
     return_event_diagnostics=False,
+    return_attempt_stream=False,
+    replay_attempt_stream=False,
+    boundary_neutral_steps=(),
 ):
     shape = tuple(int(x) for x in problem["shape_zyx"])
     if int(prod(shape)) != int(problem["initial_eta"].shape[0]):
         raise ValueError("problem shape mismatch")
     accepted = int(problem["bank"].accepted_count)
     stencil = build_compact_sphere_stencil(problem["config"], problem["bank"], problem["sphere_config"])
-    integrate = make_fractional_subcycled_ac_integrator(problem["config"], problem["sphere_config"])
+    if return_attempt_stream and not return_event_diagnostics:
+        raise ValueError("attempt-stream output requires event diagnostics")
+    boundary_neutral_steps = tuple(
+        int(value) for value in boundary_neutral_steps
+    )
+    if boundary_neutral_steps and not replay_attempt_stream:
+        raise ValueError("boundary-neutral integration requires attempt replay")
+    if any(value <= 0 or value >= POC_N_STEPS for value in boundary_neutral_steps):
+        raise ValueError("boundary-neutral step lies outside the simulation")
+    integrate = make_fractional_subcycled_ac_integrator(
+        problem["config"], problem["sphere_config"]
+    )
+    integrate_boundary_neutral = (
+        make_boundary_neutral_fractional_ac_integrator(
+            problem["config"], problem["sphere_config"]
+        )
+        if boundary_neutral_steps
+        else None
+    )
+    boundary_neutral_steps_array = jnp.asarray(
+        boundary_neutral_steps, dtype=jnp.int32
+    )
     temperature = problem["temperature_for_process"]
     parameters = problem["parameters"]
     config = problem["config"]
@@ -197,7 +224,42 @@ def make_continuous_hard_forward(
     melting = jnp.asarray(config.material.melting_temperature, dtype=initial_eta.dtype)
     boundary = problem["artificial_boundary_indices"]
 
-    def forward(q):
+    def forward(
+        q,
+        replay_event_ids=None,
+        replay_fractions=None,
+        replay_valid=None,
+        replay_allowed_fired=None,
+    ):
+        if replay_attempt_stream:
+            if any(
+                value is None
+                for value in (
+                    replay_event_ids,
+                    replay_fractions,
+                    replay_valid,
+                    replay_allowed_fired,
+                )
+            ):
+                raise ValueError("attempt replay inputs are required")
+            replay_event_ids = jnp.asarray(
+                replay_event_ids, dtype=jnp.int32
+            )
+            replay_fractions = jnp.asarray(
+                replay_fractions, dtype=initial_eta.dtype
+            )
+            replay_valid = jnp.asarray(replay_valid, dtype=bool)
+            replay_allowed_fired = jnp.asarray(
+                replay_allowed_fired, dtype=bool
+            )
+            if replay_event_ids.shape != (POC_N_STEPS, capacity):
+                raise ValueError("replay event IDs have the wrong shape")
+            if replay_fractions.shape != (POC_N_STEPS, capacity):
+                raise ValueError("replay fractions have the wrong shape")
+            if replay_valid.shape != (POC_N_STEPS, capacity):
+                raise ValueError("replay validity has the wrong shape")
+            if replay_allowed_fired.shape != (accepted,):
+                raise ValueError("replay allowed-fired mask has the wrong shape")
         process = _locked_process(q - jnp.asarray(Q13, dtype=q.dtype))
         t0 = temperature(0, process)
         flat0 = jnp.reshape(t0, (-1,))
@@ -240,7 +302,23 @@ def make_continuous_hard_forward(
                 ),
                 "fire_qpass": jnp.zeros((accepted,), dtype=bool),
                 "next_fire_rank": jnp.asarray(0, dtype=jnp.int32),
+                "processed_attempt_count": jnp.asarray(0, dtype=jnp.int32),
             }
+            if return_attempt_stream:
+                diagnostics = {
+                    **diagnostics,
+                    "attempt_event_ids": jnp.full(
+                        (POC_N_STEPS, capacity), -1, dtype=jnp.int32
+                    ),
+                    "attempt_fractions": jnp.full(
+                        (POC_N_STEPS, capacity),
+                        jnp.nan,
+                        dtype=initial_eta.dtype,
+                    ),
+                    "attempt_valid": jnp.zeros(
+                        (POC_N_STEPS, capacity), dtype=bool
+                    ),
+                }
         else:
             diagnostics = ()
         carry = (
@@ -279,16 +357,33 @@ def make_continuous_hard_forward(
             intrinsic_crossing = (
                 (next_site < prev_site) & (g0 < 0.0) & (g1 >= 0.0)
             )
-            crossing = (
-                intrinsic_crossing
-                & (~hard.fired[:accepted])
-                & (~hard.captured[:accepted])
-            )
-            count = jnp.sum(crossing, dtype=jnp.int32)
             denominator = g1 - g0
-            safe_denominator = jnp.where(crossing, denominator, 1.0)
-            crossing_fraction = -g0 / safe_denominator
-            fraction = jnp.where(crossing, crossing_fraction, 2.0)
+            if replay_attempt_stream:
+                crossing = jnp.zeros((accepted,), dtype=bool)
+                count = jnp.sum(replay_valid[step_id], dtype=jnp.int32)
+                sorted_ids = replay_event_ids[step_id]
+                sorted_fraction = replay_fractions[step_id]
+                sorted_valid = replay_valid[step_id]
+            else:
+                crossing = (
+                    intrinsic_crossing
+                    & (~hard.fired[:accepted])
+                    & (~hard.captured[:accepted])
+                )
+                count = jnp.sum(crossing, dtype=jnp.int32)
+                safe_denominator = jnp.where(crossing, denominator, 1.0)
+                crossing_fraction = -g0 / safe_denominator
+                fraction = jnp.where(crossing, crossing_fraction, 2.0)
+                _, sorted_fraction, sorted_ids = jax.lax.sort(
+                    (
+                        (~crossing).astype(jnp.int32),
+                        fraction,
+                        event_ids,
+                    ),
+                    num_keys=3,
+                    is_stable=True,
+                )
+                sorted_valid = jnp.arange(capacity, dtype=jnp.int32) < count
             if return_event_diagnostics:
                 intrinsic_safe_denominator = jnp.where(
                     intrinsic_crossing, denominator, 1.0
@@ -334,19 +429,29 @@ def make_continuous_hard_forward(
                         ],
                     ),
                 }
-            invalid, sorted_fraction, sorted_ids = jax.lax.sort(((~crossing).astype(jnp.int32), fraction, event_ids), num_keys=3, is_stable=True)
-            del invalid
-            crossing_time_invalid = jnp.any(
-                crossing
-                & (
-                    (~jnp.isfinite(fraction))
-                    | (fraction < 0.0)
-                    | (fraction > 1.0)
+            if replay_attempt_stream:
+                crossing_time_invalid = jnp.any(
+                    sorted_valid
+                    & (
+                        (~jnp.isfinite(sorted_fraction))
+                        | (sorted_fraction < 0.0)
+                        | (sorted_fraction > 1.0)
+                        | (sorted_ids < 0)
+                        | (sorted_ids >= accepted)
+                    )
                 )
-            )
+            else:
+                crossing_time_invalid = jnp.any(
+                    crossing
+                    & (
+                        (~jnp.isfinite(fraction))
+                        | (fraction < 0.0)
+                        | (fraction > 1.0)
+                    )
+                )
             leading_fraction = sorted_fraction[:capacity]
             leading_ids = sorted_ids[:capacity]
-            pair_valid = jnp.arange(1, capacity, dtype=jnp.int32) < count
+            pair_valid = sorted_valid[1:]
             pair_out_of_order = pair_valid & (
                 (leading_fraction[1:] < leading_fraction[:-1])
                 | (
@@ -354,6 +459,64 @@ def make_continuous_hard_forward(
                     & (leading_ids[1:] < leading_ids[:-1])
                 )
             )
+            if return_event_diagnostics:
+                diagnostics_value = {
+                    **diagnostics_value,
+                    "processed_attempt_count": diagnostics_value[
+                        "processed_attempt_count"
+                    ]
+                    + count,
+                }
+                if return_attempt_stream:
+                    valid_slots = (
+                        jnp.arange(capacity, dtype=jnp.int32) < count
+                    )
+                    diagnostics_value = {
+                        **diagnostics_value,
+                        "attempt_event_ids": diagnostics_value[
+                            "attempt_event_ids"
+                        ].at[step_id].set(
+                            jnp.where(valid_slots, leading_ids, -1)
+                        ),
+                        "attempt_fractions": diagnostics_value[
+                            "attempt_fractions"
+                        ].at[step_id].set(
+                            jnp.where(valid_slots, leading_fraction, jnp.nan)
+                        ),
+                        "attempt_valid": diagnostics_value[
+                            "attempt_valid"
+                        ].at[step_id].set(valid_slots),
+                    }
+
+            if boundary_neutral_steps:
+                refine_first_quarter = jnp.any(
+                    step_id == boundary_neutral_steps_array
+                )
+                refine_last_quarter = jnp.any(
+                    step_id == (boundary_neutral_steps_array - 1)
+                )
+
+                def integrate_current(
+                    field,
+                    temperature_start,
+                    temperature_end,
+                    model_parameters,
+                    fraction_start,
+                    fraction_end,
+                ):
+                    return integrate_boundary_neutral(
+                        field,
+                        temperature_start,
+                        temperature_end,
+                        model_parameters,
+                        fraction_start,
+                        fraction_end,
+                        refine_first_quarter,
+                        refine_last_quarter,
+                    )
+
+            else:
+                integrate_current = integrate
 
             def event_body(slot, event_value):
                 (
@@ -365,7 +528,7 @@ def make_continuous_hard_forward(
                 ) = event_value
                 event_id = sorted_ids[slot]
                 end = sorted_fraction[slot]
-                valid_event = slot < count
+                valid_event = sorted_valid[slot]
 
                 def process_event(state):
                     (
@@ -390,11 +553,16 @@ def make_continuous_hard_forward(
                         end,
                         tprev,
                         tnext,
-                        integrate,
+                        integrate_current,
                         parameters,
                         site_indices,
                         stencil,
                         sphere,
+                        (
+                            replay_allowed_fired[event_id]
+                            if replay_attempt_stream
+                            else True
+                        ),
                     )
                     if return_event_diagnostics:
                         armed, prior_captured, qpass, fires = (
@@ -530,7 +698,14 @@ def make_continuous_hard_forward(
                     diagnostics_value,
                 ),
             )
-            eta_end = integrate(eta_events, tprev, tnext, parameters, last, jnp.asarray(1.0, initial_eta.dtype))
+            eta_end = integrate_current(
+                eta_events,
+                tprev,
+                tnext,
+                parameters,
+                last,
+                jnp.asarray(1.0, initial_eta.dtype),
+            )
             hard_end, _, _, _ = _step_end_lifecycle(
                 eta_end,
                 tnext,
