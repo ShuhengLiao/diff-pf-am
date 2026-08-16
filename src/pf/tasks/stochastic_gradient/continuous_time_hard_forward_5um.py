@@ -53,6 +53,7 @@ def _advance_continuous_event(
     site_indices,
     stencil,
     sphere_config,
+    allowed_to_fire=True,
 ):
     """Advance to one crossing and apply the shared hard event logic."""
     eta_event = integrate(
@@ -68,7 +69,7 @@ def _advance_continuous_event(
     prior_captured = hard.captured[event_id]
     available = armed & (~hard.fired[event_id]) & (~prior_captured)
     q_nucleation_pass = q_site < sphere_config.q_nucleation_max
-    fires = available & q_nucleation_pass
+    fires = available & q_nucleation_pass & allowed_to_fire
     captures = available & (~fires) & (
         q_site >= sphere_config.q_capture_min
     )
@@ -105,6 +106,40 @@ def _advance_continuous_event(
         written_after,
         event_diagnostics,
     )
+
+
+def _step_end_lifecycle(
+    eta,
+    temperature_next,
+    hard,
+    stencil,
+    config,
+    sphere,
+):
+    """Evaluate the legacy boundary lifecycle from one boundary snapshot."""
+    q_site = jnp.sum(eta**2, axis=1)[stencil.site_linear_indices]
+    molten = (
+        stencil.site_valid
+        & (
+            temperature_next[stencil.site_linear_indices]
+            > config.nucleation.liquidus_temperature
+        )
+        & (q_site < sphere.q_arm_max)
+    )
+    armed = hard.armed | molten
+    available = (
+        stencil.site_valid
+        & armed
+        & (~hard.fired)
+        & (~hard.captured)
+    )
+    capture_add = available & (q_site >= sphere.q_capture_min)
+    next_hard = CompactSphereHardState(
+        armed=armed,
+        fired=hard.fired,
+        captured=hard.captured | capture_add,
+    )
+    return next_hard, q_site, molten, capture_add
 
 
 def make_crossing_preflight(problem):
@@ -496,12 +531,14 @@ def make_continuous_hard_forward(
                 ),
             )
             eta_end = integrate(eta_events, tprev, tnext, parameters, last, jnp.asarray(1.0, initial_eta.dtype))
-            q_site_end = jnp.sum(eta_end**2, axis=1)[stencil.site_linear_indices]
-            molten = stencil.site_valid & (tnext[stencil.site_linear_indices] > config.nucleation.liquidus_temperature) & (q_site_end < sphere.q_arm_max)
-            armed_end = hard_events.armed | molten
-            available_end = stencil.site_valid & armed_end & (~hard_events.fired) & (~hard_events.captured)
-            captured_end = hard_events.captured | (available_end & (q_site_end >= sphere.q_capture_min))
-            hard_end = CompactSphereHardState(armed_end, hard_events.fired, captured_end)
+            hard_end, _, _, _ = _step_end_lifecycle(
+                eta_end,
+                tnext,
+                hard_events,
+                stencil,
+                config,
+                sphere,
+            )
             return (
                 eta_end,
                 tnext,
@@ -547,5 +584,482 @@ def make_continuous_hard_forward(
         else:
             aux = aux_base
         return loss, aux
+
+    return forward
+
+
+def make_boundary_lifecycle_replay_forward(
+    problem,
+    target,
+    scales,
+    capacity,
+    boundary_steps,
+    boundary_event_ids,
+):
+    """Replay dynamic crossings while locking which events may hard-fire."""
+    shape = tuple(int(x) for x in problem["shape_zyx"])
+    if int(prod(shape)) != int(problem["initial_eta"].shape[0]):
+        raise ValueError("problem shape mismatch")
+    boundary_steps = tuple(int(value) for value in boundary_steps)
+    boundary_event_ids = tuple(int(value) for value in boundary_event_ids)
+    if len(boundary_steps) != len(boundary_event_ids):
+        raise ValueError("boundary steps and event IDs differ in length")
+    if not boundary_steps:
+        raise ValueError("at least one boundary is required")
+    if any(value <= 0 or value >= POC_N_STEPS for value in boundary_steps):
+        raise ValueError("delayed boundary lies outside the simulation")
+
+    accepted = int(problem["bank"].accepted_count)
+    stencil = build_compact_sphere_stencil(
+        problem["config"], problem["bank"], problem["sphere_config"]
+    )
+    integrate = make_fractional_subcycled_ac_integrator(
+        problem["config"], problem["sphere_config"]
+    )
+    temperature = problem["temperature_for_process"]
+    parameters = problem["parameters"]
+    config = problem["config"]
+    sphere = problem["sphere_config"]
+    initial_eta = jnp.asarray(problem["initial_eta"])
+    site_indices = stencil.site_linear_indices[:accepted]
+    event_ids = jnp.arange(accepted, dtype=jnp.int32)
+    critical = truncated_gaussian_undercooling(
+        stencil.threshold_uniform,
+        parameters.mean_undercooling_K,
+        parameters.std_undercooling_K,
+    )[:accepted]
+    melting = jnp.asarray(
+        config.material.melting_temperature, dtype=initial_eta.dtype
+    )
+    artificial_boundary = problem["artificial_boundary_indices"]
+    false = jnp.zeros((stencil.num_padded_sites,), dtype=bool)
+    boundary_count = len(boundary_steps)
+    boundary_index_by_end_step = jnp.full(
+        (POC_N_STEPS,), -1, dtype=jnp.int32
+    ).at[jnp.asarray(boundary_steps, dtype=jnp.int32) - 1].set(
+        jnp.arange(boundary_count, dtype=jnp.int32)
+    )
+    target_by_boundary = jnp.asarray(
+        boundary_event_ids, dtype=jnp.int32
+    )
+
+    def forward(
+        q,
+        allowed_fired,
+        delay_flags,
+    ):
+        process = _locked_process(q - jnp.asarray(Q13, dtype=q.dtype))
+        t0 = jnp.reshape(temperature(0, process), (-1,))
+        diagnostics = {
+            "pre_armed": jnp.zeros((boundary_count,), dtype=bool),
+            "pre_captured": jnp.zeros((boundary_count,), dtype=bool),
+            "pre_fired": jnp.zeros((boundary_count,), dtype=bool),
+            "post_armed": jnp.zeros((boundary_count,), dtype=bool),
+            "post_captured": jnp.zeros((boundary_count,), dtype=bool),
+            "post_fired": jnp.zeros((boundary_count,), dtype=bool),
+            "q_site": jnp.full(
+                (boundary_count,), jnp.nan, dtype=initial_eta.dtype
+            ),
+            "q_nucleation_pass": jnp.zeros(
+                (boundary_count,), dtype=bool
+            ),
+            "armed_changed": jnp.zeros(
+                (boundary_count, accepted), dtype=bool
+            ),
+            "captured_changed": jnp.zeros(
+                (boundary_count, accepted), dtype=bool
+            ),
+            "recorded": jnp.zeros((boundary_count,), dtype=bool),
+            "fire_interval": jnp.full(
+                (accepted,), -1, dtype=jnp.int32
+            ),
+            "fire_fraction": jnp.full(
+                (accepted,), jnp.nan, dtype=initial_eta.dtype
+            ),
+            "fire_rank": jnp.full((accepted,), -1, dtype=jnp.int32),
+            "next_fire_rank": jnp.asarray(0, dtype=jnp.int32),
+        }
+        carry = (
+            initial_eta,
+            t0,
+            CompactSphereHardState(false, false, false),
+            xz_center_slice(t0, shape),
+            t0[artificial_boundary],
+            false,
+            false,
+            false,
+            false,
+            jnp.asarray(False),
+            jnp.asarray(-1, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            diagnostics,
+        )
+
+        def one_step(value, step_id):
+            (
+                eta,
+                tprev,
+                hard,
+                maximum_xz,
+                maximum_boundary,
+                written,
+                scheduled,
+                pending_armed,
+                pending_capture,
+                pending_active,
+                pending_target,
+                delayed_target_failures,
+                invalid_times,
+                ordering_errors,
+                maximum_events,
+                diagnostics_value,
+            ) = value
+            tnext = jnp.reshape(temperature(step_id + 1, process), (-1,))
+            previous_site = tprev[site_indices]
+            next_site = tnext[site_indices]
+            g0 = melting - previous_site - critical
+            g1 = melting - next_site - critical
+            crossing = (
+                (next_site < previous_site)
+                & (g0 < 0.0)
+                & (g1 >= 0.0)
+                & (~hard.fired[:accepted])
+                & (~hard.captured[:accepted])
+            )
+            count = jnp.sum(crossing, dtype=jnp.int32)
+            denominator = g1 - g0
+            safe_denominator = jnp.where(crossing, denominator, 1.0)
+            crossing_fraction = -g0 / safe_denominator
+            fraction = jnp.where(crossing, crossing_fraction, 2.0)
+            _, sorted_fractions, sorted_ids = jax.lax.sort(
+                (
+                    (~crossing).astype(jnp.int32),
+                    fraction,
+                    event_ids,
+                ),
+                num_keys=3,
+                is_stable=True,
+            )
+            time_invalid = jnp.any(
+                crossing
+                & (
+                    (~jnp.isfinite(fraction))
+                    | (fraction < 0.0)
+                    | (fraction > 1.0)
+                )
+            )
+            leading_ids = sorted_ids[:capacity]
+            leading_fractions = sorted_fractions[:capacity]
+            pair_valid = jnp.arange(1, capacity, dtype=jnp.int32) < count
+            order_invalid = jnp.any(
+                pair_valid
+                & (
+                    (leading_fractions[1:] < leading_fractions[:-1])
+                    | (
+                        (leading_fractions[1:] == leading_fractions[:-1])
+                        & (leading_ids[1:] < leading_ids[:-1])
+                    )
+                )
+            )
+
+            def event_body(slot, event_value):
+                event_id = sorted_ids[slot]
+                valid_event = slot < count
+
+                def process_event(state):
+                    (
+                        current_eta,
+                        current_start,
+                        current_hard,
+                        current_written,
+                        current_scheduled,
+                        current_diagnostics,
+                    ) = state
+                    (
+                        eta_after,
+                        next_start,
+                        next_hard,
+                        written_after,
+                        event_diagnostics,
+                    ) = _advance_continuous_event(
+                        current_eta,
+                        current_start,
+                        current_hard,
+                        current_written,
+                        event_id,
+                        sorted_fractions[slot],
+                        tprev,
+                        tnext,
+                        integrate,
+                        parameters,
+                        site_indices,
+                        stencil,
+                        sphere,
+                        allowed_fired[event_id],
+                    )
+                    _, _, _, fires = event_diagnostics
+                    diagnostics_after = current_diagnostics
+                    diagnostics_after = {
+                        **diagnostics_after,
+                        "fire_interval": diagnostics_after[
+                            "fire_interval"
+                        ].at[event_id].set(
+                            jnp.where(
+                                fires,
+                                step_id,
+                                diagnostics_after["fire_interval"][event_id],
+                            )
+                        ),
+                        "fire_fraction": diagnostics_after[
+                            "fire_fraction"
+                        ].at[event_id].set(
+                            jnp.where(
+                                fires,
+                                sorted_fractions[slot],
+                                diagnostics_after["fire_fraction"][event_id],
+                            )
+                        ),
+                        "fire_rank": diagnostics_after["fire_rank"].at[
+                            event_id
+                        ].set(
+                            jnp.where(
+                                fires,
+                                diagnostics_after["next_fire_rank"],
+                                diagnostics_after["fire_rank"][event_id],
+                            )
+                        ),
+                        "next_fire_rank": diagnostics_after[
+                            "next_fire_rank"
+                        ]
+                        + fires.astype(jnp.int32),
+                    }
+                    return (
+                        eta_after,
+                        next_start,
+                        next_hard,
+                        written_after,
+                        current_scheduled.at[event_id].set(True),
+                        diagnostics_after,
+                    )
+
+                return jax.lax.cond(
+                    valid_event, process_event, lambda state: state, event_value
+                )
+
+            (
+                eta_events,
+                last_fraction,
+                hard_events,
+                written_events,
+                scheduled_events,
+                event_diagnostics_value,
+            ) = jax.lax.fori_loop(
+                0,
+                capacity,
+                event_body,
+                (
+                    eta,
+                    jnp.asarray(0.0, dtype=initial_eta.dtype),
+                    hard,
+                    written,
+                    scheduled,
+                    diagnostics_value,
+                ),
+            )
+
+            safe_pending_target = jnp.clip(
+                pending_target, 0, stencil.num_padded_sites - 1
+            )
+            target_fired_now = (
+                (~hard.fired[safe_pending_target])
+                & hard_events.fired[safe_pending_target]
+            )
+            target_written_now = written_events[safe_pending_target]
+            delayed_target_failures = delayed_target_failures + (
+                pending_active
+                & (~(target_fired_now & target_written_now))
+            ).astype(jnp.int32)
+            hard_after_pending = CompactSphereHardState(
+                armed=jnp.where(
+                    pending_active,
+                    hard_events.armed | pending_armed,
+                    hard_events.armed,
+                ),
+                fired=hard_events.fired,
+                captured=jnp.where(
+                    pending_active,
+                    hard_events.captured
+                    | (pending_capture & (~hard_events.fired)),
+                    hard_events.captured,
+                ),
+            )
+            eta_end = integrate(
+                eta_events,
+                tprev,
+                tnext,
+                parameters,
+                last_fraction,
+                jnp.asarray(1.0, dtype=initial_eta.dtype),
+            )
+            candidate_hard, q_site, molten, capture_add = (
+                _step_end_lifecycle(
+                    eta_end,
+                    tnext,
+                    hard_after_pending,
+                    stencil,
+                    config,
+                    sphere,
+                )
+            )
+            boundary_index = boundary_index_by_end_step[step_id]
+            has_boundary = boundary_index >= 0
+            safe_boundary_index = jnp.clip(
+                boundary_index, 0, boundary_count - 1
+            )
+            target_event = target_by_boundary[safe_boundary_index]
+
+            def record_boundary(current):
+                index = safe_boundary_index
+                return {
+                    **current,
+                    "pre_armed": current["pre_armed"].at[index].set(
+                        hard_after_pending.armed[target_event]
+                    ),
+                    "pre_captured": current["pre_captured"].at[index].set(
+                        hard_after_pending.captured[target_event]
+                    ),
+                    "pre_fired": current["pre_fired"].at[index].set(
+                        hard_after_pending.fired[target_event]
+                    ),
+                    "post_armed": current["post_armed"].at[index].set(
+                        candidate_hard.armed[target_event]
+                    ),
+                    "post_captured": current["post_captured"].at[index].set(
+                        candidate_hard.captured[target_event]
+                    ),
+                    "post_fired": current["post_fired"].at[index].set(
+                        candidate_hard.fired[target_event]
+                    ),
+                    "q_site": current["q_site"].at[index].set(
+                        q_site[target_event]
+                    ),
+                    "q_nucleation_pass": current[
+                        "q_nucleation_pass"
+                    ].at[index].set(
+                        q_site[target_event] < sphere.q_nucleation_max
+                    ),
+                    "armed_changed": current["armed_changed"].at[index].set(
+                        candidate_hard.armed[:accepted]
+                        != hard_after_pending.armed[:accepted]
+                    ),
+                    "captured_changed": current["captured_changed"].at[
+                        index
+                    ].set(
+                        candidate_hard.captured[:accepted]
+                        != hard_after_pending.captured[:accepted]
+                    ),
+                    "recorded": current["recorded"].at[index].set(True),
+                }
+
+            diagnostics_next = jax.lax.cond(
+                has_boundary,
+                record_boundary,
+                lambda current: current,
+                event_diagnostics_value,
+            )
+            delay_current = has_boundary & delay_flags[safe_boundary_index]
+            hard_end = CompactSphereHardState(
+                armed=jnp.where(
+                    delay_current,
+                    hard_after_pending.armed,
+                    candidate_hard.armed,
+                ),
+                fired=hard_after_pending.fired,
+                captured=jnp.where(
+                    delay_current,
+                    hard_after_pending.captured,
+                    candidate_hard.captured,
+                ),
+            )
+            pending_armed_next = jnp.where(
+                delay_current,
+                candidate_hard.armed & (~hard_after_pending.armed),
+                false,
+            )
+            pending_capture_next = jnp.where(
+                delay_current,
+                candidate_hard.captured & (~hard_after_pending.captured),
+                false,
+            )
+            pending_target_next = jnp.where(
+                delay_current, target_event, jnp.asarray(-1, jnp.int32)
+            )
+            return (
+                eta_end,
+                tnext,
+                hard_end,
+                jnp.maximum(maximum_xz, xz_center_slice(tnext, shape)),
+                jnp.maximum(maximum_boundary, tnext[artificial_boundary]),
+                written_events,
+                scheduled_events,
+                pending_armed_next,
+                pending_capture_next,
+                delay_current,
+                pending_target_next,
+                delayed_target_failures,
+                invalid_times + time_invalid.astype(jnp.int32),
+                ordering_errors + order_invalid.astype(jnp.int32),
+                jnp.maximum(maximum_events, count),
+                diagnostics_next,
+            )
+
+        final = _two_level_remat_scan(
+            one_step,
+            carry,
+            POC_N_STEPS,
+            chunk_steps=POC_REMAT_CHUNK_STEPS,
+            prevent_cse=True,
+            offload_outer_state=False,
+        )
+        (
+            eta,
+            _,
+            hard,
+            maximum_xz,
+            maximum_boundary,
+            written,
+            scheduled,
+            _,
+            _,
+            pending_active,
+            _,
+            delayed_target_failures,
+            invalid_times,
+            ordering_errors,
+            maximum_events,
+            diagnostics,
+        ) = final
+        result = {
+            "process": process,
+            "eta_xz": xz_center_slice(eta, shape),
+            "melt_mask_soft_xz": melt_soft_mask(maximum_xz),
+            "overflow_loss": overflow_relu_loss(maximum_boundary),
+        }
+        loss = _make_loss_snapshot(result, target, scales)["L_ref"]
+        return loss, (
+            process,
+            hard.fired[:accepted],
+            written[:accepted],
+            scheduled[:accepted],
+            delayed_target_failures,
+            pending_active,
+            invalid_times,
+            ordering_errors,
+            maximum_events,
+            diagnostics,
+        )
 
     return forward
