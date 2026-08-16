@@ -920,6 +920,10 @@ def make_continuous_hard_forward(
             ordering_errors,
         )
         if return_event_diagnostics:
+            diagnostics = {
+                **diagnostics,
+                "final_captured": hard.captured[:accepted],
+            }
             aux = aux_base + (diagnostics,)
         else:
             aux = aux_base
