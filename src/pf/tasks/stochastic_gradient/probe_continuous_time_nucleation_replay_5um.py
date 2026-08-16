@@ -190,6 +190,49 @@ def _build_dense_schedule(event_ids, times, max_slots, name):
     }
 
 
+def _build_dense_schedule_jax(event_ids, times, max_slots):
+    """Route a differentiable event stream into fixed per-step slots."""
+    event_ids = jnp.asarray(event_ids, dtype=jnp.int32)
+    times = jnp.asarray(times)
+    if event_ids.ndim != 1 or times.shape != event_ids.shape:
+        raise ValueError("event IDs and continuous times must be matching vectors")
+    if max_slots <= 0:
+        raise ValueError("max_slots must be positive")
+
+    sorted_times, sorted_ids = jax.lax.sort(
+        (times, event_ids),
+        dimension=0,
+        is_stable=True,
+        num_keys=2,
+    )
+    steps = jnp.ceil(sorted_times).astype(jnp.int32)
+    rows = steps - 1
+    fractions = sorted_times - rows.astype(sorted_times.dtype)
+
+    positions = jnp.arange(event_ids.size, dtype=jnp.int32)
+    same_step = rows[:, None] == rows[None, :]
+    preceding = positions[None, :] <= positions[:, None]
+    slots = jnp.sum(same_step & preceding, axis=1, dtype=jnp.int32) - 1
+    in_time_domain = (rows >= 0) & (rows < POC_N_STEPS)
+    in_capacity = (slots >= 0) & (slots < max_slots)
+    routable = in_time_domain & in_capacity
+    overflow_count = jnp.sum(~routable, dtype=jnp.int32)
+
+    safe_rows = jnp.clip(rows, 0, POC_N_STEPS - 1)
+    safe_slots = jnp.clip(slots, 0, max_slots - 1)
+    dense_ids = jnp.zeros((POC_N_STEPS, max_slots), dtype=jnp.int32)
+    dense_fractions = jnp.ones(
+        (POC_N_STEPS, max_slots), dtype=sorted_times.dtype
+    )
+    dense_valid = jnp.zeros((POC_N_STEPS, max_slots), dtype=bool)
+    dense_ids = dense_ids.at[safe_rows, safe_slots].set(sorted_ids)
+    dense_fractions = dense_fractions.at[safe_rows, safe_slots].set(
+        fractions
+    )
+    dense_valid = dense_valid.at[safe_rows, safe_slots].set(routable)
+    return dense_ids, dense_fractions, dense_valid, overflow_count
+
+
 def _make_continuous_replay_forward(
     problem,
     target,
