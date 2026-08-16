@@ -17,6 +17,7 @@ from src.pf.tasks.audit_ss316l_recover_q13_to_4r_events_5um import (
     LOSS_RTOL,
 )
 from src.pf.tasks.demo_ss316l_event_time_sensitivity_q13_4r_5um import (
+    _continuous_crossing,
     _fixed_path_sensitivity_at_q,
 )
 from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import (
@@ -141,6 +142,11 @@ def _make_pure_event_time_component_evaluator(problem, target, scales):
             ),
             axis=1,
         )
+        continuous_firing_steps = _continuous_crossing(
+            first_fire_step[fired_ids],
+            fired_guards[:, 0],
+            fired_guards[:, 1],
+        )
         dtstar_dq, maximum_endpoint_error = _fixed_path_sensitivity_at_q(
             problem,
             fired_ids,
@@ -155,6 +161,7 @@ def _make_pure_event_time_component_evaluator(problem, target, scales):
             (
                 np.asarray((loss, maximum_endpoint_error), dtype=np.float64),
                 timing_gradient,
+                continuous_firing_steps,
                 dtstar_dq.ravel(),
                 contributions.ravel(),
                 g_et,
@@ -168,6 +175,9 @@ def _make_pure_event_time_component_evaluator(problem, target, scales):
             "loss": loss,
             "fired_ids": fired_ids,
             "firing_steps": first_fire_step[fired_ids].astype(np.int32),
+            "continuous_firing_steps": np.asarray(
+                continuous_firing_steps, dtype=np.float64
+            ),
             "timing_cotangent": fired_timing_gradient,
             "dtstar_dq": np.asarray(dtstar_dq, dtype=np.float64),
             "contributions": contributions,

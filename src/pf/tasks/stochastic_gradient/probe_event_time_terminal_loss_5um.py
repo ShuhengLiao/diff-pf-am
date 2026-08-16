@@ -13,6 +13,7 @@ import numpy as np
 
 from src.pf.gaussian_nucleation.compact_sphere.implantation import (
     apply_compact_spheres,
+    scatter_compact_spheres,
 )
 from src.pf.gaussian_nucleation.compact_sphere.integrator import (
     make_subcycled_ac_integrator,
@@ -145,7 +146,28 @@ def _validate_production_result(name, result, expected_process, expected_loss):
         raise RuntimeError(f"{name} fired set disagrees with firing steps")
 
 
-def _make_replay_forward(problem, target, scales, log_shift):
+@jax.custom_jvp
+def _exact_primal_surrogate(hard_value, surrogate_value):
+    """Return the hard primal while propagating only the surrogate tangent."""
+    del surrogate_value
+    return hard_value
+
+
+@_exact_primal_surrogate.defjvp
+def _exact_primal_surrogate_jvp(primals, tangents):
+    hard_value, _ = primals
+    _, surrogate_tangent = tangents
+    return hard_value, surrogate_tangent
+
+
+def _make_replay_forward(
+    problem,
+    target,
+    scales,
+    log_shift,
+    *,
+    return_write_masks=False,
+):
     shape = tuple(int(value) for value in problem["shape_zyx"])
     if int(prod(shape)) != int(problem["initial_eta"].shape[0]):
         raise ValueError("problem shape does not match initial_eta")
@@ -172,6 +194,224 @@ def _make_replay_forward(problem, target, scales, log_shift):
             raise ValueError("schedule_steps must match padded bank sites")
         if selected_sites.shape != expected_shape:
             raise ValueError("selected_sites must match padded bank sites")
+        initial_temperature = temperature_at_step(0, process)
+        hard, soft = initialize_lifecycle(stencil, initial_eta.dtype)
+        state = CompactSpherePFState(
+            eta=initial_eta,
+            temperature_prev=jnp.reshape(initial_temperature, (-1,)),
+            hard=hard,
+            soft=soft,
+        )
+        initial_flat = jnp.reshape(initial_temperature, (-1,))
+        base_carry = (
+            state,
+            xz_center_slice(initial_flat, shape),
+            initial_flat[boundary_indices],
+        )
+        if return_write_masks:
+            carry = base_carry + (
+                jnp.zeros(
+                    (stencil.num_padded_sites, stencil.num_offsets),
+                    dtype=bool,
+                ),
+            )
+        else:
+            carry = base_carry
+
+        def one_step(value, step_id):
+            if return_write_masks:
+                state_value, maximum_xz, maximum_boundary, write_masks = value
+            else:
+                state_value, maximum_xz, maximum_boundary = value
+            temperature = temperature_at_step(step_id + 1, process)
+            eta_ac = integrate_ac(
+                state_value.eta,
+                state_value.temperature_prev,
+                temperature,
+                parameters,
+            )
+            previous_flat = jnp.reshape(state_value.temperature_prev, (-1,))
+            current_flat = jnp.reshape(temperature, (-1,))
+            q_dense = jnp.sum(eta_ac**2, axis=1)
+            q_site = q_dense[stencil.site_linear_indices]
+            previous_site = previous_flat[stencil.site_linear_indices]
+            current_site = current_flat[stencil.site_linear_indices]
+            molten = (
+                selected_sites
+                & stencil.site_valid
+                & (
+                    current_site
+                    > model_config.nucleation.liquidus_temperature
+                )
+                & (q_site < sphere_config.q_arm_max)
+            )
+            armed = state_value.hard.armed | molten
+            available = (
+                selected_sites
+                & stencil.site_valid
+                & armed
+                & (~state_value.hard.fired)
+                & (~state_value.hard.captured)
+            )
+            step_number = step_id.astype(jnp.int32) + 1
+            due = schedule_steps == step_number
+            cooling = current_site < previous_site
+            event_hard = (
+                available
+                & due
+                & cooling
+                & (q_site < sphere_config.q_nucleation_max)
+            )
+            captured_now = (
+                available
+                & (~event_hard)
+                & (q_site >= sphere_config.q_capture_min)
+            )
+            hard_next = CompactSphereHardState(
+                armed=armed,
+                fired=state_value.hard.fired | event_hard,
+                captured=state_value.hard.captured | captured_now,
+            )
+            eta_hard, _, implantation = apply_compact_spheres(
+                eta_ac,
+                event_hard,
+                jnp.zeros(event_hard.shape, dtype=initial_eta.dtype),
+                stencil,
+                sphere_config,
+                fused_scatter=False,
+            )
+            state_next = CompactSpherePFState(
+                eta=eta_hard,
+                temperature_prev=current_flat,
+                hard=hard_next,
+                soft=state_value.soft,
+            )
+            next_value = (
+                state_next,
+                jnp.maximum(
+                    maximum_xz, xz_center_slice(current_flat, shape)
+                ),
+                jnp.maximum(
+                    maximum_boundary, current_flat[boundary_indices]
+                ),
+            )
+            if return_write_masks:
+                event_write_mask = (
+                    event_hard[:, None]
+                    & implantation.write_hard[
+                        stencil.target_cell_indices
+                    ]
+                    & stencil.target_valid
+                )
+                next_value = next_value + (
+                    write_masks | event_write_mask,
+                )
+            return next_value
+
+        final = _two_level_remat_scan(
+            one_step,
+            carry,
+            POC_N_STEPS,
+            chunk_steps=POC_REMAT_CHUNK_STEPS,
+            prevent_cse=True,
+            offload_outer_state=False,
+        )
+        if return_write_masks:
+            final_state, maximum_xz, maximum_boundary, write_masks = final
+        else:
+            final_state, maximum_xz, maximum_boundary = final
+        eta_xz = xz_center_slice(final_state.eta, shape)
+        result = {
+            "process": process,
+            "eta_xz": eta_xz,
+            "melt_mask_soft_xz": melt_soft_mask(maximum_xz),
+            "overflow_loss": overflow_relu_loss(maximum_boundary),
+        }
+        loss = _make_loss_snapshot(result, target, scales)["L_ref"]
+        implanted = jnp.sum(
+            final_state.hard.fired[:accepted], dtype=jnp.int32
+        )
+        if return_write_masks:
+            return loss, implanted, write_masks
+        return loss, implanted
+
+    return forward, int(stencil.num_padded_sites)
+
+
+def _seven_step_weights(continuous_steps, schedule_steps, selected_sites):
+    offsets = jnp.arange(-3, 4, dtype=jnp.int32)
+    candidate_steps = schedule_steps[:, None] + offsets[None, :]
+    valid = (
+        selected_sites[:, None]
+        & (candidate_steps >= 1)
+        & (candidate_steps <= POC_N_STEPS)
+    )
+    centers = candidate_steps.astype(continuous_steps.dtype) - 0.5
+    logits = -jnp.abs(continuous_steps[:, None] - centers)
+    masked_logits = jnp.where(
+        valid,
+        logits,
+        jnp.asarray(-1.0e30, dtype=logits.dtype),
+    )
+    weights = jax.nn.softmax(masked_logits, axis=1) * valid.astype(logits.dtype)
+    denominator = jnp.sum(weights, axis=1, keepdims=True)
+    return jnp.where(denominator > 0.0, weights / denominator, 0.0)
+
+
+def _make_firing_step_st_forward(
+    problem,
+    target,
+    scales,
+    log_shift,
+):
+    """Return a hard replay with a frozen-mask seven-step timing tangent."""
+    shape = tuple(int(value) for value in problem["shape_zyx"])
+    if int(prod(shape)) != int(problem["initial_eta"].shape[0]):
+        raise ValueError("problem shape does not match initial_eta")
+    accepted = int(problem["bank"].accepted_count)
+    stencil = build_compact_sphere_stencil(
+        problem["config"], problem["bank"], problem["sphere_config"]
+    )
+    integrate_ac = make_subcycled_ac_integrator(
+        problem["config"], problem["sphere_config"]
+    )
+    temperature_at_step = problem["temperature_for_process"]
+    boundary_indices = problem["artificial_boundary_indices"]
+    parameters = problem["parameters"]
+    initial_eta = jnp.asarray(problem["initial_eta"])
+    process = _locked_process(jnp.asarray(log_shift, dtype=jnp.float32))
+    sphere_config = problem["sphere_config"]
+    model_config = problem["config"]
+
+    def forward(
+        schedule_steps,
+        selected_sites,
+        continuous_steps,
+        frozen_write_masks,
+    ):
+        schedule_steps = jnp.asarray(schedule_steps, dtype=jnp.int32)
+        selected_sites = jnp.asarray(selected_sites, dtype=bool)
+        continuous_steps = jnp.asarray(
+            continuous_steps, dtype=initial_eta.dtype
+        )
+        frozen_write_masks = jnp.asarray(frozen_write_masks, dtype=bool)
+        site_shape = (stencil.num_padded_sites,)
+        mask_shape = (stencil.num_padded_sites, stencil.num_offsets)
+        if schedule_steps.shape != site_shape:
+            raise ValueError("schedule_steps must match padded bank sites")
+        if selected_sites.shape != site_shape:
+            raise ValueError("selected_sites must match padded bank sites")
+        if continuous_steps.shape != site_shape:
+            raise ValueError("continuous_steps must match padded bank sites")
+        if frozen_write_masks.shape != mask_shape:
+            raise ValueError("frozen_write_masks must match the compact stencil")
+
+        timing_weights = _seven_step_weights(
+            continuous_steps, schedule_steps, selected_sites
+        )
+        surrogate_stencil = stencil._replace(
+            target_valid=frozen_write_masks
+        )
         initial_temperature = temperature_at_step(0, process)
         hard, soft = initialize_lifecycle(stencil, initial_eta.dtype)
         state = CompactSpherePFState(
@@ -246,8 +486,26 @@ def _make_replay_forward(problem, target, scales, log_shift):
                 sphere_config,
                 fused_scatter=False,
             )
+
+            relative = step_number - schedule_steps + 3
+            in_window = selected_sites & (relative >= 0) & (relative < 7)
+            gathered = jnp.take_along_axis(
+                timing_weights,
+                jnp.clip(relative, 0, 6)[:, None],
+                axis=1,
+            )[:, 0]
+            event_surrogate = jnp.where(in_window, gathered, 0.0)
+            oriented, event_weight = scatter_compact_spheres(
+                event_surrogate,
+                surrogate_stencil,
+                eta_ac.dtype,
+            )
+            eta_surrogate = (
+                (1.0 - event_weight)[:, None] * eta_ac + oriented
+            )
+            eta_next = _exact_primal_surrogate(eta_hard, eta_surrogate)
             state_next = CompactSpherePFState(
-                eta=eta_hard,
+                eta=eta_next,
                 temperature_prev=current_flat,
                 hard=hard_next,
                 soft=state_value.soft,
@@ -281,9 +539,9 @@ def _make_replay_forward(problem, target, scales, log_shift):
         implanted = jnp.sum(
             final_state.hard.fired[:accepted], dtype=jnp.int32
         )
-        return loss, implanted
+        return loss, implanted, timing_weights
 
-    return forward, int(stencil.num_padded_sites)
+    return forward, int(stencil.num_padded_sites), int(stencil.num_offsets)
 
 
 def _run_replay(compiled, schedule, selected, common_count, name):
