@@ -292,6 +292,7 @@ def make_continuous_hard_forward(
     capacity,
     *,
     remat_mode="nested",
+    remat_chunk_steps=POC_REMAT_CHUNK_STEPS,
     loss_snapshot_fn=None,
     return_event_diagnostics=False,
     return_attempt_stream=False,
@@ -307,6 +308,9 @@ def make_continuous_hard_forward(
 ):
     if remat_mode not in ("nested", "chunk_only"):
         raise ValueError("remat_mode must be 'nested' or 'chunk_only'")
+    remat_chunk_steps = int(remat_chunk_steps)
+    if remat_chunk_steps <= 0:
+        raise ValueError("remat_chunk_steps must be positive")
     shape = tuple(int(x) for x in problem["shape_zyx"])
     if int(prod(shape)) != int(problem["initial_eta"].shape[0]):
         raise ValueError("problem shape mismatch")
@@ -1101,7 +1105,7 @@ def make_continuous_hard_forward(
             one_step,
             carry,
             POC_N_STEPS,
-            chunk_steps=POC_REMAT_CHUNK_STEPS,
+            chunk_steps=remat_chunk_steps,
             checkpoint_step=(remat_mode == "nested"),
             prevent_cse=True,
             offload_outer_state=False,
