@@ -250,8 +250,6 @@ def make_continuous_hard_forward(
     boundary_neutral_steps = tuple(
         int(value) for value in boundary_neutral_steps
     )
-    if boundary_neutral_steps and not replay_attempt_stream:
-        raise ValueError("boundary-neutral integration requires attempt replay")
     if neutralize_rejected_attempt_segmentation and not replay_attempt_stream:
         raise ValueError("rejected-attempt neutralization requires attempt replay")
     if legacy_rejected_attempt_segmentation and replay_attempt_stream:
