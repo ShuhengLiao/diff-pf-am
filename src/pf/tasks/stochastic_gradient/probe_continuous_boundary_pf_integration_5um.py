@@ -371,6 +371,7 @@ def run(arguments):
         target,
         scales,
         CAPACITY,
+        pf_integrator="baseline",
         return_event_diagnostics=True,
         replay_attempt_stream=True,
         boundary_neutral_steps=BOUNDARY_STEPS,
