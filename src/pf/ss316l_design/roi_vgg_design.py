@@ -544,6 +544,7 @@ def _two_level_remat_scan(
     n_steps=N_STEPS,
     *,
     chunk_steps=178,
+    checkpoint_step=True,
     prevent_cse=True,
     offload_outer_state=False,
 ):
@@ -556,7 +557,8 @@ def _two_level_remat_scan(
     def one(carry, step_id):
         return step(carry, step_id), None
 
-    one = jax.checkpoint(one, prevent_cse=prevent_cse)
+    if checkpoint_step:
+        one = jax.checkpoint(one, prevent_cse=prevent_cse)
 
     def chunk(carry, first_step):
         if offload_outer_state:
