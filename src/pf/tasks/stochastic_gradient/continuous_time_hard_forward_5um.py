@@ -11,7 +11,13 @@ from src.pf.gaussian_nucleation.compact_sphere.integrator import (
 from src.pf.gaussian_nucleation.compact_sphere.state import CompactSphereHardState
 from src.pf.gaussian_nucleation.compact_sphere.stencil import build_compact_sphere_stencil
 from src.pf.gaussian_nucleation.compact_sphere.threshold import truncated_gaussian_undercooling
-from src.pf.ss316l_design.roi_vgg_design import _two_level_remat_scan, melt_soft_mask, overflow_relu_loss, xz_center_slice
+from src.pf.ss316l_design.roi_vgg_design import (
+    LIQUIDUS_TEMPERATURE_K,
+    _two_level_remat_scan,
+    melt_soft_mask,
+    overflow_relu_loss,
+    xz_center_slice,
+)
 from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import POC_N_STEPS, POC_REMAT_CHUNK_STEPS
 from src.pf.tasks.stochastic_gradient.probe_event_time_gradient_5um import Q13
 from src.pf.tasks.validate_ss316l_event_time_e2e_backward_q13_5um import _locked_process, _make_loss_snapshot
@@ -288,11 +294,14 @@ def make_continuous_hard_forward(
     return_event_diagnostics=False,
     return_attempt_stream=False,
     return_write_masks=False,
+    return_final_fields=False,
     replay_attempt_stream=False,
     neutralize_rejected_attempt_segmentation=False,
     force_write_masks=False,
     legacy_rejected_attempt_segmentation=False,
     boundary_neutral_steps=(),
+    snapshot_steps=(),
+    snapshot_event_ids=(),
 ):
     shape = tuple(int(x) for x in problem["shape_zyx"])
     if int(prod(shape)) != int(problem["initial_eta"].shape[0]):
@@ -303,9 +312,13 @@ def make_continuous_hard_forward(
         raise ValueError("attempt-stream output requires event diagnostics")
     if return_write_masks and not return_event_diagnostics:
         raise ValueError("write-mask output requires event diagnostics")
+    if return_final_fields and not return_event_diagnostics:
+        raise ValueError("final-field output requires event diagnostics")
     boundary_neutral_steps = tuple(
         int(value) for value in boundary_neutral_steps
     )
+    snapshot_steps = tuple(int(value) for value in snapshot_steps)
+    snapshot_event_ids = tuple(int(value) for value in snapshot_event_ids)
     if neutralize_rejected_attempt_segmentation and not replay_attempt_stream:
         raise ValueError("rejected-attempt neutralization requires attempt replay")
     if force_write_masks and not neutralize_rejected_attempt_segmentation:
@@ -314,6 +327,16 @@ def make_continuous_hard_forward(
         raise ValueError("legacy segmentation is only defined for dynamic forward")
     if any(value <= 0 or value >= POC_N_STEPS for value in boundary_neutral_steps):
         raise ValueError("boundary-neutral step lies outside the simulation")
+    if snapshot_steps and not return_event_diagnostics:
+        raise ValueError("snapshots require event diagnostics")
+    if len(set(snapshot_steps)) != len(snapshot_steps):
+        raise ValueError("snapshot steps must be unique")
+    if any(value <= 0 or value > POC_N_STEPS for value in snapshot_steps):
+        raise ValueError("snapshot step lies outside the simulation")
+    if len(set(snapshot_event_ids)) != len(snapshot_event_ids):
+        raise ValueError("snapshot event IDs must be unique")
+    if any(value < 0 or value >= accepted for value in snapshot_event_ids):
+        raise ValueError("snapshot event ID lies outside the accepted bank")
     integrate = make_fractional_subcycled_ac_integrator(
         problem["config"], problem["sphere_config"]
     )
@@ -327,12 +350,17 @@ def make_continuous_hard_forward(
     boundary_neutral_steps_array = jnp.asarray(
         boundary_neutral_steps, dtype=jnp.int32
     )
+    snapshot_steps_array = jnp.asarray(snapshot_steps, dtype=jnp.int32)
+    snapshot_event_ids_array = jnp.asarray(
+        snapshot_event_ids, dtype=jnp.int32
+    )
     temperature = problem["temperature_for_process"]
     parameters = problem["parameters"]
     config = problem["config"]
     sphere = problem["sphere_config"]
     ac_substeps = int(sphere.ac_substeps)
     initial_eta = jnp.asarray(problem["initial_eta"])
+    initial_eta_xz = xz_center_slice(initial_eta, shape)
     site_indices = stencil.site_linear_indices[:accepted]
     event_ids = jnp.arange(accepted, dtype=jnp.int32)
     critical = truncated_gaussian_undercooling(stencil.threshold_uniform, parameters.mean_undercooling_K, parameters.std_undercooling_K)[:accepted]
@@ -464,6 +492,26 @@ def make_continuous_hard_forward(
                     **diagnostics,
                     "implantation_write_masks": jnp.zeros(
                         (accepted, stencil.num_offsets), dtype=bool
+                    ),
+                }
+            if snapshot_steps:
+                diagnostics = {
+                    **diagnostics,
+                    "snapshot_written": jnp.zeros(
+                        (len(snapshot_steps),), dtype=bool
+                    ),
+                    "eta_xz_snapshots": jnp.zeros(
+                        (len(snapshot_steps),) + initial_eta_xz.shape,
+                        dtype=initial_eta.dtype,
+                    ),
+                    "event_stencil_snapshots": jnp.zeros(
+                        (
+                            len(snapshot_steps),
+                            len(snapshot_event_ids),
+                            stencil.num_offsets,
+                            stencil.num_orientations,
+                        ),
+                        dtype=initial_eta.dtype,
                     ),
                 }
             if neutralize_rejected_attempt_segmentation:
@@ -993,6 +1041,41 @@ def make_continuous_hard_forward(
                 config,
                 sphere,
             )
+            if snapshot_steps:
+                snapshot_matches = (
+                    snapshot_steps_array
+                    == (step_id.astype(jnp.int32) + 1)
+                )
+
+                def store_snapshot(value):
+                    snapshot_index = jnp.argmax(snapshot_matches)
+                    return {
+                        **value,
+                        "snapshot_written": value["snapshot_written"]
+                        .at[snapshot_index]
+                        .set(True),
+                        "eta_xz_snapshots": value["eta_xz_snapshots"]
+                        .at[snapshot_index]
+                        .set(xz_center_slice(eta_end, shape)),
+                        "event_stencil_snapshots": value[
+                            "event_stencil_snapshots"
+                        ]
+                        .at[snapshot_index]
+                        .set(
+                            eta_end[
+                                stencil.target_cell_indices[
+                                    snapshot_event_ids_array
+                                ]
+                            ]
+                        ),
+                    }
+
+                diagnostics_events = jax.lax.cond(
+                    jnp.any(snapshot_matches),
+                    store_snapshot,
+                    lambda value: value,
+                    diagnostics_events,
+                )
             return (
                 eta_end,
                 tnext,
@@ -1023,7 +1106,8 @@ def make_continuous_hard_forward(
         ) = final
         eta_xz = xz_center_slice(eta, shape)
         result = {"process": process, "eta_xz": eta_xz, "melt_mask_soft_xz": melt_soft_mask(maximum_xz), "overflow_loss": overflow_relu_loss(maximum_boundary)}
-        loss = _make_loss_snapshot(result, target, scales)["L_ref"]
+        loss_snapshot = _make_loss_snapshot(result, target, scales)
+        loss = loss_snapshot["L_ref"]
         aux_base = (
             process,
             hard.fired[:accepted],
@@ -1038,6 +1122,32 @@ def make_continuous_hard_forward(
                 **diagnostics,
                 "final_captured": hard.captured[:accepted],
             }
+            if return_final_fields:
+                diagnostics = {
+                    **diagnostics,
+                    "final_eta_xz": eta_xz,
+                    "final_q_xz": jnp.sum(eta_xz**2, axis=-1),
+                    "maximum_temperature_xz": maximum_xz,
+                    "melt_mask_soft_xz": result["melt_mask_soft_xz"],
+                    "melt_mask_hard_xz": (
+                        maximum_xz >= LIQUIDUS_TEMPERATURE_K
+                    ),
+                    "boundary_soft_roi": loss_snapshot[
+                        "boundary_soft_roi"
+                    ],
+                    "vgg_roi_loss_normalized": loss_snapshot[
+                        "vgg_roi_loss_normalized"
+                    ],
+                    "mask_loss_normalized": loss_snapshot[
+                        "mask_loss_normalized"
+                    ],
+                    "overflow_loss": loss_snapshot["overflow_loss"],
+                    "overflow_weighted_contribution": (
+                        loss_snapshot["L_ref"]
+                        - loss_snapshot["vgg_roi_loss_normalized"]
+                        - loss_snapshot["mask_loss_normalized"]
+                    ),
+                }
             aux = aux_base + (diagnostics,)
         else:
             aux = aux_base
