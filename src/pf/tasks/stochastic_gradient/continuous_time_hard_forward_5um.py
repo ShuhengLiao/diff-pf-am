@@ -6,6 +6,7 @@ import jax.numpy as jnp
 
 from src.pf.gaussian_nucleation.compact_sphere.integrator import (
     make_boundary_neutral_fractional_ac_integrator,
+    make_fractional_subcycled_ac_custom_vjp_integrator,
     make_fractional_subcycled_ac_integrator,
 )
 from src.pf.gaussian_nucleation.compact_sphere.state import CompactSphereHardState
@@ -292,6 +293,7 @@ def make_continuous_hard_forward(
     capacity,
     *,
     remat_mode="nested",
+    pf_integrator="baseline",
     loss_snapshot_fn=None,
     return_event_diagnostics=False,
     return_attempt_stream=False,
@@ -304,9 +306,12 @@ def make_continuous_hard_forward(
     boundary_neutral_steps=(),
     snapshot_steps=(),
     snapshot_event_ids=(),
+    pf_input_snapshot_event_id=None,
 ):
     if remat_mode not in ("nested", "chunk_only"):
         raise ValueError("remat_mode must be 'nested' or 'chunk_only'")
+    if pf_integrator not in ("baseline", "custom_vjp"):
+        raise ValueError("pf_integrator must be 'baseline' or 'custom_vjp'")
     shape = tuple(int(x) for x in problem["shape_zyx"])
     if int(prod(shape)) != int(problem["initial_eta"].shape[0]):
         raise ValueError("problem shape mismatch")
@@ -323,6 +328,11 @@ def make_continuous_hard_forward(
     )
     snapshot_steps = tuple(int(value) for value in snapshot_steps)
     snapshot_event_ids = tuple(int(value) for value in snapshot_event_ids)
+    pf_input_snapshot_event_id = (
+        None
+        if pf_input_snapshot_event_id is None
+        else int(pf_input_snapshot_event_id)
+    )
     if neutralize_rejected_attempt_segmentation and not replay_attempt_stream:
         raise ValueError("rejected-attempt neutralization requires attempt replay")
     if force_write_masks and not neutralize_rejected_attempt_segmentation:
@@ -341,8 +351,23 @@ def make_continuous_hard_forward(
         raise ValueError("snapshot event IDs must be unique")
     if any(value < 0 or value >= accepted for value in snapshot_event_ids):
         raise ValueError("snapshot event ID lies outside the accepted bank")
-    integrate = make_fractional_subcycled_ac_integrator(
-        problem["config"], problem["sphere_config"]
+    if pf_input_snapshot_event_id is not None:
+        if not return_event_diagnostics:
+            raise ValueError("PF-input snapshot requires event diagnostics")
+        if not 0 <= pf_input_snapshot_event_id < accepted:
+            raise ValueError("PF-input snapshot event ID lies outside the bank")
+    if pf_integrator == "custom_vjp" and boundary_neutral_steps:
+        raise ValueError("C1 custom VJP does not cover boundary-neutral integration")
+    integrate = (
+        make_fractional_subcycled_ac_integrator(
+            problem["config"], problem["sphere_config"]
+        )
+        if pf_integrator == "baseline"
+        else make_fractional_subcycled_ac_custom_vjp_integrator(
+            problem["config"],
+            problem["sphere_config"],
+            problem["parameters"],
+        )
     )
     integrate_boundary_neutral = (
         make_boundary_neutral_fractional_ac_integrator(
@@ -519,6 +544,30 @@ def make_continuous_hard_forward(
                             stencil.num_orientations,
                         ),
                         dtype=initial_eta.dtype,
+                    ),
+                }
+            if pf_input_snapshot_event_id is not None:
+                diagnostics = {
+                    **diagnostics,
+                    "pf_input_snapshot_written": jnp.asarray(False),
+                    "pf_input_snapshot_event_id": jnp.asarray(
+                        -1, dtype=jnp.int32
+                    ),
+                    "pf_input_snapshot_interval": jnp.asarray(
+                        -1, dtype=jnp.int32
+                    ),
+                    "pf_input_snapshot_eta": jnp.zeros_like(initial_eta),
+                    "pf_input_snapshot_temperature_previous": (
+                        jnp.zeros_like(flat0)
+                    ),
+                    "pf_input_snapshot_temperature_next": (
+                        jnp.zeros_like(flat0)
+                    ),
+                    "pf_input_snapshot_fraction_start": jnp.asarray(
+                        jnp.nan, dtype=initial_eta.dtype
+                    ),
+                    "pf_input_snapshot_fraction_end": jnp.asarray(
+                        jnp.nan, dtype=initial_eta.dtype
                     ),
                 }
             if neutralize_rejected_attempt_segmentation:
@@ -1004,6 +1053,42 @@ def make_continuous_hard_forward(
                                     ).astype(jnp.int32)
                                 ),
                             }
+                        if pf_input_snapshot_event_id is not None:
+                            snapshot_match = (
+                                fires
+                                & (event_id == pf_input_snapshot_event_id)
+                                & (
+                                    ~current_diagnostics[
+                                        "pf_input_snapshot_written"
+                                    ]
+                                )
+                            )
+
+                            def store_pf_input(value):
+                                return {
+                                    **value,
+                                    "pf_input_snapshot_written": jnp.asarray(
+                                        True
+                                    ),
+                                    "pf_input_snapshot_event_id": event_id,
+                                    "pf_input_snapshot_interval": step_id,
+                                    "pf_input_snapshot_eta": probe_eta,
+                                    "pf_input_snapshot_temperature_previous": (
+                                        tprev
+                                    ),
+                                    "pf_input_snapshot_temperature_next": tnext,
+                                    "pf_input_snapshot_fraction_start": (
+                                        probe_start
+                                    ),
+                                    "pf_input_snapshot_fraction_end": end,
+                                }
+
+                            current_diagnostics = jax.lax.cond(
+                                snapshot_match,
+                                store_pf_input,
+                                lambda value: value,
+                                current_diagnostics,
+                            )
                     return (
                         eta_after,
                         next_start,
@@ -1148,22 +1233,26 @@ def make_continuous_hard_forward(
                     "melt_mask_hard_xz": (
                         maximum_xz >= LIQUIDUS_TEMPERATURE_K
                     ),
-                    "boundary_soft_roi": loss_snapshot[
-                        "boundary_soft_roi"
-                    ],
-                    "vgg_roi_loss_normalized": loss_snapshot[
-                        "vgg_roi_loss_normalized"
-                    ],
-                    "mask_loss_normalized": loss_snapshot[
-                        "mask_loss_normalized"
-                    ],
-                    "overflow_loss": loss_snapshot["overflow_loss"],
-                    "overflow_weighted_contribution": (
-                        loss_snapshot["L_ref"]
-                        - loss_snapshot["vgg_roi_loss_normalized"]
-                        - loss_snapshot["mask_loss_normalized"]
-                    ),
                 }
+                if "boundary_soft_roi" in loss_snapshot:
+                    diagnostics = {
+                        **diagnostics,
+                        "boundary_soft_roi": loss_snapshot[
+                            "boundary_soft_roi"
+                        ],
+                        "vgg_roi_loss_normalized": loss_snapshot[
+                            "vgg_roi_loss_normalized"
+                        ],
+                        "mask_loss_normalized": loss_snapshot[
+                            "mask_loss_normalized"
+                        ],
+                        "overflow_loss": loss_snapshot["overflow_loss"],
+                        "overflow_weighted_contribution": (
+                            loss_snapshot["L_ref"]
+                            - loss_snapshot["vgg_roi_loss_normalized"]
+                            - loss_snapshot["mask_loss_normalized"]
+                        ),
+                    }
             aux = aux_base + (diagnostics,)
         else:
             aux = aux_base
