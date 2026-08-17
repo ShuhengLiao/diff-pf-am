@@ -296,6 +296,7 @@ def make_continuous_hard_forward(
     remat_chunk_steps=POC_REMAT_CHUNK_STEPS,
     pf_integrator="custom_vjp",
     loss_snapshot_fn=None,
+    return_loss_components=False,
     return_event_diagnostics=False,
     return_attempt_stream=False,
     return_write_masks=False,
@@ -1221,6 +1222,19 @@ def make_continuous_hard_forward(
             invalid_times,
             ordering_errors,
         )
+        if return_loss_components:
+            aux_base = aux_base + (
+                {
+                    "vgg_loss": loss_snapshot["vgg_roi_loss_normalized"],
+                    "melt_loss": loss_snapshot["mask_loss_normalized"],
+                    "overflow_loss": loss_snapshot["overflow_loss"],
+                    "overflow_weighted_contribution": (
+                        loss_snapshot["L_ref"]
+                        - loss_snapshot["vgg_roi_loss_normalized"]
+                        - loss_snapshot["mask_loss_normalized"]
+                    ),
+                },
+            )
         if return_event_diagnostics:
             diagnostics = {
                 **diagnostics,
