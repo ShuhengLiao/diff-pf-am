@@ -362,6 +362,21 @@ def roi_eta_boundary(eta_xz, fixed_roi, bounding_box):
     return rendered[z_slice, x_slice]
 
 
+def roi_eta_boundary_15um(eta_xz, fixed_roi, bounding_box):
+    """Average eta-direct boundaries over a fixed 15 um center span."""
+    rendered = roi_eta_boundary(eta_xz, fixed_roi, bounding_box)
+    padded = jnp.pad(rendered, ((3, 3), (3, 3)), mode="edge")
+    summed = jax.lax.reduce_window(
+        padded,
+        jnp.asarray(0.0, dtype=rendered.dtype),
+        jax.lax.add,
+        window_dimensions=(7, 7),
+        window_strides=(1, 1),
+        padding="VALID",
+    )
+    return summed / jnp.asarray(49.0, dtype=rendered.dtype)
+
+
 def roi_hard_boundary(orientation_ids_xz, fixed_roi, bounding_box):
     """Hard argmax counterpart of :func:`roi_soft_boundary` for diagnostics."""
     ids = jnp.asarray(orientation_ids_xz)

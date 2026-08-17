@@ -291,6 +291,7 @@ def make_continuous_hard_forward(
     scales,
     capacity,
     *,
+    loss_snapshot_fn=None,
     return_event_diagnostics=False,
     return_attempt_stream=False,
     return_write_masks=False,
@@ -353,6 +354,9 @@ def make_continuous_hard_forward(
     snapshot_steps_array = jnp.asarray(snapshot_steps, dtype=jnp.int32)
     snapshot_event_ids_array = jnp.asarray(
         snapshot_event_ids, dtype=jnp.int32
+    )
+    evaluate_loss_snapshot = (
+        _make_loss_snapshot if loss_snapshot_fn is None else loss_snapshot_fn
     )
     temperature = problem["temperature_for_process"]
     parameters = problem["parameters"]
@@ -1106,7 +1110,7 @@ def make_continuous_hard_forward(
         ) = final
         eta_xz = xz_center_slice(eta, shape)
         result = {"process": process, "eta_xz": eta_xz, "melt_mask_soft_xz": melt_soft_mask(maximum_xz), "overflow_loss": overflow_relu_loss(maximum_boundary)}
-        loss_snapshot = _make_loss_snapshot(result, target, scales)
+        loss_snapshot = evaluate_loss_snapshot(result, target, scales)
         loss = loss_snapshot["L_ref"]
         aux_base = (
             process,
