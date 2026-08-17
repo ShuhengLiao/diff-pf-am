@@ -17,29 +17,62 @@ from src.pf.tasks.stochastic_gradient.probe_event_time_gradient_5um import Q13
 from src.pf.tasks.validate_ss316l_event_time_e2e_backward_q13_5um import _locked_process, _make_loss_snapshot
 
 
-def _implant_one(eta, event_id, stencil, sphere_config):
+def _implant_one(
+    eta,
+    event_id,
+    stencil,
+    sphere_config,
+    *,
+    forced_write_mask=None,
+    force_write_mask=False,
+):
     targets = stencil.target_cell_indices[event_id]
     valid = stencil.target_valid[event_id]
     kernel = stencil.kernel_weights[event_id]
     orientation = stencil.orientations[event_id]
 
+    forced_write_mask = (
+        jnp.zeros(targets.shape, dtype=bool)
+        if forced_write_mask is None
+        else jnp.asarray(forced_write_mask, dtype=bool)
+    )
+    force_write_mask = jnp.asarray(force_write_mask, dtype=bool)
+
     def body(index, carry):
-        value, wrote = carry
+        value, wrote, write_mask = carry
         target = targets[index]
         enabled = valid[index] & (kernel[index] > 0.0)
 
         def update(state):
-            field, any_write = state
+            field, any_write, mask = state
             row = field[target]
-            allowed = jnp.sum(row**2) < sphere_config.q_write_max
+            dynamic_allowed = jnp.sum(row**2) < sphere_config.q_write_max
+            allowed = jnp.where(
+                force_write_mask,
+                forced_write_mask[index],
+                dynamic_allowed,
+            )
             amplitude = allowed.astype(row.dtype) * kernel[index]
             next_row = (1.0 - amplitude) * row
             next_row = next_row.at[orientation].add(amplitude)
-            return field.at[target].set(next_row), any_write | allowed
+            return (
+                field.at[target].set(next_row),
+                any_write | allowed,
+                mask.at[index].set(allowed),
+            )
 
         return jax.lax.cond(enabled, update, lambda state: state, carry)
 
-    return jax.lax.fori_loop(0, targets.shape[0], body, (eta, jnp.asarray(False)))
+    return jax.lax.fori_loop(
+        0,
+        targets.shape[0],
+        body,
+        (
+            eta,
+            jnp.asarray(False),
+            jnp.zeros(targets.shape, dtype=bool),
+        ),
+    )
 
 
 def _advance_continuous_event(
@@ -57,6 +90,8 @@ def _advance_continuous_event(
     stencil,
     sphere_config,
     allowed_to_fire=True,
+    forced_write_mask=None,
+    force_write_mask=False,
 ):
     """Advance to one crossing and apply the shared hard event logic."""
     eta_event = integrate(
@@ -88,19 +123,36 @@ def _advance_continuous_event(
 
     def implant(state):
         eta_before, writes_before = state
-        eta_after, write_any = _implant_one(
-            eta_before, event_id, stencil, sphere_config
+        eta_after, write_any, write_mask = _implant_one(
+            eta_before,
+            event_id,
+            stencil,
+            sphere_config,
+            forced_write_mask=forced_write_mask,
+            force_write_mask=force_write_mask,
         )
-        return eta_after, writes_before.at[event_id].set(write_any)
+        return (
+            eta_after,
+            writes_before.at[event_id].set(write_any),
+            write_mask,
+        )
 
-    eta_after, written_after = jax.lax.cond(
-        fires, implant, lambda state: state, (eta_event, written)
+    eta_after, written_after, write_mask = jax.lax.cond(
+        fires,
+        implant,
+        lambda state: (
+            state[0],
+            state[1],
+            jnp.zeros(stencil.target_valid.shape[1:], dtype=bool),
+        ),
+        (eta_event, written),
     )
     event_diagnostics = (
         armed,
         prior_captured,
         q_nucleation_pass,
         fires,
+        write_mask,
     )
     return (
         eta_after,
@@ -235,8 +287,10 @@ def make_continuous_hard_forward(
     *,
     return_event_diagnostics=False,
     return_attempt_stream=False,
+    return_write_masks=False,
     replay_attempt_stream=False,
     neutralize_rejected_attempt_segmentation=False,
+    force_write_masks=False,
     legacy_rejected_attempt_segmentation=False,
     boundary_neutral_steps=(),
 ):
@@ -247,11 +301,15 @@ def make_continuous_hard_forward(
     stencil = build_compact_sphere_stencil(problem["config"], problem["bank"], problem["sphere_config"])
     if return_attempt_stream and not return_event_diagnostics:
         raise ValueError("attempt-stream output requires event diagnostics")
+    if return_write_masks and not return_event_diagnostics:
+        raise ValueError("write-mask output requires event diagnostics")
     boundary_neutral_steps = tuple(
         int(value) for value in boundary_neutral_steps
     )
     if neutralize_rejected_attempt_segmentation and not replay_attempt_stream:
         raise ValueError("rejected-attempt neutralization requires attempt replay")
+    if force_write_masks and not neutralize_rejected_attempt_segmentation:
+        raise ValueError("forced write masks require fixed-label attempt replay")
     if legacy_rejected_attempt_segmentation and replay_attempt_stream:
         raise ValueError("legacy segmentation is only defined for dynamic forward")
     if any(value <= 0 or value >= POC_N_STEPS for value in boundary_neutral_steps):
@@ -288,6 +346,8 @@ def make_continuous_hard_forward(
         replay_valid=None,
         replay_allowed_fired=None,
         replay_attempt_fired=None,
+        forced_write_masks=None,
+        forced_write_events=None,
     ):
         if replay_attempt_stream:
             if any(
@@ -326,6 +386,20 @@ def make_continuous_hard_forward(
                 )
                 if replay_attempt_fired.shape != (POC_N_STEPS, capacity):
                     raise ValueError("per-attempt fired labels have the wrong shape")
+            if force_write_masks:
+                if forced_write_masks is None or forced_write_events is None:
+                    raise ValueError("forced write-mask inputs are required")
+                forced_write_masks = jnp.asarray(
+                    forced_write_masks, dtype=bool
+                )
+                forced_write_events = jnp.asarray(
+                    forced_write_events, dtype=bool
+                )
+                expected_mask_shape = (accepted, stencil.num_offsets)
+                if forced_write_masks.shape != expected_mask_shape:
+                    raise ValueError("forced write masks have the wrong shape")
+                if forced_write_events.shape != (accepted,):
+                    raise ValueError("forced write event mask has the wrong shape")
         process = _locked_process(q - jnp.asarray(Q13, dtype=q.dtype))
         t0 = temperature(0, process)
         flat0 = jnp.reshape(t0, (-1,))
@@ -383,6 +457,13 @@ def make_continuous_hard_forward(
                     ),
                     "attempt_valid": jnp.zeros(
                         (POC_N_STEPS, capacity), dtype=bool
+                    ),
+                }
+            if return_write_masks:
+                diagnostics = {
+                    **diagnostics,
+                    "implantation_write_masks": jnp.zeros(
+                        (accepted, stencil.num_offsets), dtype=bool
                     ),
                 }
             if neutralize_rejected_attempt_segmentation:
@@ -663,8 +744,24 @@ def make_continuous_hard_forward(
                                 else True
                             )
                         ),
+                        (
+                            forced_write_masks[event_id]
+                            if force_write_masks
+                            else None
+                        ),
+                        (
+                            forced_write_events[event_id]
+                            if force_write_masks
+                            else False
+                        ),
                     )
-                    armed, prior_captured, qpass, fires = event_diagnostics
+                    (
+                        armed,
+                        prior_captured,
+                        qpass,
+                        fires,
+                        implantation_write_mask,
+                    ) = event_diagnostics
                     if neutralize_rejected_attempt_segmentation:
                         fired_label = replay_attempt_fired[step_id, slot]
                         eligible_without_label = (
@@ -814,6 +911,25 @@ def make_continuous_hard_forward(
                             ]
                             + fires.astype(jnp.int32),
                         }
+                        if return_write_masks:
+                            current_diagnostics = {
+                                **current_diagnostics,
+                                "implantation_write_masks": (
+                                    current_diagnostics[
+                                        "implantation_write_masks"
+                                    ]
+                                    .at[event_id]
+                                    .set(
+                                        jnp.where(
+                                            fires,
+                                            implantation_write_mask,
+                                            current_diagnostics[
+                                                "implantation_write_masks"
+                                            ][event_id],
+                                        )
+                                    )
+                                ),
+                            }
                         if neutralize_rejected_attempt_segmentation:
                             current_diagnostics = {
                                 **current_diagnostics,
@@ -1142,7 +1258,7 @@ def make_boundary_lifecycle_replay_forward(
                         sphere,
                         allowed_fired[event_id],
                     )
-                    _, _, _, fires = event_diagnostics
+                    _, _, _, fires, _ = event_diagnostics
                     diagnostics_after = current_diagnostics
                     diagnostics_after = {
                         **diagnostics_after,
