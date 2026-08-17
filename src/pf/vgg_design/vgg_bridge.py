@@ -162,36 +162,44 @@ def _per_slice_components(
     target_style_grams,
     target_content_features,
 ):
-    style_parts = []
-    for name in config.STYLE_LAYERS:
-        candidate_gram = _gram_matrices(torch, candidate[name])
-        style_parts.append(
-            torch.mean(
-                (
-                    candidate_gram
-                    - target_style_grams[name]
-                )
-                ** 2,
-                dim=(1, 2),
-            )
-        )
-    style = torch.stack(style_parts).mean(dim=0)
-
-    content_parts = []
-    for name in config.CONTENT_LAYERS:
-        content_parts.append(
-            torch.mean(
-                (
-                    candidate[name]
-                    - target_content_features[name]
-                )
-                ** 2,
-                dim=(1, 2, 3),
-            )
-        )
-    content = torch.stack(content_parts).mean(dim=0)
+    style_by_layer, content_by_layer = _per_slice_layer_components(
+        torch,
+        candidate,
+        target_style_grams,
+        target_content_features,
+    )
+    style = torch.stack(list(style_by_layer.values())).mean(dim=0)
+    content = torch.stack(list(content_by_layer.values())).mean(dim=0)
     total = config.STYLE_WEIGHT * style + config.CONTENT_WEIGHT * content
     return total, style, content
+
+
+def _per_slice_layer_components(
+    torch,
+    candidate,
+    target_style_grams,
+    target_content_features,
+):
+    """Return configured style/content distances before layer averaging."""
+    style = {
+        name: torch.mean(
+            (
+                _gram_matrices(torch, candidate[name])
+                - target_style_grams[name]
+            )
+            ** 2,
+            dim=(1, 2),
+        )
+        for name in config.STYLE_LAYERS
+    }
+    content = {
+        name: torch.mean(
+            (candidate[name] - target_content_features[name]) ** 2,
+            dim=(1, 2, 3),
+        )
+        for name in config.CONTENT_LAYERS
+    }
+    return style, content
 
 
 def _ensure_cache():
@@ -376,6 +384,115 @@ def components_np(boundaries):
     """Return aggregate and per-slice forward components without gradients."""
     result = _torch_components_and_grad(boundaries, need_grad=False)
     return {key: value for key, value in result.items() if key != "gradient"}
+
+
+def layer_components_np(boundaries, *, reference_boundaries=None):
+    """Return read-only configured per-layer distances on the host.
+
+    When ``reference_boundaries`` is omitted, distances use the configured
+    frozen target.  An explicit reference is processed by the same VGG model
+    and preprocessing without mutating the configured target or runtime cache.
+    """
+    settings = _require_settings()
+    cache = _ensure_cache()
+    torch = cache["torch"]
+    values = onp.asarray(boundaries, dtype=onp.float32)
+    if values.ndim != 3 or values.shape != settings["target"].shape:
+        raise ValueError(
+            f"candidate shape {values.shape} does not match target "
+            f"{settings['target'].shape}"
+        )
+    reference = None
+    if reference_boundaries is not None:
+        reference = onp.asarray(reference_boundaries, dtype=onp.float32)
+        if reference.shape != values.shape:
+            raise ValueError(
+                "explicit reference must have the same shape as candidate"
+            )
+
+    style_parts = {name: [] for name in config.STYLE_LAYERS}
+    content_parts = {name: [] for name in config.CONTENT_LAYERS}
+    with torch.no_grad():
+        for start in range(0, values.shape[0], settings["microbatch"]):
+            stop = min(start + settings["microbatch"], values.shape[0])
+            candidate_images = _prepare_images(
+                torch,
+                torch.as_tensor(
+                    onp.array(values[start:stop], copy=True),
+                    dtype=torch.float32,
+                    device=cache["device"],
+                ),
+                settings["input_shape"],
+                cache["device"],
+            )
+            candidate_features = _extract_features(
+                cache["model"], candidate_images
+            )
+            if reference is None:
+                target_style_grams = {
+                    name: target[start:stop]
+                    for name, target in cache[
+                        "target_style_grams"
+                    ].items()
+                }
+                target_content_features = {
+                    name: target[start:stop]
+                    for name, target in cache[
+                        "target_content_features"
+                    ].items()
+                }
+            else:
+                reference_images = _prepare_images(
+                    torch,
+                    torch.as_tensor(
+                        onp.array(reference[start:stop], copy=True),
+                        dtype=torch.float32,
+                        device=cache["device"],
+                    ),
+                    settings["input_shape"],
+                    cache["device"],
+                )
+                reference_features = _extract_features(
+                    cache["model"], reference_images
+                )
+                target_style_grams = {
+                    name: _gram_matrices(torch, reference_features[name])
+                    for name in config.STYLE_LAYERS
+                }
+                target_content_features = {
+                    name: reference_features[name]
+                    for name in config.CONTENT_LAYERS
+                }
+            style, content = _per_slice_layer_components(
+                torch,
+                candidate_features,
+                target_style_grams,
+                target_content_features,
+            )
+            for name, component in style.items():
+                style_parts[name].append(component.cpu().numpy())
+            for name, component in content.items():
+                content_parts[name].append(component.cpu().numpy())
+
+    return {
+        "style": {
+            name: onp.asarray(
+                onp.concatenate(parts).mean(), dtype=onp.float32
+            )
+            for name, parts in style_parts.items()
+        },
+        "content": {
+            name: onp.asarray(
+                onp.concatenate(parts).mean(), dtype=onp.float32
+            )
+            for name, parts in content_parts.items()
+        },
+        "reference": (
+            "explicit_boundaries"
+            if reference is not None
+            else "configured_target"
+        ),
+    }
 
 
 def loss_and_grad_np(boundaries):
