@@ -330,6 +330,38 @@ def roi_soft_boundary(eta_xz, fixed_roi, bounding_box, beta=BOUNDARY_BETA):
     return rendered[z_slice, x_slice]
 
 
+def roi_eta_boundary(eta_xz, fixed_roi, bounding_box):
+    """Render occupancy-weighted orientation disagreement without softmax."""
+    values = jnp.asarray(eta_xz)
+    epsilon = jnp.asarray(vgg_config.BOUNDARY_EPSILON, dtype=values.dtype)
+    raw_norms = jnp.linalg.norm(values, axis=-1, keepdims=True)
+    unit = values / jnp.maximum(raw_norms, epsilon)
+    occupancy = jnp.clip(raw_norms[..., 0] / epsilon, 0.0, 1.0)
+    roi = jnp.asarray(fixed_roi, dtype=values.dtype)
+    if values.shape[:2] != roi.shape:
+        raise ValueError("fixed_roi shape does not match eta_xz")
+
+    edge_x = occupancy[:, 1:] * occupancy[:, :-1] * jnp.clip(
+        1.0 - jnp.sum(unit[:, 1:, :] * unit[:, :-1, :], axis=-1),
+        0.0,
+        1.0,
+    )
+    edge_z = occupancy[1:, :] * occupancy[:-1, :] * jnp.clip(
+        1.0 - jnp.sum(unit[1:, :, :] * unit[:-1, :, :], axis=-1),
+        0.0,
+        1.0,
+    )
+    edge_x *= roi[:, 1:] * roi[:, :-1]
+    edge_z *= roi[1:, :] * roi[:-1, :]
+    rendered = boundary.render_boundary_edges(
+        edge_x,
+        edge_z,
+        renderer=boundary.EDGE_CENTERED_RENDERER,
+    )
+    z_slice, x_slice = edge_centered_crop_slices(bounding_box)
+    return rendered[z_slice, x_slice]
+
+
 def roi_hard_boundary(orientation_ids_xz, fixed_roi, bounding_box):
     """Hard argmax counterpart of :func:`roi_soft_boundary` for diagnostics."""
     ids = jnp.asarray(orientation_ids_xz)
