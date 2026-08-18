@@ -1247,6 +1247,7 @@ def make_continuous_hard_forward(
                     "final_eta_xz": eta_xz,
                     "final_q_xz": jnp.sum(eta_xz**2, axis=-1),
                     "maximum_temperature_xz": maximum_xz,
+                    "maximum_boundary_temperature": maximum_boundary,
                     "melt_mask_soft_xz": result["melt_mask_soft_xz"],
                     "melt_mask_hard_xz": (
                         maximum_xz >= LIQUIDUS_TEMPERATURE_K

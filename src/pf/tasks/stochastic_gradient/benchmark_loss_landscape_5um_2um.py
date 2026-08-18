@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from src.pf.vgg_design import vgg_bridge
 from src.pf.ss316l_design.grid_config import TRACK_LENGTH_MM
 from src.pf.ss316l_design.parameters import DT_S, NEPER_SEED
 from src.pf.ss316l_design.roi_vgg_design import (
@@ -47,6 +48,7 @@ THICK_POWER_W = 460.0
 THICK_VELOCITY_MM_PER_S = 1100.0
 N_ALPHA = 21
 TARGET_ZERO_ATOL = 1.0e-6
+EXPECTED_2UM_LEGACY_VGG = 0.0017991662176201628
 ORIENTATION_SEED = 0
 CSV_FIELDS = (
     "resolution_um",
@@ -209,18 +211,9 @@ def _wrap_target(frozen):
     }
 
 
-def _generate_2um_target(problem, q_target):
-    forward = make_process_forward(
-        problem,
-        use_remat=False,
-        n_steps=POC_N_STEPS,
-    )
-    compiled = jax.jit(forward).lower(q_target).compile()
-    result = compiled(q_target)
-    _block_tree(result)
-    frozen = target_from_forward_result(problem, result)
-    target = _wrap_target(frozen)
-    return target, {
+def _target_metadata(problem, target, *, source, **extra):
+    frozen = target["frozen"]
+    return {
         "target_power_W": THIN_POWER_W,
         "target_velocity_mm_per_s": THIN_VELOCITY_MM_PER_S,
         "n_steps": POC_N_STEPS,
@@ -229,7 +222,168 @@ def _generate_2um_target(problem, q_target):
         "roi_bounding_box": list(target["roi_bounding_box"]),
         "boundary_shape": list(frozen["boundary_soft_roi"].shape),
         "melt_shape": list(frozen["melt_mask_soft_xz"].shape),
+        "source": source,
+        **extra,
     }
+
+
+def _generate_2um_legacy_target(problem, q_target):
+    forward = make_process_forward(
+        problem,
+        use_remat=False,
+        n_steps=POC_N_STEPS,
+    )
+    compiled = jax.jit(forward).lower(q_target).compile()
+    result_device = compiled(q_target)
+    _block_tree(result_device)
+    result = jax.device_get(result_device)
+    frozen = target_from_forward_result(problem, result)
+    target = _wrap_target(frozen)
+    return target, result, _target_metadata(
+        problem, target, source="make_process_forward"
+    )
+
+
+def _endpoint_capacity(problem, q_target):
+    preflight = jax.jit(make_crossing_preflight(problem)).lower(
+        q_target
+    ).compile()
+    observed = preflight(q_target)
+    observed.block_until_ready()
+    observed = int(np.asarray(observed))
+    return _capacity(observed), observed
+
+
+def _run_production_diagnostic(problem, target, scales, capacity, q_target):
+    configure_vgg_target(target["frozen"]["boundary_soft_roi"], device="cpu")
+    forward = make_continuous_hard_forward(
+        problem,
+        target,
+        scales,
+        capacity,
+        return_loss_components=True,
+        return_event_diagnostics=True,
+        return_final_fields=True,
+    )
+    compiled = jax.jit(forward).lower(q_target).compile()
+    value = compiled(q_target)
+    _block_tree(value)
+    return value
+
+
+def _production_record(value, scales, point):
+    loss, aux = jax.device_get(value)
+    (
+        process,
+        fired,
+        written,
+        capacity_overflow,
+        max_crossings,
+        invalid_times,
+        ordering_errors,
+        components,
+        diagnostics,
+    ) = aux
+    process = np.asarray(process, dtype=np.float64)
+    fired = np.asarray(fired, dtype=bool)
+    written = np.asarray(written, dtype=bool)
+    components = jax.tree.map(lambda leaf: float(np.asarray(leaf)), components)
+    forward_result = {
+        "eta_xz": np.asarray(diagnostics["final_eta_xz"]),
+        "q_xz": np.asarray(diagnostics["final_q_xz"]),
+        "orientation_ids_xz": np.argmax(
+            np.asarray(diagnostics["final_eta_xz"]), axis=-1
+        ).astype(np.int16),
+        "maximum_temperature_xz": np.asarray(
+            diagnostics["maximum_temperature_xz"]
+        ),
+        "maximum_boundary_temperature": np.asarray(
+            diagnostics["maximum_boundary_temperature"]
+        ),
+        "melt_mask_soft_xz": np.asarray(diagnostics["melt_mask_soft_xz"]),
+        "melt_mask_hard_xz": np.asarray(
+            diagnostics["melt_mask_hard_xz"], dtype=bool
+        ),
+        "overflow_loss": np.asarray(
+            components["overflow_loss"], dtype=np.float32
+        ),
+    }
+    raw_vgg = components["vgg_loss"] * scales["vgg"]
+    raw_melt = components["melt_loss"] * scales["mask"]
+    valid = bool(
+        np.all(np.isfinite((float(loss), raw_vgg, raw_melt)))
+        and np.allclose(
+            process,
+            (point["P"], point["V"]),
+            rtol=1.0e-6,
+            atol=1.0e-6,
+        )
+        and int(np.asarray(capacity_overflow)) == 0
+        and int(np.asarray(invalid_times)) == 0
+        and int(np.asarray(ordering_errors)) == 0
+        and np.array_equal(fired, written)
+    )
+    if not valid:
+        raise RuntimeError("invalid 2 um Thin production diagnostic")
+    return {
+        "process": process,
+        "loss": float(np.asarray(loss)),
+        "components": {
+            "vgg_raw": raw_vgg,
+            "melt_raw": raw_melt,
+            "vgg_normalized": components["vgg_loss"],
+            "melt_normalized": components["melt_loss"],
+            "overflow_loss": components["overflow_loss"],
+            "overflow_weighted_contribution": components[
+                "overflow_weighted_contribution"
+            ],
+        },
+        "events": {
+            "fired": int(np.count_nonzero(fired)),
+            "written": int(np.count_nonzero(written)),
+            "fired_ids_equal_written_ids": bool(np.array_equal(fired, written)),
+            "max_crossings": int(np.asarray(max_crossings)),
+            "capacity_overflow": int(np.asarray(capacity_overflow)),
+            "invalid_times": int(np.asarray(invalid_times)),
+            "ordering_errors": int(np.asarray(ordering_errors)),
+        },
+        "forward_result": forward_result,
+        "rendered_boundary": np.asarray(diagnostics["boundary_soft_roi"]),
+    }
+
+
+def _freeze_production_target(problem, record, *, capacity, observed_crossings):
+    frozen = target_from_forward_result(problem, record["forward_result"])
+    target = _wrap_target(frozen)
+    metadata = _target_metadata(
+        problem,
+        target,
+        source="continuous_production_hard_forward",
+        capacity=int(capacity),
+        observed_crossings=int(observed_crossings),
+        fired=int(record["events"]["fired"]),
+        written=int(record["events"]["written"]),
+    )
+    return target, metadata
+
+
+def _generate_2um_target(problem, q_target, scales):
+    bootstrap_target, _, _ = _generate_2um_legacy_target(problem, q_target)
+    capacity, observed = _endpoint_capacity(problem, q_target)
+    production_value = _run_production_diagnostic(
+        problem, bootstrap_target, scales, capacity, q_target
+    )
+    production_record = _production_record(
+        production_value,
+        scales,
+        {"P": THIN_POWER_W, "V": THIN_VELOCITY_MM_PER_S},
+    )
+    return _freeze_production_target(
+        problem,
+        production_record,
+        capacity=capacity,
+        observed_crossings=observed,
+    )
 
 
 def _parse_forward(resolution_um, point, value, scales):
@@ -384,7 +538,308 @@ def _plot(rows, output, loss_name, ylabel):
     plt.close(figure)
 
 
+def _array_comparison(reference, candidate):
+    reference = np.asarray(reference)
+    candidate = np.asarray(candidate)
+    result = {
+        "reference_shape": list(reference.shape),
+        "candidate_shape": list(candidate.shape),
+        "reference_dtype": str(reference.dtype),
+        "candidate_dtype": str(candidate.dtype),
+        "exact": bool(np.array_equal(reference, candidate)),
+    }
+    if reference.shape != candidate.shape:
+        return {
+            **result,
+            "max_absolute_difference": None,
+            "mean_absolute_difference": None,
+        }
+    difference = np.abs(
+        reference.astype(np.float64) - candidate.astype(np.float64)
+    )
+    return {
+        **result,
+        "max_absolute_difference": float(np.max(difference, initial=0.0)),
+        "mean_absolute_difference": float(np.mean(difference)),
+    }
+
+
+def _vgg_preprocessing_comparison(target_boundary, candidate_boundary):
+    settings = vgg_bridge._require_settings()
+    cache = vgg_bridge._ensure_cache()
+    torch = cache["torch"]
+    with torch.no_grad():
+        target_images = vgg_bridge._prepare_images(
+            torch,
+            torch.as_tensor(
+                np.asarray(target_boundary, dtype=np.float32)[None, ...],
+                dtype=torch.float32,
+                device=cache["device"],
+            ),
+            settings["input_shape"],
+            cache["device"],
+        )
+        candidate_images = vgg_bridge._prepare_images(
+            torch,
+            torch.as_tensor(
+                np.asarray(candidate_boundary, dtype=np.float32)[None, ...],
+                dtype=torch.float32,
+                device=cache["device"],
+            ),
+            settings["input_shape"],
+            cache["device"],
+        )
+        target_features = vgg_bridge._extract_features(
+            cache["model"], target_images
+        )
+        candidate_features = vgg_bridge._extract_features(
+            cache["model"], candidate_images
+        )
+    return {
+        "input_tensor": _array_comparison(
+            target_images.detach().cpu().numpy(),
+            candidate_images.detach().cpu().numpy(),
+        ),
+        "features": {
+            name: _array_comparison(
+                target_features[name].detach().cpu().numpy(),
+                candidate_features[name].detach().cpu().numpy(),
+            )
+            for name in target_features
+        },
+    }
+
+
+def _layer_diagnostics(
+    legacy_result, legacy_target, production_record, aligned_target
+):
+    layers = {
+        "final_morphology": _array_comparison(
+            legacy_result["eta_xz"],
+            production_record["forward_result"]["eta_xz"],
+        )
+    }
+    if not layers["final_morphology"]["exact"]:
+        return {
+            "first_difference": "final_morphology",
+            "layers": layers,
+            "downstream_comparison": "skipped_after_first_difference",
+        }
+
+    layers["soft_melt_mask"] = _array_comparison(
+        legacy_target["frozen"]["melt_mask_soft_xz"],
+        production_record["forward_result"]["melt_mask_soft_xz"],
+    )
+    layers["hard_melt_mask"] = _array_comparison(
+        legacy_target["frozen"]["melt_mask_hard_xz"],
+        production_record["forward_result"]["melt_mask_hard_xz"],
+    )
+    if not all(
+        layers[name]["exact"] for name in ("soft_melt_mask", "hard_melt_mask")
+    ):
+        return {"first_difference": "melt_mask", "layers": layers}
+
+    layers["roi_mask"] = _array_comparison(
+        legacy_target["roi_mask_xz"], aligned_target["roi_mask_xz"]
+    )
+    layers["roi_bounding_box"] = {
+        "reference": list(legacy_target["roi_bounding_box"]),
+        "candidate": list(aligned_target["roi_bounding_box"]),
+        "exact": bool(
+            legacy_target["roi_bounding_box"]
+            == aligned_target["roi_bounding_box"]
+        ),
+    }
+    if not (
+        layers["roi_mask"]["exact"]
+        and layers["roi_bounding_box"]["exact"]
+    ):
+        return {"first_difference": "roi", "layers": layers}
+
+    layers["rendered_boundary"] = _array_comparison(
+        legacy_target["frozen"]["boundary_soft_roi"],
+        production_record["rendered_boundary"],
+    )
+    if not layers["rendered_boundary"]["exact"]:
+        return {"first_difference": "rendered_boundary", "layers": layers}
+
+    layers["vgg"] = _vgg_preprocessing_comparison(
+        legacy_target["frozen"]["boundary_soft_roi"],
+        production_record["rendered_boundary"],
+    )
+    if not layers["vgg"]["input_tensor"]["exact"]:
+        first = "vgg_input_tensor"
+    elif not all(value["exact"] for value in layers["vgg"]["features"].values()):
+        first = "vgg_features"
+    else:
+        first = None
+    return {"first_difference": first, "layers": layers}
+
+
+def _run_2um_thin_check(arguments):
+    output = Path(arguments.output_dir).resolve()
+    reports = output / "reports"
+    logs = output / "logs"
+    if reports.exists() and any(reports.iterdir()):
+        raise FileExistsError(f"output directory is not empty: {reports}")
+    reports.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    summary_path = reports / "target_alignment_summary.json"
+
+    normalization = _load_json(arguments.normalization)
+    scales = {
+        "vgg": float(normalization["vgg"]),
+        "mask": float(normalization["mask"]),
+    }
+    point = _path_points()[0]
+    q_target = jnp.asarray(point["q"], dtype=jnp.float32)
+    problem = build_x_problem(520)
+    summary = {
+        "scope": "2um_thin_target_production_alignment",
+        "status": "running",
+        "stage": "legacy_target_preparation",
+        "run_exit_code": None,
+        "point": {key: point[key] for key in ("alpha", "P", "V")},
+        "contract": _case_contract(problem, 2.0),
+        "normalization": scales,
+        "gpu": _gpu_info(arguments.physical_gpu),
+    }
+    _write_json(summary_path, summary)
+
+    print(json.dumps({"event": "stage", "stage": summary["stage"]}), flush=True)
+    legacy_target, legacy_result, legacy_metadata = _generate_2um_legacy_target(
+        problem, q_target
+    )
+    capacity, observed = _endpoint_capacity(problem, q_target)
+    summary["legacy_target"] = legacy_metadata
+    summary["preflight"] = {
+        "capacity": capacity,
+        "observed_crossings": observed,
+    }
+    summary["stage"] = "legacy_target_production_reproduction"
+    _write_json(summary_path, summary)
+    print(json.dumps({"event": "stage", "stage": summary["stage"]}), flush=True)
+    legacy_value = _run_production_diagnostic(
+        problem, legacy_target, scales, capacity, q_target
+    )
+    legacy_record = _production_record(legacy_value, scales, point)
+    reproduced = bool(
+        np.isclose(
+            legacy_record["components"]["vgg_raw"],
+            EXPECTED_2UM_LEGACY_VGG,
+            rtol=1.0e-6,
+            atol=1.0e-6,
+        )
+        and np.isclose(
+            legacy_record["components"]["melt_raw"],
+            0.0,
+            rtol=0.0,
+            atol=TARGET_ZERO_ATOL,
+        )
+    )
+    summary["legacy_reproduction"] = {
+        "expected_vgg_raw": EXPECTED_2UM_LEGACY_VGG,
+        "expected_melt_raw": 0.0,
+        "rtol": 1.0e-6,
+        "atol": 1.0e-6,
+        "reproduced": reproduced,
+        "loss": legacy_record["loss"],
+        "components": legacy_record["components"],
+        "events": legacy_record["events"],
+    }
+    _write_json(summary_path, summary)
+    if not reproduced:
+        summary.update(
+            {
+                "status": "failed",
+                "stage": "legacy_reproduction",
+                "run_exit_code": 1,
+            }
+        )
+        _write_json(summary_path, summary)
+        raise RuntimeError(
+            "the original 2 um Thin endpoint mismatch did not reproduce"
+        )
+
+    aligned_target, aligned_metadata = _freeze_production_target(
+        problem,
+        legacy_record,
+        capacity=capacity,
+        observed_crossings=observed,
+    )
+    summary["alignment_diagnosis"] = _layer_diagnostics(
+        legacy_result, legacy_target, legacy_record, aligned_target
+    )
+    summary["aligned_target"] = aligned_metadata
+    summary["stage"] = "aligned_target_gate"
+    _write_json(summary_path, summary)
+    print(json.dumps({"event": "stage", "stage": summary["stage"]}), flush=True)
+    aligned_value = _run_production_diagnostic(
+        problem, aligned_target, scales, capacity, q_target
+    )
+    aligned_record = _production_record(aligned_value, scales, point)
+    repeat_comparison = _array_comparison(
+        legacy_record["forward_result"]["eta_xz"],
+        aligned_record["forward_result"]["eta_xz"],
+    )
+    gate_passed = bool(
+        aligned_record["components"]["vgg_raw"] <= TARGET_ZERO_ATOL
+        and aligned_record["components"]["melt_raw"] <= TARGET_ZERO_ATOL
+        and aligned_record["events"]["fired_ids_equal_written_ids"]
+        and aligned_record["events"]["capacity_overflow"] == 0
+        and aligned_record["events"]["invalid_times"] == 0
+        and aligned_record["events"]["ordering_errors"] == 0
+        and np.all(
+            np.isfinite(
+                [aligned_record["loss"], *aligned_record["components"].values()]
+            )
+        )
+    )
+    summary["aligned_gate"] = {
+        "atol": TARGET_ZERO_ATOL,
+        "passed": gate_passed,
+        "loss": aligned_record["loss"],
+        "components": aligned_record["components"],
+        "events": aligned_record["events"],
+        "production_repeat_final_morphology": repeat_comparison,
+    }
+    if not gate_passed:
+        summary.update(
+            {
+                "status": "failed",
+                "stage": "aligned_target_gate",
+                "run_exit_code": 1,
+            }
+        )
+        _write_json(summary_path, summary)
+        raise RuntimeError("aligned 2 um Thin endpoint failed the 1e-6 gate")
+
+    summary.update(
+        {
+            "status": "complete",
+            "stage": "complete",
+            "run_exit_code": 0,
+            "output": str(summary_path),
+        }
+    )
+    _write_json(summary_path, summary)
+    print(json.dumps({"event": "complete", "summary": summary}), flush=True)
+
+
 def run(arguments):
+    if arguments.check_2um_thin_only:
+        _run_2um_thin_check(arguments)
+        return
+    required = {
+        "tesr_5um": arguments.tesr_5um,
+        "target_5um": arguments.target_5um,
+        "target_report_5um": arguments.target_report_5um,
+    }
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise ValueError(
+            "full landscape mode requires: " + ", ".join(sorted(missing))
+        )
     output = Path(arguments.output_dir).resolve()
     reports = output / "reports"
     figures = output / "figures"
@@ -459,6 +914,7 @@ def run(arguments):
     target_2um, target_2um_metadata = _generate_2um_target(
         problem_2um,
         jnp.asarray(points[0]["q"], dtype=jnp.float32),
+        scales,
     )
     summary["target_2um"] = target_2um_metadata
     _write_json(summary_path, summary)
@@ -597,12 +1053,13 @@ def run(arguments):
 
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tesr-5um", type=Path, required=True)
-    parser.add_argument("--target-5um", type=Path, required=True)
-    parser.add_argument("--target-report-5um", type=Path, required=True)
+    parser.add_argument("--tesr-5um", type=Path)
+    parser.add_argument("--target-5um", type=Path)
+    parser.add_argument("--target-report-5um", type=Path)
     parser.add_argument("--normalization", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--physical-gpu", type=int, default=1)
+    parser.add_argument("--check-2um-thin-only", action="store_true")
     return parser
 
 
