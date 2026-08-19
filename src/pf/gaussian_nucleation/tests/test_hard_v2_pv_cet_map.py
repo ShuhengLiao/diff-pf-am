@@ -3,6 +3,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from src.pf.calibration import boundary as boundary_ops
+from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_2um import (
+    EXPECTED_BANK_SHA256,
+    build_2um_problem,
+)
 from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
     endpoint_eligible,
     hard_orientation_boundary,
@@ -51,3 +55,17 @@ def test_through_thickness_case_cannot_be_endpoint():
     assert not endpoint_eligible({**valid, "through_thickness": True})
     assert not endpoint_eligible({**valid, "software_valid": False})
     assert not endpoint_eligible({**valid, "melted_cell_count": 0})
+
+
+def test_2um_problem_uses_native_grid_and_frozen_8_over_4_K_threshold():
+    problem = build_2um_problem()
+    assert tuple(problem["shape_zyx"]) == (50, 100, 260)
+    np.testing.assert_allclose(
+        tuple(1000.0 * float(value) for value in problem["config"].spacing),
+        (2.0, 2.0, 2.0),
+    )
+    assert problem["xz_index"] == 50
+    assert int(problem["bank"].accepted_count) == 4155
+    assert problem["bank_sha256"] == EXPECTED_BANK_SHA256
+    assert float(problem["parameters"].mean_undercooling_K) == 8.0
+    assert float(problem["parameters"].std_undercooling_K) == 4.0

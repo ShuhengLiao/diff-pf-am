@@ -574,11 +574,11 @@ def _rank_endpoints(rows):
     return columnar, cet, most_equiaxed, mixed_representative
 
 
-def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
+def run_problem(output_dir, problem, n_steps, *, task):
+    """Run the fixed 8/4 K P-v map for one resolution-specific problem."""
     output_dir, reports_dir, figures_dir, cases_dir = _prepare_output(output_dir)
     _configure_style()
     started = time.perf_counter()
-    problem = build_poc_problem(tesr_path)
     stencil = build_compact_sphere_stencil(
         problem["config"], problem["bank"], problem["sphere_config"]
     )
@@ -686,10 +686,15 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
     software_valid = all(row["software_valid"] for row in rows)
     columnar, cet, most_equiaxed, mixed = _rank_endpoints(rows)
     quantitative_pass = bool(software_valid and cet is not None)
+    spacing_xyz_um = [
+        1000.0 * float(value) for value in problem["config"].spacing
+    ]
     summary = {
-        "task": "Stage V2-1B fixed-nucleation P-v CET capability map",
+        "task": str(task),
         "complete": True,
         "n_steps": int(n_steps),
+        "grid_shape_zyx": [int(value) for value in problem["shape_zyx"]],
+        "spacing_xyz_um": spacing_xyz_um,
         "fixed_nucleation": {
             "mean_undercooling_K": MEAN_UNDERCOOLING_K,
             "std_undercooling_K": STD_UNDERCOOLING_K,
@@ -735,6 +740,16 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
     _write_json(reports_dir / "pv_cet_summary.json", summary)
     print(json.dumps(_json_safe(summary), indent=2), flush=True)
     return summary
+
+
+def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
+    problem = build_poc_problem(tesr_path)
+    return run_problem(
+        output_dir,
+        problem,
+        n_steps,
+        task="Stage V2-1B fixed-nucleation 5 um P-v CET capability map",
+    )
 
 
 def _parse_args():
