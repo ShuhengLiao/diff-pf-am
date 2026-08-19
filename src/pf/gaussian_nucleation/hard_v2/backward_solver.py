@@ -1,0 +1,407 @@
+"""Guarded continuous hard-V2 forward for the Stage-2 backward probe."""
+
+from math import prod
+
+import jax
+import jax.numpy as jnp
+
+from src.pf.gaussian_nucleation.compact_sphere.integrator import (
+    make_fractional_subcycled_ac_integrator,
+)
+from src.pf.gaussian_nucleation.compact_sphere.stencil import (
+    build_compact_sphere_stencil,
+)
+from src.pf.gaussian_nucleation.compact_sphere.threshold import (
+    truncated_gaussian_undercooling,
+)
+from src.pf.gaussian_nucleation.hard_v2.backward import (
+    LOCAL_FD_EPS,
+    embed_hypothetical_event,
+    hard_fire_local_fd_amplitude,
+    hard_fire_st_amplitude,
+)
+from src.pf.gaussian_nucleation.hard_v2.event import (
+    exact_crossing,
+    exact_crossing_fraction,
+    full_support_q,
+    implant_nucleus,
+    should_resolve_raw,
+)
+from src.pf.gaussian_nucleation.hard_v2.state import (
+    HardNucleationState,
+    initialize_hard_state,
+)
+
+
+def _rematerialized_scan(step, initial, n_steps, chunk_steps):
+    """Run the existing two-level nested checkpoint layout."""
+    total_steps = int(n_steps)
+    chunk_size = int(chunk_steps)
+    if total_steps <= 0 or chunk_size <= 0:
+        raise ValueError("n_steps and remat chunk size must be positive")
+    covered_steps = (total_steps // chunk_size) * chunk_size
+
+    def one(carry, step_id):
+        return step(carry, step_id), None
+
+    one = jax.checkpoint(one, prevent_cse=True)
+
+    @jax.checkpoint
+    def chunk(carry, first_step):
+        return jax.lax.scan(
+            one,
+            carry,
+            first_step + jnp.arange(chunk_size, dtype=jnp.int32),
+        )
+
+    result = initial
+    if covered_steps:
+        result, _ = jax.lax.scan(
+            chunk,
+            result,
+            jnp.arange(0, covered_steps, chunk_size, dtype=jnp.int32),
+        )
+    if covered_steps < total_steps:
+        result, _ = jax.lax.scan(
+            one,
+            result,
+            jnp.arange(covered_steps, total_steps, dtype=jnp.int32),
+        )
+    return result
+
+
+def _guard_tau_anchor(g0_K, g1_K):
+    denominator = g1_K - g0_K
+    safe_denominator = jnp.where(
+        jnp.abs(denominator) > jnp.asarray(1.0e-12, dtype=denominator.dtype),
+        denominator,
+        jnp.asarray(1.0, dtype=denominator.dtype),
+    )
+    return jax.lax.stop_gradient(
+        jnp.clip(-g0_K / safe_denominator, 0.0, 1.0)
+    )
+
+
+def make_hard_v2_backward_forward(
+    problem,
+    *,
+    n_steps,
+    capacity,
+    backward_kind,
+    q_occ_max=0.1,
+    remat_chunk_steps=236,
+):
+    """Build the exact hard primal with ST or local-FD fire sensitivity.
+
+    Exact event time remains on the ordinary AD path. Only the scalar fire
+    amplitude changes backward rule between the two variants.
+    """
+    shape = tuple(int(value) for value in problem["shape_zyx"])
+    initial_eta = jnp.asarray(problem["initial_eta"])
+    if int(prod(shape)) != int(initial_eta.shape[0]):
+        raise ValueError("problem shape does not match initial_eta")
+    n_steps = int(n_steps)
+    capacity = int(capacity)
+    accepted = int(problem["bank"].accepted_count)
+    if n_steps <= 0:
+        raise ValueError("n_steps must be positive")
+    if capacity <= 0 or capacity > accepted:
+        raise ValueError("capacity must lie in [1, accepted candidates]")
+    if backward_kind == "st":
+        fire_amplitude = hard_fire_st_amplitude
+    elif backward_kind == "local_fd":
+        fire_amplitude = lambda x, resolved, q_max: (
+            hard_fire_local_fd_amplitude(
+                x,
+                resolved,
+                q_max,
+                jnp.asarray(LOCAL_FD_EPS, dtype=x.dtype),
+            )
+        )
+    else:
+        raise ValueError("backward_kind must be 'st' or 'local_fd'")
+
+    stencil = build_compact_sphere_stencil(
+        problem["config"], problem["bank"], problem["sphere_config"]
+    )
+    integrate = make_fractional_subcycled_ac_integrator(
+        problem["config"], problem["sphere_config"]
+    )
+    temperature = problem["temperature_for_process"]
+    site_indices = stencil.site_linear_indices[:accepted]
+    event_ids = jnp.arange(accepted, dtype=jnp.int32)
+    liquidus = jnp.asarray(
+        problem["config"].nucleation.liquidus_temperature,
+        dtype=initial_eta.dtype,
+    )
+    melting = jnp.asarray(
+        problem["config"].material.melting_temperature,
+        dtype=initial_eta.dtype,
+    )
+    q_occ = jnp.asarray(q_occ_max, dtype=initial_eta.dtype)
+    ac_substeps = int(problem["sphere_config"].ac_substeps)
+    thermal_guard = jnp.asarray(1.0, dtype=initial_eta.dtype)
+
+    def forward(process, parameters):
+        critical = truncated_gaussian_undercooling(
+            stencil.threshold_uniform[:accepted],
+            parameters.mean_undercooling_K,
+            parameters.std_undercooling_K,
+        )
+        initial_temperature = jnp.asarray(
+            jnp.reshape(temperature(0, process), (-1,)),
+            dtype=initial_eta.dtype,
+        )
+        state = initialize_hard_state(
+            initial_temperature[site_indices], liquidus
+        )
+        carry = (
+            initial_eta,
+            initial_temperature,
+            state,
+            jnp.zeros((accepted,), dtype=bool),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+        )
+
+        def one_step(value, step_id):
+            (
+                eta,
+                temperature_previous,
+                hard_state,
+                blocked,
+                exact_opportunity_count,
+                guard_only_opportunity_count,
+                overflow_count,
+                invalid_time_count,
+                ordering_error_count,
+                maximum_opportunities,
+            ) = value
+            temperature_next = jnp.asarray(
+                jnp.reshape(temperature(step_id + 1, process), (-1,)),
+                dtype=initial_eta.dtype,
+            )
+            previous_site = temperature_previous[site_indices]
+            next_site = temperature_next[site_indices]
+            melt_peak = jnp.maximum(
+                hard_state.melt_peak_margin_K,
+                next_site - liquidus,
+            )
+            hard_state = HardNucleationState(
+                melt_peak_margin_K=melt_peak,
+                resolved=hard_state.resolved,
+                fired=hard_state.fired,
+            )
+            g0_K = melting - previous_site - critical
+            g1_K = melting - next_site - critical
+            crossing = exact_crossing(g0_K, g1_K)
+            near_crossing = (
+                (g0_K < thermal_guard)
+                & (g1_K >= -thermal_guard)
+                & ((g1_K - g0_K) > -2.0 * thermal_guard)
+            )
+            potential = (
+                (~hard_state.resolved)
+                & stencil.site_valid[:accepted]
+                & near_crossing
+                & (melt_peak >= -thermal_guard)
+            )
+            exact_opportunity = potential & crossing
+            guard_only_opportunity = potential & (~crossing)
+            count = jnp.sum(potential, dtype=jnp.int32)
+            exact_count = jnp.sum(exact_opportunity, dtype=jnp.int32)
+            guard_count = jnp.sum(guard_only_opportunity, dtype=jnp.int32)
+
+            safe_g1 = jnp.where(crossing, g1_K, g0_K + 1.0)
+            exact_tau = exact_crossing_fraction(g0_K, safe_g1)
+            guard_tau = jax.vmap(_guard_tau_anchor)(g0_K, g1_K)
+            tau_anchor = jnp.where(crossing, exact_tau, guard_tau)
+            sortable_tau = jnp.where(
+                potential,
+                tau_anchor,
+                jnp.asarray(2.0, dtype=initial_eta.dtype),
+            )
+            _, sorted_tau, sorted_ids = jax.lax.sort(
+                (
+                    (~potential).astype(jnp.int32),
+                    sortable_tau,
+                    event_ids,
+                ),
+                num_keys=3,
+                is_stable=True,
+            )
+            leading_tau = sorted_tau[:capacity]
+            leading_ids = sorted_ids[:capacity]
+            leading_valid = jnp.arange(capacity, dtype=jnp.int32) < count
+            invalid_time = leading_valid & (
+                (~jnp.isfinite(leading_tau))
+                | (leading_tau < 0.0)
+                | (leading_tau > 1.0)
+            )
+            pair_valid = leading_valid[1:] & leading_valid[:-1]
+            pair_out_of_order = pair_valid & (
+                (leading_tau[1:] < leading_tau[:-1])
+                | (
+                    (leading_tau[1:] == leading_tau[:-1])
+                    & (leading_ids[1:] < leading_ids[:-1])
+                )
+            )
+
+            def event_body(slot, event_value):
+                event_eta, fraction_start, event_state, event_blocked = event_value
+                event_id = leading_ids[slot]
+                tau = leading_tau[slot]
+
+                def process_event(current):
+                    current_eta, current_fraction, current_state, current_blocked = (
+                        current
+                    )
+                    substeps = jnp.asarray(ac_substeps, dtype=current_eta.dtype)
+                    base_fraction = jnp.floor(tau * substeps) / substeps
+                    base_fraction = jnp.clip(base_fraction, 0.0, 1.0)
+                    committed_fraction = jnp.maximum(
+                        current_fraction, base_fraction
+                    )
+                    committed_eta = integrate(
+                        current_eta,
+                        temperature_previous,
+                        temperature_next,
+                        parameters,
+                        current_fraction,
+                        committed_fraction,
+                    )
+                    probe_eta = integrate(
+                        committed_eta,
+                        temperature_previous,
+                        temperature_next,
+                        parameters,
+                        committed_fraction,
+                        tau,
+                    )
+                    q_support = full_support_q(probe_eta, event_id, stencil)
+                    prior_resolved = current_state.resolved[event_id]
+                    local_input = jnp.stack(
+                        (
+                            current_state.melt_peak_margin_K[event_id],
+                            g0_K[event_id],
+                            g1_K[event_id],
+                            q_support,
+                        )
+                    )
+                    amplitude = fire_amplitude(
+                        local_input, prior_resolved, q_occ
+                    )
+                    fire = amplitude > 0.5
+                    resolve = should_resolve_raw(
+                        current_state.melt_peak_margin_K[event_id],
+                        g0_K[event_id],
+                        g1_K[event_id],
+                        already_resolved=prior_resolved,
+                    )
+                    hypothetical_eta = implant_nucleus(
+                        probe_eta, event_id, stencil
+                    )
+                    next_eta, next_fraction = embed_hypothetical_event(
+                        committed_eta,
+                        hypothetical_eta,
+                        committed_fraction,
+                        tau,
+                        amplitude,
+                    )
+                    next_state = HardNucleationState(
+                        melt_peak_margin_K=current_state.melt_peak_margin_K,
+                        resolved=current_state.resolved.at[event_id].set(
+                            prior_resolved | resolve
+                        ),
+                        fired=current_state.fired.at[event_id].set(
+                            current_state.fired[event_id] | fire
+                        ),
+                    )
+                    next_blocked = current_blocked.at[event_id].set(
+                        current_blocked[event_id] | (resolve & (~fire))
+                    )
+                    return next_eta, next_fraction, next_state, next_blocked
+
+                return jax.lax.cond(
+                    leading_valid[slot],
+                    process_event,
+                    lambda current: current,
+                    event_value,
+                )
+
+            eta_events, last_fraction, state_events, blocked_events = (
+                jax.lax.fori_loop(
+                    0,
+                    capacity,
+                    event_body,
+                    (
+                        eta,
+                        jnp.asarray(0.0, dtype=initial_eta.dtype),
+                        hard_state,
+                        blocked,
+                    ),
+                )
+            )
+            eta_next = integrate(
+                eta_events,
+                temperature_previous,
+                temperature_next,
+                parameters,
+                last_fraction,
+                jnp.asarray(1.0, dtype=initial_eta.dtype),
+            )
+            return (
+                eta_next,
+                temperature_next,
+                state_events,
+                blocked_events,
+                exact_opportunity_count + exact_count,
+                guard_only_opportunity_count + guard_count,
+                overflow_count + (count > capacity).astype(jnp.int32),
+                invalid_time_count + jnp.sum(invalid_time, dtype=jnp.int32),
+                ordering_error_count
+                + jnp.any(pair_out_of_order).astype(jnp.int32),
+                jnp.maximum(maximum_opportunities, count),
+            )
+
+        final = _rematerialized_scan(
+            one_step,
+            carry,
+            n_steps,
+            remat_chunk_steps,
+        )
+        (
+            final_eta,
+            final_temperature,
+            final_state,
+            blocked,
+            exact_opportunity_count,
+            guard_only_opportunity_count,
+            overflow_count,
+            invalid_time_count,
+            ordering_error_count,
+            maximum_opportunities,
+        ) = final
+        return {
+            "eta": final_eta,
+            "temperature": final_temperature,
+            "state": final_state,
+            "blocked": blocked,
+            "exact_opportunity_count": exact_opportunity_count,
+            "guard_only_opportunity_count": guard_only_opportunity_count,
+            "overflow_count": overflow_count,
+            "invalid_time_count": invalid_time_count,
+            "ordering_error_count": ordering_error_count,
+            "maximum_opportunities": maximum_opportunities,
+            "finite": (
+                jnp.all(jnp.isfinite(final_eta))
+                & jnp.all(jnp.isfinite(final_temperature))
+                & jnp.all(jnp.isfinite(final_state.melt_peak_margin_K))
+            ),
+        }
+
+    return forward
