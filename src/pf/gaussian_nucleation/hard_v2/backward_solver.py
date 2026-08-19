@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from src.pf.gaussian_nucleation.compact_sphere.integrator import (
+    make_fractional_subcycled_ac_custom_vjp_integrator,
     make_fractional_subcycled_ac_integrator,
 )
 from src.pf.gaussian_nucleation.compact_sphere.stencil import (
@@ -91,6 +92,8 @@ def make_hard_v2_backward_forward(
     backward_kind,
     q_occ_max=0.1,
     remat_chunk_steps=236,
+    pf_integrator="baseline",
+    fixed_pf_parameters=None,
 ):
     """Build the exact hard primal with the selected fire sensitivity.
 
@@ -108,6 +111,10 @@ def make_hard_v2_backward_forward(
         raise ValueError("n_steps must be positive")
     if capacity <= 0 or capacity > accepted:
         raise ValueError("capacity must lie in [1, accepted candidates]")
+    if pf_integrator not in ("baseline", "custom_vjp"):
+        raise ValueError("pf_integrator must be 'baseline' or 'custom_vjp'")
+    if pf_integrator == "custom_vjp" and fixed_pf_parameters is None:
+        raise ValueError("custom_vjp requires fixed_pf_parameters")
     if backward_kind == "st":
         fire_amplitude = hard_fire_st_amplitude
     elif backward_kind == "local_fd":
@@ -129,8 +136,16 @@ def make_hard_v2_backward_forward(
     stencil = build_compact_sphere_stencil(
         problem["config"], problem["bank"], problem["sphere_config"]
     )
-    integrate = make_fractional_subcycled_ac_integrator(
-        problem["config"], problem["sphere_config"]
+    integrate = (
+        make_fractional_subcycled_ac_integrator(
+            problem["config"], problem["sphere_config"]
+        )
+        if pf_integrator == "baseline"
+        else make_fractional_subcycled_ac_custom_vjp_integrator(
+            problem["config"],
+            problem["sphere_config"],
+            fixed_pf_parameters,
+        )
     )
     temperature = problem["temperature_for_process"]
     site_indices = stencil.site_linear_indices[:accepted]
