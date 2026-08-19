@@ -32,7 +32,6 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
     CENTER_PROCESS,
     HARD_CAPACITY,
     MEAN_UNDERCOOLING_K,
-    OPPORTUNITY_CAPACITY,
     POC_N_STEPS,
     Q_OCC_MAX,
     SOLID_PHI_MIN,
@@ -59,6 +58,7 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
 
 
 N_UPDATES = 50
+ADAM_OPPORTUNITY_CAPACITY = 16
 LEARNING_RATE = 0.00625
 BETA1 = 0.9
 BETA2 = 0.999
@@ -88,6 +88,7 @@ CSV_FIELDS = (
     "gradient_norm",
     "fired_count",
     "blocked_count",
+    "maximum_opportunities",
     "distance_to_target",
     "best_so_far_loss",
     "best_so_far_update",
@@ -124,6 +125,11 @@ def _updated_best(best, record, update):
         "loss": loss,
         "fired_count": int(record["fired_count"]),
         "blocked_count": int(record["blocked_count"]),
+        "maximum_opportunities": (
+            ""
+            if record["maximum_opportunities"] is None
+            else int(record["maximum_opportunities"])
+        ),
         "distance_to_target": float(record["distance_to_target"]),
     }
     return refreshed, True
@@ -145,6 +151,11 @@ def _history_row(update, record, best, gradient, gradient_seconds):
         ),
         "fired_count": int(record["fired_count"]),
         "blocked_count": int(record["blocked_count"]),
+        "maximum_opportunities": (
+            ""
+            if record["maximum_opportunities"] is None
+            else int(record["maximum_opportunities"])
+        ),
         "distance_to_target": float(record["distance_to_target"]),
         "best_so_far_loss": float(best["loss"]),
         "best_so_far_update": int(best["update"]),
@@ -167,6 +178,17 @@ def _last_ten_trajectory(rows):
     ]
 
 
+def _maximum_observed_opportunities(rows):
+    values = [
+        int(row["maximum_opportunities"])
+        for row in rows
+        if row["maximum_opportunities"] != ""
+    ]
+    if not values:
+        raise RuntimeError("history contains no opportunity observations")
+    return max(values)
+
+
 def _validate_complete_history(rows):
     if len(rows) != N_UPDATES + 1:
         raise RuntimeError(
@@ -177,6 +199,8 @@ def _validate_complete_history(rows):
     gradient_rows = rows[:-1]
     if any(row["gradient_runtime_seconds"] == "" for row in gradient_rows):
         raise RuntimeError("updates 0..49 must contain gradient runtimes")
+    if any(row["maximum_opportunities"] == "" for row in gradient_rows):
+        raise RuntimeError("updates 0..49 must contain opportunity counts")
     final = rows[-1]
     final_empty = (
         final["gradient_qP"] == ""
@@ -256,6 +280,16 @@ def _gradient_record(q, compiled_value, elapsed):
         "fired_count": int(np.count_nonzero(auxiliary["fired"])),
         "blocked_count": int(np.count_nonzero(auxiliary["blocked"])),
         "resolved_count": int(np.count_nonzero(auxiliary["resolved"])),
+        "maximum_opportunities": int(
+            np.asarray(auxiliary["maximum_opportunities"])
+        ),
+        "overflow_count": int(np.asarray(auxiliary["overflow_count"])),
+        "invalid_time_count": int(
+            np.asarray(auxiliary["invalid_time_count"])
+        ),
+        "ordering_error_count": int(
+            np.asarray(auxiliary["ordering_error_count"])
+        ),
         "distance_to_target": _distance_to_target(q_host),
         "gradient_runtime_seconds": float(elapsed),
         "software_valid": _backward_result_valid(auxiliary),
@@ -276,6 +310,7 @@ def _hard_record(q, result, loss):
         "fired_count": counts["fired_count"],
         "blocked_count": counts["blocked_count"],
         "resolved_count": counts["resolved_count"],
+        "maximum_opportunities": None,
         "distance_to_target": _distance_to_target(q_host),
         "software_valid": _hard_result_valid(result),
     }
@@ -375,7 +410,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
     time_forward = make_hard_v2_backward_forward(
         problem,
         n_steps=n_steps,
-        capacity=OPPORTUNITY_CAPACITY,
+        capacity=ADAM_OPPORTUNITY_CAPACITY,
         backward_kind="time_only",
         q_occ_max=Q_OCC_MAX,
         remat_chunk_steps=REMAT_CHUNK_STEPS,
@@ -392,6 +427,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
             "resolved": result["state"].resolved,
             "fired": result["state"].fired,
             "blocked": result["blocked"],
+            "maximum_opportunities": result["maximum_opportunities"],
             "finite": result["finite"],
             "overflow_count": result["overflow_count"],
             "invalid_time_count": result["invalid_time_count"],
@@ -464,11 +500,16 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
         _write_history(history_path, history)
         print(json.dumps({"event": "state", **history[-1]}), flush=True)
         if not valid:
-            stop_reason = (
-                "initial-baseline-mismatch"
-                if formal_configuration and update == 0
-                else "nonfinite-or-invalid-gradient-state"
-            )
+            if record["overflow_count"] > 0:
+                stop_reason = "opportunity-capacity-overflow"
+            elif record["invalid_time_count"] > 0:
+                stop_reason = "invalid-event-time"
+            elif record["ordering_error_count"] > 0:
+                stop_reason = "event-ordering-error"
+            elif formal_configuration and update == 0:
+                stop_reason = "initial-baseline-mismatch"
+            else:
+                stop_reason = "nonfinite-or-invalid-gradient-state"
             _write_json(
                 summary_path,
                 _partial_summary(
@@ -598,7 +639,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
             "target_process": TARGET_PROCESS,
             "target_q": TARGET_Q,
             "hard_capacity": HARD_CAPACITY,
-            "opportunity_capacity": OPPORTUNITY_CAPACITY,
+            "opportunity_capacity": ADAM_OPPORTUNITY_CAPACITY,
             "remat_chunk_steps": REMAT_CHUNK_STEPS,
             "pf_integrator": "custom_vjp",
             "backward_kind": "time_only",
@@ -652,6 +693,9 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
             float(best["loss"]) < V2_3A_BEST_LOSS
         ),
         "last_10_trajectory": _last_ten_trajectory(history),
+        "maximum_observed_opportunities": _maximum_observed_opportunities(
+            history
+        ),
         "completed_updates": completed_updates,
         "history_row_count": len(history),
         "gradient_call_count": len(gradient_seconds),

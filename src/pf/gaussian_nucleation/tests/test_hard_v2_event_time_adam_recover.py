@@ -4,11 +4,13 @@ import numpy as np
 import pytest
 
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_adam_recover_50step_5um import (
+    ADAM_OPPORTUNITY_CAPACITY,
     N_UPDATES,
     TARGET_Q,
     _distance_to_target,
     _history_row,
     _last_ten_trajectory,
+    _maximum_observed_opportunities,
     _updated_best,
     _validate_complete_history,
 )
@@ -21,12 +23,20 @@ def _record(loss, q=(0.0, 0.0)):
         "loss": float(loss),
         "fired_count": 12,
         "blocked_count": 3,
+        "maximum_opportunities": 8,
         "distance_to_target": _distance_to_target(q),
     }
 
 
+def _final_record(loss):
+    record = _record(loss)
+    record["maximum_opportunities"] = None
+    return record
+
+
 def test_fixed_update_count_and_strict_best_tracking():
     assert N_UPDATES == 50
+    assert ADAM_OPPORTUNITY_CAPACITY == 16
     best, refreshed = _updated_best(None, _record(1.0), 0)
     assert refreshed
     unchanged, refreshed = _updated_best(best, _record(1.0), 1)
@@ -55,13 +65,14 @@ def test_complete_history_has_51_states_and_empty_final_gradient():
                 2.0,
             )
         )
-    rows.append(_history_row(N_UPDATES, _record(2.0), best, None, None))
+    rows.append(_history_row(N_UPDATES, _final_record(2.0), best, None, None))
     _validate_complete_history(rows)
     assert len(rows) == 51
     assert rows[-1]["gradient_qP"] == ""
     assert rows[-1]["gradient_qv"] == ""
     assert rows[-1]["gradient_norm"] == ""
     assert rows[-1]["gradient_runtime_seconds"] == ""
+    assert rows[-1]["maximum_opportunities"] == ""
 
 
 def test_complete_history_rejects_missing_state_or_final_gradient():
@@ -97,9 +108,11 @@ def test_last_ten_trajectory_returns_updates_41_through_50():
             "update": update,
             "hard_total_loss": 1.0 - 0.001 * update,
             "best_so_far_loss": 1.0 - 0.001 * update,
+            "maximum_opportunities": 7 + (update % 3),
             "distance_to_target": 0.5,
         }
         for update in range(N_UPDATES + 1)
     ]
     selected = _last_ten_trajectory(rows)
     assert [row["update"] for row in selected] == list(range(41, 51))
+    assert _maximum_observed_opportunities(rows) == 9
