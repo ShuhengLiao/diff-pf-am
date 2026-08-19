@@ -14,6 +14,7 @@ from src.pf.gaussian_nucleation.compact_sphere.stencil import build_compact_sphe
 from src.pf.gaussian_nucleation.compact_sphere.threshold import truncated_gaussian_undercooling
 from src.pf.ss316l_design.roi_vgg_design import (
     LIQUIDUS_TEMPERATURE_K,
+    _three_level_remat_scan,
     _two_level_remat_scan,
     melt_soft_mask,
     overflow_relu_loss,
@@ -22,6 +23,13 @@ from src.pf.ss316l_design.roi_vgg_design import (
 from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import POC_N_STEPS, POC_REMAT_CHUNK_STEPS
 from src.pf.tasks.stochastic_gradient.probe_event_time_gradient_5um import Q13
 from src.pf.tasks.validate_ss316l_event_time_e2e_backward_q13_5um import _locked_process, _make_loss_snapshot
+
+
+CONTINUOUS_REMAT_INNER_STEPS = 32
+CONTINUOUS_REMAT_CHUNKS_PER_BLOCK = 16
+CONTINUOUS_REMAT_BLOCK_STEPS = (
+    CONTINUOUS_REMAT_INNER_STEPS * CONTINUOUS_REMAT_CHUNKS_PER_BLOCK
+)
 
 
 def _implant_one(
@@ -292,7 +300,7 @@ def make_continuous_hard_forward(
     scales,
     capacity,
     *,
-    remat_mode="nested",
+    remat_mode="three_level",
     remat_chunk_steps=POC_REMAT_CHUNK_STEPS,
     pf_integrator="custom_vjp",
     loss_snapshot_fn=None,
@@ -310,8 +318,10 @@ def make_continuous_hard_forward(
     snapshot_event_ids=(),
     pf_input_snapshot_event_id=None,
 ):
-    if remat_mode not in ("nested", "chunk_only"):
-        raise ValueError("remat_mode must be 'nested' or 'chunk_only'")
+    if remat_mode not in ("three_level", "nested", "chunk_only"):
+        raise ValueError(
+            "remat_mode must be 'three_level', 'nested', or 'chunk_only'"
+        )
     remat_chunk_steps = int(remat_chunk_steps)
     if remat_chunk_steps <= 0:
         raise ValueError("remat_chunk_steps must be positive")
@@ -1187,15 +1197,25 @@ def make_continuous_hard_forward(
                 diagnostics_events,
             )
 
-        final = _two_level_remat_scan(
-            one_step,
-            carry,
-            POC_N_STEPS,
-            chunk_steps=remat_chunk_steps,
-            checkpoint_step=(remat_mode == "nested"),
-            prevent_cse=True,
-            offload_outer_state=False,
-        )
+        if remat_mode == "three_level":
+            final = _three_level_remat_scan(
+                one_step,
+                carry,
+                POC_N_STEPS,
+                inner_steps=CONTINUOUS_REMAT_INNER_STEPS,
+                chunks_per_block=CONTINUOUS_REMAT_CHUNKS_PER_BLOCK,
+                prevent_cse=True,
+            )
+        else:
+            final = _two_level_remat_scan(
+                one_step,
+                carry,
+                POC_N_STEPS,
+                chunk_steps=remat_chunk_steps,
+                checkpoint_step=(remat_mode == "nested"),
+                prevent_cse=True,
+                offload_outer_state=False,
+            )
         (
             eta,
             _,
