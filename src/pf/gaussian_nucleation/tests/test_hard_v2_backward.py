@@ -10,6 +10,7 @@ from src.pf.gaussian_nucleation.hard_v2.backward import (
     hard_fire_from_local_input,
     hard_fire_local_fd_amplitude,
     hard_fire_st_amplitude,
+    hard_fire_time_only_amplitude,
 )
 from src.pf.gaussian_nucleation.hard_v2.event import (
     exact_crossing_fraction,
@@ -112,3 +113,32 @@ def test_near_occupancy_boundary_block_has_both_backward_signals():
     )
     assert np.all(np.isfinite(st)) and st[3] != 0.0
     assert np.all(np.isfinite(local_fd)) and local_fd[3] < 0.0
+
+
+def test_time_only_stops_fire_gradient_but_keeps_exact_tau_gradient():
+    x = jnp.asarray((0.5, -0.5, 0.5, 0.05), dtype=jnp.float32)
+    fire_gradient = jax.grad(
+        lambda values: hard_fire_time_only_amplitude(
+            values, UNRESOLVED, Q_OCC_MAX
+        )
+    )(x)
+    np.testing.assert_array_equal(np.asarray(fire_gradient), np.zeros(4))
+
+    def timing_objective(margins):
+        tau = exact_crossing_fraction(margins[0], margins[1])
+        eta_after, _ = embed_hypothetical_event(
+            jnp.asarray((0.0,), dtype=margins.dtype),
+            jnp.reshape(tau, (1,)),
+            jnp.asarray(0.0, dtype=margins.dtype),
+            tau,
+            hard_fire_time_only_amplitude(
+                jnp.asarray((0.5, margins[0], margins[1], 0.05)),
+                UNRESOLVED,
+                Q_OCC_MAX,
+            ),
+        )
+        return eta_after[0]
+
+    tau_gradient = jax.grad(timing_objective)(x[1:3])
+    assert np.all(np.isfinite(np.asarray(tau_gradient)))
+    assert np.all(np.asarray(tau_gradient) != 0.0)

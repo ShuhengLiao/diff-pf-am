@@ -19,6 +19,7 @@ from src.pf.gaussian_nucleation.hard_v2.backward import (
     embed_hypothetical_event,
     hard_fire_local_fd_amplitude,
     hard_fire_st_amplitude,
+    hard_fire_time_only_amplitude,
 )
 from src.pf.gaussian_nucleation.hard_v2.event import (
     exact_crossing,
@@ -91,10 +92,10 @@ def make_hard_v2_backward_forward(
     q_occ_max=0.1,
     remat_chunk_steps=236,
 ):
-    """Build the exact hard primal with ST or local-FD fire sensitivity.
+    """Build the exact hard primal with the selected fire sensitivity.
 
     Exact event time remains on the ordinary AD path. Only the scalar fire
-    amplitude changes backward rule between the two variants.
+    amplitude changes backward rule between the variants.
     """
     shape = tuple(int(value) for value in problem["shape_zyx"])
     initial_eta = jnp.asarray(problem["initial_eta"])
@@ -118,8 +119,12 @@ def make_hard_v2_backward_forward(
                 jnp.asarray(LOCAL_FD_EPS, dtype=x.dtype),
             )
         )
+    elif backward_kind == "time_only":
+        fire_amplitude = hard_fire_time_only_amplitude
     else:
-        raise ValueError("backward_kind must be 'st' or 'local_fd'")
+        raise ValueError(
+            "backward_kind must be 'st', 'local_fd', or 'time_only'"
+        )
 
     stencil = build_compact_sphere_stencil(
         problem["config"], problem["bank"], problem["sphere_config"]

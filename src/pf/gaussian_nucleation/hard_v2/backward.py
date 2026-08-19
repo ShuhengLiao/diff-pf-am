@@ -24,6 +24,13 @@ def hard_fire_from_local_input(x, already_resolved, q_occ_max):
     )
 
 
+def hard_fire_time_only_amplitude(x, already_resolved, q_occ_max):
+    """Return the exact hard primal with no fire-decision derivative."""
+    return jax.lax.stop_gradient(
+        hard_fire_from_local_input(x, already_resolved, q_occ_max)
+    )
+
+
 def soft_fire_amplitude(x, already_resolved, q_occ_max):
     """Return the single fixed smooth-min ST backward amplitude."""
     values = jnp.asarray(x)
