@@ -72,6 +72,77 @@ def _rematerialized_scan(step, initial, n_steps, chunk_steps):
     return result
 
 
+def _three_level_rematerialized_scan(
+    step,
+    initial,
+    n_steps,
+    *,
+    inner_steps,
+    chunks_per_block,
+):
+    """Run the validated 32 x 16 three-level checkpoint layout."""
+    total_steps = int(n_steps)
+    inner_size = int(inner_steps)
+    chunk_count = int(chunks_per_block)
+    if total_steps <= 0 or inner_size <= 0 or chunk_count <= 0:
+        raise ValueError("rematerialization sizes must be positive")
+    block_size = inner_size * chunk_count
+    block_steps = (total_steps // block_size) * block_size
+    remaining = total_steps - block_steps
+    chunk_steps = (remaining // inner_size) * inner_size
+
+    def one(carry, step_id):
+        return step(carry, step_id), None
+
+    one = jax.checkpoint(one, prevent_cse=True)
+
+    @jax.checkpoint
+    def inner_chunk(carry, first_step):
+        return jax.lax.scan(
+            one,
+            carry,
+            first_step + jnp.arange(inner_size, dtype=jnp.int32),
+            unroll=1,
+        )
+
+    @jax.checkpoint
+    def block(carry, first_step):
+        return jax.lax.scan(
+            inner_chunk,
+            carry,
+            first_step
+            + jnp.arange(0, block_size, inner_size, dtype=jnp.int32),
+        )
+
+    result = initial
+    if block_steps:
+        result, _ = jax.lax.scan(
+            block,
+            result,
+            jnp.arange(0, block_steps, block_size, dtype=jnp.int32),
+        )
+    if chunk_steps:
+        result, _ = jax.lax.scan(
+            inner_chunk,
+            result,
+            jnp.arange(
+                block_steps,
+                block_steps + chunk_steps,
+                inner_size,
+                dtype=jnp.int32,
+            ),
+        )
+    if block_steps + chunk_steps < total_steps:
+        result, _ = jax.lax.scan(
+            one,
+            result,
+            jnp.arange(
+                block_steps + chunk_steps, total_steps, dtype=jnp.int32
+            ),
+        )
+    return result
+
+
 def _guard_tau_anchor(g0_K, g1_K):
     denominator = g1_K - g0_K
     safe_denominator = jnp.where(
@@ -92,6 +163,9 @@ def make_hard_v2_backward_forward(
     backward_kind,
     q_occ_max=0.1,
     remat_chunk_steps=236,
+    remat_mode="two_level",
+    remat_inner_steps=32,
+    remat_chunks_per_block=16,
     pf_integrator="baseline",
     fixed_pf_parameters=None,
 ):
@@ -113,6 +187,10 @@ def make_hard_v2_backward_forward(
         raise ValueError("capacity must lie in [1, accepted candidates]")
     if pf_integrator not in ("baseline", "custom_vjp"):
         raise ValueError("pf_integrator must be 'baseline' or 'custom_vjp'")
+    if remat_mode not in ("two_level", "three_level"):
+        raise ValueError("remat_mode must be 'two_level' or 'three_level'")
+    if int(remat_inner_steps) <= 0 or int(remat_chunks_per_block) <= 0:
+        raise ValueError("three-level rematerialization sizes must be positive")
     if pf_integrator == "custom_vjp" and fixed_pf_parameters is None:
         raise ValueError("custom_vjp requires fixed_pf_parameters")
     if backward_kind == "st":
@@ -388,12 +466,21 @@ def make_hard_v2_backward_forward(
                 jnp.maximum(maximum_opportunities, count),
             )
 
-        final = _rematerialized_scan(
-            one_step,
-            carry,
-            n_steps,
-            remat_chunk_steps,
-        )
+        if remat_mode == "three_level":
+            final = _three_level_rematerialized_scan(
+                one_step,
+                carry,
+                n_steps,
+                inner_steps=remat_inner_steps,
+                chunks_per_block=remat_chunks_per_block,
+            )
+        else:
+            final = _rematerialized_scan(
+                one_step,
+                carry,
+                n_steps,
+                remat_chunk_steps,
+            )
         (
             final_eta,
             final_temperature,
