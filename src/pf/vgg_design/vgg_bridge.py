@@ -161,6 +161,9 @@ def _per_slice_components(
     candidate,
     target_style_grams,
     target_content_features,
+    *,
+    style_weight=config.STYLE_WEIGHT,
+    content_weight=config.CONTENT_WEIGHT,
 ):
     style_by_layer, content_by_layer = _per_slice_layer_components(
         torch,
@@ -170,7 +173,7 @@ def _per_slice_components(
     )
     style = torch.stack(list(style_by_layer.values())).mean(dim=0)
     content = torch.stack(list(content_by_layer.values())).mean(dim=0)
-    total = config.STYLE_WEIGHT * style + config.CONTENT_WEIGHT * content
+    total = float(style_weight) * style + float(content_weight) * content
     return total, style, content
 
 
@@ -263,7 +266,13 @@ def _ensure_cache():
     return _CACHE
 
 
-def _torch_components_and_grad(boundaries, need_grad):
+def _torch_components_and_grad(
+    boundaries,
+    need_grad,
+    *,
+    style_weight=config.STYLE_WEIGHT,
+    content_weight=config.CONTENT_WEIGHT,
+):
     settings = _require_settings()
     cache = _ensure_cache()
     torch = cache["torch"]
@@ -320,6 +329,8 @@ def _torch_components_and_grad(boundaries, need_grad):
                 candidate_features,
                 target_style_grams,
                 target_content_features,
+                style_weight=style_weight,
+                content_weight=content_weight,
             )
             if need_grad:
                 (total.sum() / section_count).backward()
@@ -500,6 +511,19 @@ def loss_and_grad_np(boundaries):
     return _torch_components_and_grad(boundaries, need_grad=True)
 
 
+def weighted_loss_and_grad_np(boundaries, weights):
+    """Return raw components and the gradient of a fixed weighted VGG loss."""
+    values = onp.asarray(weights, dtype=onp.float32)
+    if values.shape != (2,) or not onp.all(onp.isfinite(values)):
+        raise ValueError("weights must be two finite style/content scalars")
+    return _torch_components_and_grad(
+        boundaries,
+        need_grad=True,
+        style_weight=float(values[0]),
+        content_weight=float(values[1]),
+    )
+
+
 def _callback_loss_aux_grad(boundaries):
     result = loss_and_grad_np(boundaries)
     return (
@@ -547,6 +571,64 @@ def _vgg_loss_with_aux_bwd(gradient, cotangents):
 vgg_loss_with_aux.defvjp(
     _vgg_loss_with_aux_fwd,
     _vgg_loss_with_aux_bwd,
+)
+
+
+def _callback_weighted_loss_aux_grad(boundaries, weights):
+    result = weighted_loss_and_grad_np(boundaries, weights)
+    return (
+        result["total"],
+        result["style"],
+        result["content"],
+        result["gradient"],
+    )
+
+
+def _jax_weighted_loss_aux_grad(boundaries, weights):
+    values = jnp.asarray(boundaries, dtype=jnp.float32)
+    fixed_weights = jnp.asarray(weights, dtype=jnp.float32)
+    if fixed_weights.shape != (2,):
+        raise ValueError("weights must have shape (2,)")
+    specs = (
+        jax.ShapeDtypeStruct((), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.float32),
+        jax.ShapeDtypeStruct(values.shape, jnp.float32),
+    )
+    return jax.pure_callback(
+        _callback_weighted_loss_aux_grad,
+        specs,
+        values,
+        fixed_weights,
+    )
+
+
+@jax.custom_vjp
+def weighted_vgg_loss_with_aux(boundaries, weights):
+    """Return a fixed weighted VGG loss and raw style/content monitors."""
+    total, style, content, _ = _jax_weighted_loss_aux_grad(boundaries, weights)
+    return total, (style, content)
+
+
+def _weighted_vgg_loss_with_aux_fwd(boundaries, weights):
+    total, style, content, gradient = _jax_weighted_loss_aux_grad(
+        boundaries, weights
+    )
+    return (total, (style, content)), (gradient, jnp.asarray(weights))
+
+
+def _weighted_vgg_loss_with_aux_bwd(residual, cotangents):
+    gradient, weights = residual
+    total_cotangent, _ = cotangents
+    return (
+        jnp.asarray(total_cotangent, dtype=gradient.dtype) * gradient,
+        jnp.zeros_like(weights),
+    )
+
+
+weighted_vgg_loss_with_aux.defvjp(
+    _weighted_vgg_loss_with_aux_fwd,
+    _weighted_vgg_loss_with_aux_bwd,
 )
 
 

@@ -1,0 +1,162 @@
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5um import (
+    CAPACITY,
+    INITIAL_PROCESS,
+    N_UPDATES,
+    TARGET_PROCESS,
+    endpoint_image_gate,
+    history_row,
+    normalized_image_components,
+    process_from_q,
+    update_best,
+    validate_complete_history,
+)
+from src.pf.vgg_design import vgg_bridge
+
+
+def _record(*, image=2.0, boundary=1.0, guard=0.0, gradient=(0.2, -0.1)):
+    return {
+        "q": np.zeros(2),
+        "process": np.asarray(INITIAL_PROCESS),
+        "total_loss": image + guard,
+        "image_loss": image,
+        "normalized_style": 1.0,
+        "normalized_content": 1.0,
+        "normalized_boundary": boundary,
+        "melt_guard": guard,
+        "gradient": None if gradient is None else np.asarray(gradient),
+        "gradient_runtime_seconds": None if gradient is None else 1.0,
+        "fired_count": 10,
+        "blocked_count": 2,
+        "maximum_opportunities": 8,
+        "software_valid": True,
+        "melt_x_extent_um": 100.0,
+        "melt_depth_um": 40.0,
+        "touches_x_boundary": False,
+        "touches_bottom": False,
+    }
+
+
+def test_frozen_configuration_and_process_mapping():
+    assert INITIAL_PROCESS == (190.0, 700.0)
+    assert TARGET_PROCESS == (310.0, 300.0)
+    assert CAPACITY == 16
+    assert N_UPDATES == 50
+    np.testing.assert_allclose(process_from_q(jnp.zeros(2)), INITIAL_PROCESS)
+    np.testing.assert_allclose(
+        process_from_q(jnp.log(jnp.asarray((2.0, 0.5)))),
+        (380.0, 350.0),
+        rtol=1.0e-6,
+    )
+
+
+def test_normalized_image_loss_has_initial_two_and_target_zero():
+    scales = (4.0, 8.0, 2.0)
+    initial = normalized_image_components(4.0, 8.0, 2.0, scales)
+    target = normalized_image_components(0.0, 0.0, 0.0, scales)
+    assert initial == {
+        "normalized_style": 1.0,
+        "normalized_content": 1.0,
+        "normalized_boundary": 1.0,
+        "image_loss": 2.0,
+    }
+    assert target["image_loss"] == 0.0
+
+
+def test_endpoint_gate_does_not_accept_target_guard_as_an_input():
+    checks = endpoint_image_gate(2.0, 0.0, (1.0, 2.0, 3.0), 0.0)
+    assert all(checks.values())
+    assert "target_guard_zero" not in checks
+
+
+def test_scientific_and_boundary_best_are_guard_zero_and_independent():
+    first = _record(image=2.0, boundary=1.0)
+    best_image, refreshed = update_best(None, first, 0, key="image_loss")
+    assert refreshed
+    best_boundary, refreshed = update_best(
+        None, first, 0, key="normalized_boundary"
+    )
+    assert refreshed
+    boundary_only = _record(image=2.1, boundary=0.7)
+    unchanged, refreshed = update_best(
+        best_image, boundary_only, 1, key="image_loss"
+    )
+    assert not refreshed and unchanged == best_image
+    best_boundary, refreshed = update_best(
+        best_boundary, boundary_only, 1, key="normalized_boundary"
+    )
+    assert refreshed and best_boundary["update"] == 1
+    cheating = _record(image=0.1, boundary=0.1, guard=1.0)
+    unchanged, refreshed = update_best(
+        best_image, cheating, 2, key="image_loss"
+    )
+    assert not refreshed and unchanged == best_image
+
+
+def test_50_updates_make_51_states_with_empty_final_gradient():
+    record = _record()
+    best_image, _ = update_best(None, record, 0, key="image_loss")
+    best_boundary, _ = update_best(
+        None, record, 0, key="normalized_boundary"
+    )
+    rows = [
+        history_row(index, record, best_image, best_boundary)
+        for index in range(N_UPDATES)
+    ]
+    rows.append(
+        history_row(
+            N_UPDATES,
+            _record(gradient=None),
+            best_image,
+            best_boundary,
+        )
+    )
+    validate_complete_history(rows)
+    assert len(rows) == 51
+    assert rows[-1]["gradient_norm"] == ""
+    assert rows[-1]["gradient_runtime_seconds"] == ""
+
+
+def test_weighted_vgg_custom_vjp_uses_fixed_boundary_gradient(monkeypatch):
+    expected_gradient = jnp.full((1, 2, 3), 0.25, dtype=jnp.float32)
+
+    def fake(boundaries, weights):
+        del weights
+        return (
+            jnp.asarray(3.0, dtype=jnp.float32),
+            jnp.asarray(1.0, dtype=jnp.float32),
+            jnp.asarray(2.0, dtype=jnp.float32),
+            expected_gradient,
+        )
+
+    monkeypatch.setattr(vgg_bridge, "_jax_weighted_loss_aux_grad", fake)
+    boundary = jnp.zeros((1, 2, 3), dtype=jnp.float32)
+    weights = jnp.asarray((0.5, 0.25), dtype=jnp.float32)
+    (loss, monitors), pullback = jax.vjp(
+        vgg_bridge.weighted_vgg_loss_with_aux, boundary, weights
+    )
+    gradient_boundary, gradient_weights = pullback(
+        (jnp.asarray(2.0), (jnp.asarray(0.0), jnp.asarray(0.0)))
+    )
+    assert float(loss) == 3.0
+    assert tuple(float(value) for value in monitors) == (1.0, 2.0)
+    np.testing.assert_allclose(gradient_boundary, 2.0 * expected_gradient)
+    np.testing.assert_array_equal(gradient_weights, np.zeros(2, dtype=np.float32))
+
+
+def test_weighted_host_adapter_keeps_legacy_default_separate(monkeypatch):
+    calls = []
+
+    def fake(boundaries, need_grad, **weights):
+        calls.append((boundaries, need_grad, weights))
+        return {"total": 0.0, "style": 0.0, "content": 0.0, "gradient": None}
+
+    monkeypatch.setattr(vgg_bridge, "_torch_components_and_grad", fake)
+    image = np.zeros((1, 2, 3), dtype=np.float32)
+    vgg_bridge.loss_and_grad_np(image)
+    vgg_bridge.weighted_loss_and_grad_np(image, (2.0, 3.0))
+    assert calls[0][2] == {}
+    assert calls[1][2] == {"style_weight": 2.0, "content_weight": 3.0}
