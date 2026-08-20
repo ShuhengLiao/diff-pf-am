@@ -2,9 +2,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from src.pf.tasks.stochastic_gradient import (
+    run_hard_v2_vgg_spatial_induction_lr01_20step_5um as lr01_runner,
+)
 from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5um import (
     CAPACITY,
     INITIAL_PROCESS,
+    LEARNING_RATE,
     N_UPDATES,
     TARGET_PROCESS,
     endpoint_image_gate,
@@ -116,6 +120,60 @@ def test_50_updates_make_51_states_with_empty_final_gradient():
     )
     validate_complete_history(rows)
     assert len(rows) == 51
+    assert rows[-1]["gradient_norm"] == ""
+    assert rows[-1]["gradient_runtime_seconds"] == ""
+
+
+def test_lr01_runner_fixes_twenty_updates_and_preserves_old_defaults(monkeypatch):
+    assert N_UPDATES == 50
+    assert LEARNING_RATE == 0.00625
+    assert lr01_runner.N_UPDATES == 20
+    assert lr01_runner.LEARNING_RATE == 0.1
+
+    calls = []
+
+    def fake(output_dir, tesr_path, n_steps, **settings):
+        calls.append((output_dir, tesr_path, n_steps, settings))
+        return {"complete": True}
+
+    monkeypatch.setattr(lr01_runner, "run_spatial_induction", fake)
+    result = lr01_runner.run("out", "input.tesr", n_steps=2)
+    assert result == {"complete": True}
+    assert calls == [
+        (
+            "out",
+            "input.tesr",
+            2,
+            {
+                "n_updates": 20,
+                "learning_rate": 0.1,
+                "artifact_prefix": "vgg_spatial_induction_lr01_5um",
+                "task_name": lr01_runner.TASK_NAME,
+            },
+        )
+    ]
+
+
+def test_lr01_twenty_updates_make_twenty_one_states():
+    record = _record()
+    best_image, _ = update_best(None, record, 0, key="image_loss")
+    best_boundary, _ = update_best(
+        None, record, 0, key="normalized_boundary"
+    )
+    rows = [
+        history_row(index, record, best_image, best_boundary)
+        for index in range(lr01_runner.N_UPDATES)
+    ]
+    rows.append(
+        history_row(
+            lr01_runner.N_UPDATES,
+            _record(gradient=None),
+            best_image,
+            best_boundary,
+        )
+    )
+    validate_complete_history(rows, n_updates=lr01_runner.N_UPDATES)
+    assert len(rows) == 21
     assert rows[-1]["gradient_norm"] == ""
     assert rows[-1]["gradient_runtime_seconds"] == ""
 

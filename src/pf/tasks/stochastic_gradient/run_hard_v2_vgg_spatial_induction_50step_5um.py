@@ -396,9 +396,9 @@ def _hard_record(
     }
 
 
-def _partial_summary(history, best_image, best_boundary, refreshes):
+def _partial_summary(history, best_image, best_boundary, refreshes, *, task_name):
     return {
-        "task": "Stage V2-4F high-contrast spatial VGG induction POC",
+        "task": task_name,
         "complete": False,
         "completed_gradient_updates": len(history),
         "history_row_count": len(history),
@@ -408,13 +408,15 @@ def _partial_summary(history, best_image, best_boundary, refreshes):
     }
 
 
-def _gradient_timing(rows):
+def _gradient_timing(rows, *, n_updates=N_UPDATES):
     values = np.asarray(
         [float(row["gradient_runtime_seconds"]) for row in rows[:-1]],
         dtype=np.float64,
     )
-    if values.shape != (N_UPDATES,) or not np.all(np.isfinite(values)):
-        raise RuntimeError("complete run requires 50 finite gradient runtimes")
+    if values.shape != (n_updates,) or not np.all(np.isfinite(values)):
+        raise RuntimeError(
+            f"complete run requires {n_updates} finite gradient runtimes"
+        )
     return {
         "median_seconds": float(np.median(values)),
         "min_seconds": float(np.min(values)),
@@ -433,7 +435,7 @@ def _style_axis(axis):
         spine.set_linewidth(0.88)
 
 
-def _save_loss_figure(path, rows):
+def _save_loss_figure(path, rows, *, n_updates=N_UPDATES):
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
     image = np.asarray([row["image_loss"] for row in rows], dtype=np.float64)
     best_image = np.asarray(
@@ -469,14 +471,36 @@ def _save_loss_figure(path, rows):
     axes[1].set_ylabel("Boundary loss")
     axes[1].set_xlabel("Update")
     for axis in axes:
-        axis.set_xlim(0, N_UPDATES)
+        axis.set_xlim(0, n_updates)
         _style_axis(axis)
     figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
     plt.close(figure)
 
 
-def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
+def run(
+    output_dir,
+    tesr_path,
+    n_steps=POC_N_STEPS,
+    *,
+    n_updates=N_UPDATES,
+    learning_rate=LEARNING_RATE,
+    artifact_prefix=None,
+    task_name="Stage V2-4F high-contrast spatial VGG induction POC",
+):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
+
+    if (
+        not isinstance(n_updates, int)
+        or isinstance(n_updates, bool)
+        or n_updates <= 0
+    ):
+        raise ValueError("n_updates must be a positive integer")
+    if not np.isfinite(learning_rate) or learning_rate <= 0.0:
+        raise ValueError("learning_rate must be positive and finite")
+    if artifact_prefix is not None and (
+        not isinstance(artifact_prefix, str) or not artifact_prefix
+    ):
+        raise ValueError("artifact_prefix must be a nonempty string or None")
 
     output, reports, figures = _prepare_output(output_dir)
     _configure_style()
@@ -492,10 +516,16 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
         }
     )
     started = time.perf_counter()
-    history_path = reports / "vgg_spatial_induction_5um_50step.csv"
-    summary_path = reports / "vgg_spatial_induction_5um_summary.json"
-    loss_figure_path = figures / "vgg_spatial_induction_loss.png"
-    morphology_figure_path = figures / "vgg_spatial_induction_morphology.png"
+    if artifact_prefix is None:
+        history_path = reports / "vgg_spatial_induction_5um_50step.csv"
+        summary_path = reports / "vgg_spatial_induction_5um_summary.json"
+        loss_figure_path = figures / "vgg_spatial_induction_loss.png"
+        morphology_figure_path = figures / "vgg_spatial_induction_morphology.png"
+    else:
+        history_path = reports / f"{artifact_prefix}_{n_updates}step.csv"
+        summary_path = reports / f"{artifact_prefix}_summary.json"
+        loss_figure_path = figures / f"{artifact_prefix}_loss.png"
+        morphology_figure_path = figures / f"{artifact_prefix}_morphology.png"
 
     problem = build_poc_problem(tesr_path)
     shape = tuple(int(value) for value in problem["shape_zyx"])
@@ -691,7 +721,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
         raise RuntimeError("spatial VGG pipeline gate failed")
 
     optimizer = optax.adam(
-        LEARNING_RATE, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
+        learning_rate, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
     )
     optimizer_state = optimizer.init(q_device)
     history = []
@@ -699,7 +729,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
     best_boundary = None
     image_refreshes = []
     boundary_refreshes = []
-    for update in range(N_UPDATES):
+    for update in range(n_updates):
         if update == 0:
             value, elapsed = pending_value, pending_elapsed
         else:
@@ -736,6 +766,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
                 best_image,
                 best_boundary,
                 {"image": image_refreshes, "boundary": boundary_refreshes},
+                task_name=task_name,
             ),
         )
         print(json.dumps({"event": "state", **_jsonable(history[-1])}), flush=True)
@@ -764,31 +795,31 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
         boundary_mask=boundary_mask,
     )
     best_image, image_refreshed = update_best(
-        best_image, final_record, N_UPDATES, key="image_loss"
+        best_image, final_record, n_updates, key="image_loss"
     )
     best_boundary, boundary_refreshed = update_best(
-        best_boundary, final_record, N_UPDATES, key="normalized_boundary"
+        best_boundary, final_record, n_updates, key="normalized_boundary"
     )
     if image_refreshed:
         image_refreshes.append(
-            {"update": N_UPDATES, "image_loss": final_record["image_loss"]}
+            {"update": n_updates, "image_loss": final_record["image_loss"]}
         )
     if boundary_refreshed:
         boundary_refreshes.append(
             {
-                "update": N_UPDATES,
+                "update": n_updates,
                 "normalized_boundary": final_record["normalized_boundary"],
             }
         )
-    history.append(history_row(N_UPDATES, final_record, best_image, best_boundary))
-    validate_complete_history(history)
+    history.append(history_row(n_updates, final_record, best_image, best_boundary))
+    validate_complete_history(history, n_updates=n_updates)
     _write_history(history_path, history)
 
     best_q = jnp.asarray(best_image["q"], dtype=jnp.float32)
     if best_image["update"] == 0:
         best_result = initial
         best_forward_seconds = 0.0
-    elif best_image["update"] == N_UPDATES:
+    elif best_image["update"] == n_updates:
         best_result = final_result
         best_forward_seconds = 0.0
     else:
@@ -814,7 +845,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
     ):
         raise RuntimeError("best hard morphology does not reproduce best image loss")
 
-    _save_loss_figure(loss_figure_path, history)
+    _save_loss_figure(loss_figure_path, history, n_updates=n_updates)
     colors = build_orientation_bank(
         int(problem["config"].num_orientations), seed=1
     ).ipf_z_colors
@@ -831,7 +862,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
     initial_loss = float(history[0]["image_loss"])
     best_loss = float(best_image["image_loss"])
     summary = {
-        "task": "Stage V2-4F high-contrast spatial VGG induction POC",
+        "task": task_name,
         "complete": True,
         "software_valid": True,
         "scientific_status": "pending-morphology-review",
@@ -840,7 +871,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
             "target_process": TARGET_PROCESS,
             "target_role": "real hard morphology reference; through-thickness is diagnostic",
             "n_steps": int(n_steps),
-            "updates": N_UPDATES,
+            "updates": n_updates,
             "capacity": CAPACITY,
             "mean_undercooling_K": MEAN_UNDERCOOLING_K,
             "std_undercooling_K": STD_UNDERCOOLING_K,
@@ -850,7 +881,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
             "pf_integrator": "custom_vjp",
             "backward_kind": "time_only",
             "adam": {
-                "learning_rate": LEARNING_RATE,
+                "learning_rate": learning_rate,
                 "beta1": BETA1,
                 "beta2": BETA2,
                 "epsilon": ADAM_EPSILON,
@@ -897,7 +928,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
         "all_scientific_best_guards_zero": best_image["melt_guard"] <= MELT_GUARD_ZERO_TOLERANCE,
         "maximum_observed_opportunities": max(row["maximum_opportunities"] for row in history),
         "history_row_count": len(history),
-        "gradient_call_count": N_UPDATES,
+        "gradient_call_count": n_updates,
         "timing": {
             "hard_compile_seconds": hard_compile_seconds,
             "gradient_compile_seconds": gradient_compile_seconds,
@@ -905,7 +936,7 @@ def run(output_dir, tesr_path, n_steps=POC_N_STEPS):
             "target_forward_seconds": target_forward_seconds,
             "final_forward_seconds": final_forward_seconds,
             "best_forward_seconds": best_forward_seconds,
-            "gradient": _gradient_timing(history),
+            "gradient": _gradient_timing(history, n_updates=n_updates),
             "wall_seconds": time.perf_counter() - started,
         },
         "outputs": {
