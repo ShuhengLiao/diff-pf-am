@@ -113,7 +113,7 @@ def _vgg_loss_with_aux(boundaries):
     return vgg_bridge.vgg_loss_with_aux(boundaries)
 
 
-def terminal_vgg_loss(eta, shape, fixed_roi, bounding_box):
+def terminal_vgg_loss(eta, shape, fixed_roi, bounding_box, beta=100.0):
     from src.pf.ss316l_design.roi_vgg_design import roi_soft_boundary
     from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import (
         _eta_xz,
@@ -123,6 +123,7 @@ def terminal_vgg_loss(eta, shape, fixed_roi, bounding_box):
         _eta_xz(eta, shape),
         jax.lax.stop_gradient(jnp.asarray(fixed_roi, dtype=jnp.float32)),
         bounding_box,
+        beta=beta,
     )
     loss, _ = _vgg_loss_with_aux(rendered[None, ...])
     return loss
