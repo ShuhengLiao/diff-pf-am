@@ -424,6 +424,59 @@ def _gradient_timing(rows, *, n_updates=N_UPDATES):
     }
 
 
+def normalize_snapshot_updates(snapshot_updates, *, n_updates):
+    values = tuple(snapshot_updates)
+    if any(
+        not isinstance(value, int) or isinstance(value, bool) for value in values
+    ):
+        raise ValueError("snapshot updates must be integers")
+    if any(value < 0 or value > n_updates for value in values):
+        raise ValueError(f"snapshot updates must lie within 0..{n_updates}")
+    return tuple(sorted(set(values)))
+
+
+def missing_snapshot_updates(snapshot_updates, cached_updates):
+    cached = set(cached_updates)
+    return tuple(update for update in snapshot_updates if update not in cached)
+
+
+def gradient_behavior(rows):
+    gradient_rows = [row for row in rows if row["gradient_norm"] != ""]
+    zero_updates = [
+        int(row["update"])
+        for row in gradient_rows
+        if float(row["gradient_norm"]) == 0.0
+    ]
+    zero_intervals = []
+    for update in zero_updates:
+        if not zero_intervals or update != zero_intervals[-1][1] + 1:
+            zero_intervals.append([update, update])
+        else:
+            zero_intervals[-1][1] = update
+    first_zero = None if not zero_updates else zero_updates[0]
+    reappearances = []
+    if first_zero is not None:
+        for row in gradient_rows:
+            update = int(row["update"])
+            norm = float(row["gradient_norm"])
+            if update > first_zero and norm != 0.0:
+                reappearances.append(
+                    {
+                        "update": update,
+                        "gradient_norm": norm,
+                        "gradient_qP": float(row["gradient_qP"]),
+                        "gradient_qv": float(row["gradient_qv"]),
+                        "power_W": float(row["power_W"]),
+                        "velocity_mm_per_s": float(row["velocity_mm_per_s"]),
+                    }
+                )
+    return {
+        "first_exact_zero_update": first_zero,
+        "exact_zero_intervals": zero_intervals,
+        "nonzero_reappearances_after_first_zero": reappearances,
+    }
+
+
 def _style_axis(axis):
     axis.grid(False)
     axis.tick_params(
@@ -486,6 +539,7 @@ def run(
     learning_rate=LEARNING_RATE,
     artifact_prefix=None,
     task_name="Stage V2-4F high-contrast spatial VGG induction POC",
+    snapshot_updates=(),
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
 
@@ -501,6 +555,9 @@ def run(
         not isinstance(artifact_prefix, str) or not artifact_prefix
     ):
         raise ValueError("artifact_prefix must be a nonempty string or None")
+    snapshot_updates = normalize_snapshot_updates(
+        snapshot_updates, n_updates=n_updates
+    )
 
     output, reports, figures = _prepare_output(output_dir)
     _configure_style()
@@ -521,11 +578,13 @@ def run(
         summary_path = reports / "vgg_spatial_induction_5um_summary.json"
         loss_figure_path = figures / "vgg_spatial_induction_loss.png"
         morphology_figure_path = figures / "vgg_spatial_induction_morphology.png"
+        snapshot_figure_path = figures / "vgg_spatial_induction_progression.png"
     else:
         history_path = reports / f"{artifact_prefix}_{n_updates}step.csv"
         summary_path = reports / f"{artifact_prefix}_summary.json"
         loss_figure_path = figures / f"{artifact_prefix}_loss.png"
         morphology_figure_path = figures / f"{artifact_prefix}_morphology.png"
+        snapshot_figure_path = figures / f"{artifact_prefix}_progression.png"
 
     problem = build_poc_problem(tesr_path)
     shape = tuple(int(value) for value in problem["shape_zyx"])
@@ -859,6 +918,64 @@ def run(
         ),
         colors,
     )
+    cached_results = {
+        0: initial,
+        n_updates: final_result,
+        int(best_image["update"]): best_result,
+    }
+    snapshot_forward_seconds = {}
+    snapshot_states = {}
+    snapshot_panels = []
+    missing_updates = set(
+        missing_snapshot_updates(snapshot_updates, cached_results)
+    )
+    for update in snapshot_updates:
+        row = history[update]
+        if update in missing_updates:
+            snapshot_device, elapsed = _run_compiled(
+                hard_compiled,
+                process_from_q(
+                    jnp.asarray((row["qP"], row["qv"]), dtype=jnp.float32)
+                ),
+            )
+            snapshot_result = jax.device_get(snapshot_device)
+            if not _hard_result_valid(snapshot_result):
+                raise RuntimeError(f"snapshot update {update} failed software gates")
+            cached_results[update] = snapshot_result
+            snapshot_forward_seconds[str(update)] = elapsed
+        else:
+            snapshot_forward_seconds[str(update)] = 0.0
+        snapshot_states[str(update)] = {
+            key: row[key]
+            for key in (
+                "update",
+                "qP",
+                "qv",
+                "power_W",
+                "velocity_mm_per_s",
+                "image_loss",
+                "normalized_boundary",
+                "melt_guard",
+                "fired_count",
+                "blocked_count",
+            )
+        }
+        label = "Initial" if update == 0 else f"Update {update}"
+        snapshot_panels.append(
+            (
+                label,
+                (float(row["power_W"]), float(row["velocity_mm_per_s"])),
+                cached_results[update],
+            )
+        )
+    if snapshot_panels:
+        snapshot_panels.append(("Target", TARGET_PROCESS, target))
+        _save_morphology_figure(
+            snapshot_figure_path,
+            problem,
+            tuple(snapshot_panels),
+            colors,
+        )
     initial_loss = float(history[0]["image_loss"])
     best_loss = float(best_image["image_loss"])
     summary = {
@@ -880,6 +997,7 @@ def run(
             "image_loss": "0.5*style/S0 + 0.5*content/C0 + boundary/B0",
             "pf_integrator": "custom_vjp",
             "backward_kind": "time_only",
+            "snapshot_updates": snapshot_updates,
             "adam": {
                 "learning_rate": learning_rate,
                 "beta1": BETA1,
@@ -929,6 +1047,8 @@ def run(
         "maximum_observed_opportunities": max(row["maximum_opportunities"] for row in history),
         "history_row_count": len(history),
         "gradient_call_count": n_updates,
+        "gradient_behavior": gradient_behavior(history),
+        "snapshot_states": snapshot_states,
         "timing": {
             "hard_compile_seconds": hard_compile_seconds,
             "gradient_compile_seconds": gradient_compile_seconds,
@@ -936,6 +1056,7 @@ def run(
             "target_forward_seconds": target_forward_seconds,
             "final_forward_seconds": final_forward_seconds,
             "best_forward_seconds": best_forward_seconds,
+            "snapshot_forward_seconds": snapshot_forward_seconds,
             "gradient": _gradient_timing(history, n_updates=n_updates),
             "wall_seconds": time.perf_counter() - started,
         },
@@ -944,6 +1065,7 @@ def run(
             "summary": summary_path,
             "loss_figure": loss_figure_path,
             "morphology_figure": morphology_figure_path,
+            "snapshot_figure": snapshot_figure_path if snapshot_panels else None,
         },
     }
     _write_json(summary_path, summary)

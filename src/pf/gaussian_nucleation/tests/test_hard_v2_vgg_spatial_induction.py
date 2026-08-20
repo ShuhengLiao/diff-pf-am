@@ -4,6 +4,7 @@ import numpy as np
 
 from src.pf.tasks.stochastic_gradient import (
     run_hard_v2_vgg_spatial_induction_lr01_20step_5um as lr01_runner,
+    run_hard_v2_vgg_spatial_induction_lr01_100step_5um as lr01_100_runner,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5um import (
     CAPACITY,
@@ -12,7 +13,10 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5
     N_UPDATES,
     TARGET_PROCESS,
     endpoint_image_gate,
+    gradient_behavior,
     history_row,
+    missing_snapshot_updates,
+    normalize_snapshot_updates,
     normalized_image_components,
     process_from_q,
     update_best,
@@ -176,6 +180,129 @@ def test_lr01_twenty_updates_make_twenty_one_states():
     assert len(rows) == 21
     assert rows[-1]["gradient_norm"] == ""
     assert rows[-1]["gradient_runtime_seconds"] == ""
+
+
+def test_lr01_100_runner_fixes_configuration_and_snapshots(monkeypatch):
+    calls = []
+
+    def fake(output_dir, tesr_path, n_steps, **settings):
+        calls.append((output_dir, tesr_path, n_steps, settings))
+        return {"complete": True}
+
+    module_name = (
+        "src.pf.tasks.stochastic_gradient."
+        "run_hard_v2_vgg_spatial_induction_50step_5um"
+    )
+    monkeypatch.setattr(f"{module_name}.run", fake)
+    result = lr01_100_runner.run("out", "input.tesr", n_steps=2)
+    assert result == {"complete": True}
+    assert calls == [
+        (
+            "out",
+            "input.tesr",
+            2,
+            {
+                "n_updates": 100,
+                "learning_rate": 0.1,
+                "artifact_prefix": "vgg_spatial_induction_lr01_5um",
+                "task_name": lr01_100_runner.TASK_NAME,
+                "snapshot_updates": (0, 20, 50, 100),
+            },
+        )
+    ]
+
+
+def test_lr01_100_updates_make_101_states():
+    record = _record()
+    best_image, _ = update_best(None, record, 0, key="image_loss")
+    best_boundary, _ = update_best(
+        None, record, 0, key="normalized_boundary"
+    )
+    rows = [
+        history_row(index, record, best_image, best_boundary)
+        for index in range(lr01_100_runner.N_UPDATES)
+    ]
+    rows.append(
+        history_row(
+            lr01_100_runner.N_UPDATES,
+            _record(gradient=None),
+            best_image,
+            best_boundary,
+        )
+    )
+    validate_complete_history(rows, n_updates=lr01_100_runner.N_UPDATES)
+    assert len(rows) == 101
+    assert rows[-1]["gradient_norm"] == ""
+    assert rows[-1]["gradient_runtime_seconds"] == ""
+
+
+def test_snapshot_updates_are_sorted_deduplicated_and_bounded():
+    assert normalize_snapshot_updates(
+        (100, 20, 50, 20, 0), n_updates=100
+    ) == (0, 20, 50, 100)
+    with np.testing.assert_raises(ValueError):
+        normalize_snapshot_updates((101,), n_updates=100)
+    assert missing_snapshot_updates(
+        (0, 20, 50, 100), {0: "initial", 20: "best", 100: "final"}
+    ) == (50,)
+
+
+def test_gradient_behavior_reports_exact_zero_intervals_and_reappearances():
+    rows = [
+        {
+            "update": 0,
+            "gradient_norm": 2.0,
+            "gradient_qP": 1.0,
+            "gradient_qv": -1.0,
+            "power_W": 190.0,
+            "velocity_mm_per_s": 700.0,
+        },
+        {
+            "update": 1,
+            "gradient_norm": 0.0,
+            "gradient_qP": 0.0,
+            "gradient_qv": 0.0,
+            "power_W": 210.0,
+            "velocity_mm_per_s": 630.0,
+        },
+        {
+            "update": 2,
+            "gradient_norm": 0.0,
+            "gradient_qP": 0.0,
+            "gradient_qv": 0.0,
+            "power_W": 225.0,
+            "velocity_mm_per_s": 590.0,
+        },
+        {
+            "update": 3,
+            "gradient_norm": 1.0e-12,
+            "gradient_qP": 0.6e-12,
+            "gradient_qv": -0.8e-12,
+            "power_W": 236.0,
+            "velocity_mm_per_s": 562.0,
+        },
+        {
+            "update": 4,
+            "gradient_norm": "",
+            "gradient_qP": "",
+            "gradient_qv": "",
+            "power_W": 240.0,
+            "velocity_mm_per_s": 550.0,
+        },
+    ]
+    behavior = gradient_behavior(rows)
+    assert behavior["first_exact_zero_update"] == 1
+    assert behavior["exact_zero_intervals"] == [[1, 2]]
+    assert behavior["nonzero_reappearances_after_first_zero"] == [
+        {
+            "update": 3,
+            "gradient_norm": 1.0e-12,
+            "gradient_qP": 0.6e-12,
+            "gradient_qv": -0.8e-12,
+            "power_W": 236.0,
+            "velocity_mm_per_s": 562.0,
+        }
+    ]
 
 
 def test_weighted_vgg_custom_vjp_uses_fixed_boundary_gradient(monkeypatch):
