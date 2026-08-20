@@ -207,15 +207,22 @@ def _morphology_fields(problem, result, colors):
     shape = tuple(int(value) for value in problem["shape_zyx"])
     eta = np.asarray(result["eta"])
     eta_grid = eta.reshape((*shape, eta.shape[-1]))
-    phi = np.sum(eta_grid, axis=-1)
-    dominant = np.argmax(eta_grid, axis=-1)
-    final_solid = phi >= SOLID_PHI_MIN
     liquidus = float(problem["config"].nucleation.liquidus_temperature)
-    melted = np.asarray(result["maximum_temperature"]).reshape(shape) >= liquidus
     y_index = int(problem["xz_index"])
-    dominant_xz = dominant[:, y_index, :]
-    solid_xz = final_solid[:, y_index, :]
-    melted_xz = melted[:, y_index, :]
+    return _morphology_fields_from_xz(
+        eta_grid[:, y_index, :, :],
+        np.asarray(result["maximum_temperature"]).reshape(shape)[:, y_index, :],
+        liquidus,
+        colors,
+    )
+
+
+def _morphology_fields_from_xz(eta_xz, maximum_temperature_xz, liquidus, colors):
+    eta_values = np.asarray(eta_xz)
+    phi = np.sum(eta_values, axis=-1)
+    dominant_xz = np.argmax(eta_values, axis=-1)
+    solid_xz = phi >= SOLID_PHI_MIN
+    melted_xz = np.asarray(maximum_temperature_xz) >= float(liquidus)
     boundary = hard_orientation_boundary(dominant_xz, solid_xz)
     return {
         "orientation_rgb": _orientation_rgb(
@@ -251,28 +258,46 @@ def _save_loss_figure(path, trajectory):
 
 
 def _save_morphology_figure(path, problem, panels, colors):
+    field_panels = tuple(
+        (
+            label,
+            process,
+            _morphology_fields(problem, result, colors),
+        )
+        for label, process, result in panels
+    )
+    _save_morphology_fields_figure(path, field_panels)
+
+
+def _save_morphology_fields_figure(path, panels):
+    if not panels:
+        raise ValueError("at least one morphology panel is required")
+    panel_count = len(panels)
     figure, axes = plt.subplots(
         1,
-        3,
-        figsize=(183.0 / 25.4, 48.0 / 25.4),
+        panel_count,
+        squeeze=False,
+        figsize=(61.0 * panel_count / 25.4, 48.0 / 25.4),
         gridspec_kw={"wspace": 0.18},
     )
-    for index, (label, process, result) in enumerate(panels):
+    axes = axes[0]
+    for index, (label, process, fields) in enumerate(panels):
         _draw_morphology(
             axes[index],
-            _morphology_fields(problem, result, colors),
+            fields,
             show_x=True,
             show_z=index == 0,
         )
         axes[index].text(
             0.5,
             1.07,
-            f"{label}: P={process[0]:.1f} W, v={process[1]:.1f} mm/s",
+            f"{label}\nP={process[0]:.1f} W, v={process[1]:.1f} mm/s",
             transform=axes[index].transAxes,
             ha="center",
             va="bottom",
             fontsize=7.0,
             color="#111111",
+            linespacing=1.05,
         )
     figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
     plt.close(figure)

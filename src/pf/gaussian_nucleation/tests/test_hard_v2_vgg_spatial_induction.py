@@ -1,5 +1,6 @@
 import jax
 import jax.numpy as jnp
+import matplotlib.pyplot as plt
 import numpy as np
 
 from src.pf.tasks.stochastic_gradient import (
@@ -21,6 +22,12 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5
     process_from_q,
     update_best,
     validate_complete_history,
+)
+from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
+    _save_morphology_fields_figure,
+)
+from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_snapshot_export_5um import (
+    selected_updates,
 )
 from src.pf.vgg_design import vgg_bridge
 
@@ -303,6 +310,31 @@ def test_gradient_behavior_reports_exact_zero_intervals_and_reappearances():
             "velocity_mm_per_s": 562.0,
         }
     ]
+
+
+def test_snapshot_selection_adds_scientific_best_once():
+    rows = [
+        {"update": str(update), "image_loss": str(2.0 - 0.01 * update), "melt_guard": "0"}
+        for update in range(101)
+    ]
+    rows[53]["image_loss"] = "0.5"
+    assert selected_updates(rows) == (0, 20, 50, 53, 100)
+
+
+def test_morphology_figure_supports_five_panels(tmp_path):
+    fields = {
+        "orientation_rgb": np.ones((2, 4, 3), dtype=np.float32),
+        "boundary_rgba": np.zeros((2, 4, 4), dtype=np.float32),
+        "melted_xz": np.ones((2, 4), dtype=bool),
+    }
+    panels = tuple(
+        (f"State {index}", (190.0 + index, 700.0 - index), fields)
+        for index in range(5)
+    )
+    path = tmp_path / "five-panels.png"
+    _save_morphology_fields_figure(path, panels)
+    assert path.is_file() and path.stat().st_size > 0
+    assert not plt.get_fignums()
 
 
 def test_weighted_vgg_custom_vjp_uses_fixed_boundary_gradient(monkeypatch):
