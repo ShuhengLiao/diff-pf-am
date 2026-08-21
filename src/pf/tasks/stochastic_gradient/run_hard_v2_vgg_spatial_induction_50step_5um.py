@@ -820,26 +820,51 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
         sharex=True,
         gridspec_kw={"hspace": 0.10, "height_ratios": (1.15, 1.0)},
     )
-    axes[0].plot(
+    image_line = axes[0].plot(
         updates, image, color="#2166AC", linewidth=1.45, label="Image loss"
-    )
-    axes[0].plot(
-        updates,
-        boundary,
-        color="#B23A48",
-        linewidth=1.35,
-        label="Boundary loss",
-    )
-    axes[0].plot(
+    )[0]
+    total_line = axes[0].plot(
         updates,
         total,
         color="#202124",
         linewidth=1.1,
         linestyle=(0, (4, 2)),
         label="Total loss",
+    )[0]
+    boundary_axis = axes[0].twinx()
+    boundary_line = boundary_axis.plot(
+        updates,
+        boundary,
+        color="#B23A48",
+        linewidth=1.35,
+        label="Boundary loss",
+    )[0]
+    axes[0].set_ylabel("Image / total loss")
+    boundary_axis.set_ylabel("Boundary loss", color="#B23A48")
+    boundary_axis.grid(False)
+    boundary_axis.tick_params(
+        axis="y",
+        direction="in",
+        width=0.88,
+        length=3.0,
+        left=False,
+        right=True,
+        labelleft=False,
+        labelright=True,
+        colors="#B23A48",
     )
-    axes[0].set_ylabel("Loss")
-    axes[0].legend(loc="best", ncol=3, fontsize=6.5, frameon=False)
+    for name, spine in boundary_axis.spines.items():
+        spine.set_visible(name == "right")
+        spine.set_color("#202124")
+        spine.set_linewidth(0.88)
+    axes[0].legend(
+        (image_line, boundary_line, total_line),
+        ("Image loss", "Boundary loss", "Total loss"),
+        loc="best",
+        ncol=3,
+        fontsize=6.5,
+        frameon=False,
+    )
     axes[1].plot(
         gradient_updates,
         gradient_display,
