@@ -155,6 +155,11 @@ def _guard_tau_anchor(g0_K, g1_K):
     )
 
 
+def _diagnostic_timing_tau(tau, event_id, timing_offsets):
+    """Keep the selected event primal and expose only its timing offset."""
+    return jax.lax.stop_gradient(tau) + timing_offsets[event_id]
+
+
 def make_hard_v2_backward_forward(
     problem,
     *,
@@ -168,6 +173,8 @@ def make_hard_v2_backward_forward(
     remat_chunks_per_block=16,
     pf_integrator="baseline",
     fixed_pf_parameters=None,
+    timing_diagnostic=False,
+    stop_pf_temperature_gradient=False,
 ):
     """Build the exact hard primal with the selected fire sensitivity.
 
@@ -193,6 +200,8 @@ def make_hard_v2_backward_forward(
         raise ValueError("three-level rematerialization sizes must be positive")
     if pf_integrator == "custom_vjp" and fixed_pf_parameters is None:
         raise ValueError("custom_vjp requires fixed_pf_parameters")
+    timing_diagnostic = bool(timing_diagnostic)
+    stop_pf_temperature_gradient = bool(stop_pf_temperature_gradient)
     if backward_kind == "st":
         fire_amplitude = hard_fire_st_amplitude
     elif backward_kind == "local_fd":
@@ -240,7 +249,19 @@ def make_hard_v2_backward_forward(
     ac_substeps = int(problem["sphere_config"].ac_substeps)
     thermal_guard = jnp.asarray(1.0, dtype=initial_eta.dtype)
 
-    def forward(process, parameters):
+    def forward(process, parameters, timing_offsets=None):
+        if timing_diagnostic:
+            timing_offsets = jnp.asarray(
+                timing_offsets, dtype=initial_eta.dtype
+            )
+            if timing_offsets.shape != (accepted,):
+                raise ValueError(
+                    "timing_offsets must match the accepted candidate count"
+                )
+        elif timing_offsets is not None:
+            raise ValueError(
+                "timing_offsets require timing_diagnostic=True"
+            )
         critical = truncated_gaussian_undercooling(
             stencil.threshold_uniform[:accepted],
             parameters.mean_undercooling_K,
@@ -282,6 +303,16 @@ def make_hard_v2_backward_forward(
             temperature_next = jnp.asarray(
                 jnp.reshape(temperature(step_id + 1, process), (-1,)),
                 dtype=initial_eta.dtype,
+            )
+            pf_temperature_previous = (
+                jax.lax.stop_gradient(temperature_previous)
+                if stop_pf_temperature_gradient
+                else temperature_previous
+            )
+            pf_temperature_next = (
+                jax.lax.stop_gradient(temperature_next)
+                if stop_pf_temperature_gradient
+                else temperature_next
             )
             previous_site = temperature_previous[site_indices]
             next_site = temperature_next[site_indices]
@@ -353,6 +384,10 @@ def make_hard_v2_backward_forward(
                 event_eta, fraction_start, event_state, event_blocked = event_value
                 event_id = leading_ids[slot]
                 tau = leading_tau[slot]
+                if timing_diagnostic:
+                    tau = _diagnostic_timing_tau(
+                        tau, event_id, timing_offsets
+                    )
 
                 def process_event(current):
                     current_eta, current_fraction, current_state, current_blocked = (
@@ -366,16 +401,16 @@ def make_hard_v2_backward_forward(
                     )
                     committed_eta = integrate(
                         current_eta,
-                        temperature_previous,
-                        temperature_next,
+                        pf_temperature_previous,
+                        pf_temperature_next,
                         parameters,
                         current_fraction,
                         committed_fraction,
                     )
                     probe_eta = integrate(
                         committed_eta,
-                        temperature_previous,
-                        temperature_next,
+                        pf_temperature_previous,
+                        pf_temperature_next,
                         parameters,
                         committed_fraction,
                         tau,
@@ -446,8 +481,8 @@ def make_hard_v2_backward_forward(
             )
             eta_next = integrate(
                 eta_events,
-                temperature_previous,
-                temperature_next,
+                pf_temperature_previous,
+                pf_temperature_next,
                 parameters,
                 last_fraction,
                 jnp.asarray(1.0, dtype=initial_eta.dtype),

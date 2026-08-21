@@ -12,6 +12,9 @@ from src.pf.gaussian_nucleation.hard_v2.backward import (
     hard_fire_st_amplitude,
     hard_fire_time_only_amplitude,
 )
+from src.pf.gaussian_nucleation.hard_v2.backward_solver import (
+    _diagnostic_timing_tau,
+)
 from src.pf.gaussian_nucleation.hard_v2.event import (
     exact_crossing_fraction,
     should_resolve_raw,
@@ -142,3 +145,31 @@ def test_time_only_stops_fire_gradient_but_keeps_exact_tau_gradient():
     tau_gradient = jax.grad(timing_objective)(x[1:3])
     assert np.all(np.isfinite(np.asarray(tau_gradient)))
     assert np.all(np.asarray(tau_gradient) != 0.0)
+
+
+def test_diagnostic_timing_offset_keeps_primal_and_owns_the_tangent():
+    tau = jnp.asarray(0.375, dtype=jnp.float32)
+    offsets = jnp.zeros((4,), dtype=jnp.float32)
+    event_id = jnp.asarray(2, dtype=jnp.int32)
+    value, tangent = jax.jvp(
+        lambda base, delta: _diagnostic_timing_tau(
+            base, event_id, delta
+        ),
+        (tau, offsets),
+        (jnp.asarray(1.0), jnp.asarray((0.0, 0.0, 3.0, 0.0))),
+    )
+    np.testing.assert_array_equal(np.asarray(value), np.asarray(tau))
+    np.testing.assert_array_equal(np.asarray(tangent), 3.0)
+
+    _, pullback = jax.vjp(
+        lambda base, delta: _diagnostic_timing_tau(
+            base, event_id, delta
+        ),
+        tau,
+        offsets,
+    )
+    tau_bar, offsets_bar = pullback(jnp.asarray(2.0, dtype=jnp.float32))
+    np.testing.assert_array_equal(np.asarray(tau_bar), 0.0)
+    np.testing.assert_array_equal(
+        np.asarray(offsets_bar), np.asarray((0.0, 0.0, 2.0, 0.0))
+    )
