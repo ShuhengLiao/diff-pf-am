@@ -4,11 +4,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from src.pf.tasks.stochastic_gradient import (
+    run_hard_v2_vgg_spatial_induction_beta10_50step_5um as beta10_runner,
     run_hard_v2_vgg_spatial_induction_lr01_20step_5um as lr01_runner,
     run_hard_v2_vgg_spatial_induction_lr01_100step_5um as lr01_100_runner,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5um import (
+    BOUNDARY_BETA,
     CAPACITY,
+    GRADIENT_RELEVANCE_TOLERANCE,
     INITIAL_PROCESS,
     LEARNING_RATE,
     N_UPDATES,
@@ -60,6 +63,7 @@ def test_frozen_configuration_and_process_mapping():
     assert TARGET_PROCESS == (310.0, 300.0)
     assert CAPACITY == 16
     assert N_UPDATES == 50
+    assert BOUNDARY_BETA == 100.0
     np.testing.assert_allclose(process_from_q(jnp.zeros(2)), INITIAL_PROCESS)
     np.testing.assert_allclose(
         process_from_q(jnp.log(jnp.asarray((2.0, 0.5)))),
@@ -133,6 +137,9 @@ def test_50_updates_make_51_states_with_empty_final_gradient():
     assert len(rows) == 51
     assert rows[-1]["gradient_norm"] == ""
     assert rows[-1]["gradient_runtime_seconds"] == ""
+    assert rows[-1]["qP_plus_qv"] == 0.0
+    assert rows[-1]["delta_qP"] == 0.0
+    assert rows[-1]["delta_qv"] == 0.0
 
 
 def test_lr01_runner_fixes_twenty_updates_and_preserves_old_defaults(monkeypatch):
@@ -243,6 +250,47 @@ def test_lr01_100_updates_make_101_states():
     assert rows[-1]["gradient_runtime_seconds"] == ""
 
 
+def test_beta10_runner_fixes_only_requested_experiment_settings(monkeypatch):
+    calls = []
+
+    def fake(output_dir, tesr_path, n_steps, **settings):
+        calls.append((output_dir, tesr_path, n_steps, settings))
+        return {"complete": True}
+
+    module_name = (
+        "src.pf.tasks.stochastic_gradient."
+        "run_hard_v2_vgg_spatial_induction_50step_5um"
+    )
+    monkeypatch.setattr(f"{module_name}.run", fake)
+    result = beta10_runner.run("out", "input.tesr", n_steps=2)
+    assert result == {"complete": True}
+    assert calls == [
+        (
+            "out",
+            "input.tesr",
+            2,
+            {
+                "n_updates": 50,
+                "learning_rate": 0.1,
+                "artifact_prefix": "vgg_spatial_induction_beta10_lr01_5um",
+                "task_name": beta10_runner.TASK_NAME,
+                "snapshot_updates": (0, 10, 20, 30, 40, 50),
+                "boundary_beta": 10.0,
+                "expected_normalizers": beta10_runner.EXPECTED_NORMALIZERS,
+                "expected_q0_gradient": beta10_runner.EXPECTED_Q0_GRADIENT,
+            },
+        )
+    ]
+    np.testing.assert_allclose(
+        beta10_runner.EXPECTED_NORMALIZERS,
+        (3.373704671859741, 12.210241317749023, 0.1514369457511844),
+    )
+    np.testing.assert_allclose(
+        beta10_runner.EXPECTED_Q0_GRADIENT,
+        (-1.1464251279830933, 3.6544408798217773),
+    )
+
+
 def test_snapshot_updates_are_sorted_deduplicated_and_bounded():
     assert normalize_snapshot_updates(
         (100, 20, 50, 20, 0), n_updates=100
@@ -310,6 +358,10 @@ def test_gradient_behavior_reports_exact_zero_intervals_and_reappearances():
             "velocity_mm_per_s": 562.0,
         }
     ]
+    assert behavior["relevance_tolerance"] == GRADIENT_RELEVANCE_TOLERANCE
+    assert behavior["relevant_gradient_updates"] == [0]
+    assert behavior["irrelevant_gradient_intervals"] == [[1, 3]]
+    assert behavior["last_ten_gradient_range"]["relevant_count"] == 1
 
 
 def test_snapshot_selection_adds_scientific_best_once():

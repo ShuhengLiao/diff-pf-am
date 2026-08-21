@@ -257,7 +257,7 @@ def _save_loss_figure(path, trajectory):
     plt.close(figure)
 
 
-def _save_morphology_figure(path, problem, panels, colors):
+def _save_morphology_figure(path, problem, panels, colors, *, dpi=600):
     field_panels = tuple(
         (
             label,
@@ -266,10 +266,10 @@ def _save_morphology_figure(path, problem, panels, colors):
         )
         for label, process, result in panels
     )
-    _save_morphology_fields_figure(path, field_panels)
+    _save_morphology_fields_figure(path, field_panels, dpi=dpi)
 
 
-def _save_morphology_fields_figure(path, panels):
+def _save_morphology_fields_figure(path, panels, *, dpi=600):
     if not panels:
         raise ValueError("at least one morphology panel is required")
     panel_count = len(panels)
@@ -299,7 +299,7 @@ def _save_morphology_fields_figure(path, panels):
             color="#111111",
             linespacing=1.05,
         )
-    figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
+    figure.savefig(path, dpi=dpi, bbox_inches="tight", facecolor="white")
     plt.close(figure)
 
 

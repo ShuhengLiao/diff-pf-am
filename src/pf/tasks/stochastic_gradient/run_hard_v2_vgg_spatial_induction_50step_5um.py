@@ -81,11 +81,15 @@ MELT_GUARD_ZERO_TOLERANCE = 1.0e-12
 TARGET_IMAGE_TOLERANCE = 1.0e-8
 INITIAL_IMAGE_RTOL = 1.0e-5
 INITIAL_IMAGE_ATOL = 1.0e-6
+GRADIENT_RELEVANCE_TOLERANCE = 1.0e-12
 
 CSV_FIELDS = (
     "update",
     "qP",
     "qv",
+    "delta_qP",
+    "delta_qv",
+    "qP_plus_qv",
     "power_W",
     "velocity_mm_per_s",
     "total_loss",
@@ -183,6 +187,7 @@ def update_best(best, record, update, *, key):
     output = {
         "update": int(update),
         "q": np.asarray(record["q"], dtype=np.float64).tolist(),
+        "qP_plus_qv": float(np.sum(np.asarray(record["q"], dtype=np.float64))),
         "process": np.asarray(record["process"], dtype=np.float64).tolist(),
         "image_loss": float(record["image_loss"]),
         "normalized_style": float(record["normalized_style"]),
@@ -201,12 +206,18 @@ def update_best(best, record, update, *, key):
     return output, True
 
 
-def history_row(update, record, best_image, best_boundary):
+def history_row(update, record, best_image, best_boundary, delta_q=(0.0, 0.0)):
     gradient = record["gradient"]
+    delta = np.asarray(delta_q, dtype=np.float64)
+    if delta.shape != (2,) or not np.all(np.isfinite(delta)):
+        raise ValueError("delta_q must contain two finite values")
     return {
         "update": int(update),
         "qP": float(record["q"][0]),
         "qv": float(record["q"][1]),
+        "delta_qP": float(delta[0]),
+        "delta_qv": float(delta[1]),
+        "qP_plus_qv": float(record["q"][0] + record["q"][1]),
         "power_W": float(record["process"][0]),
         "velocity_mm_per_s": float(record["process"][1]),
         "total_loss": float(record["total_loss"]),
@@ -256,6 +267,29 @@ def validate_complete_history(rows, n_updates=N_UPDATES):
         )
     ):
         raise RuntimeError("final pure-hard state must have empty gradient fields")
+    trajectory = np.asarray(
+        [
+            (
+                float(row["qP"]),
+                float(row["qv"]),
+                float(row["delta_qP"]),
+                float(row["delta_qv"]),
+                float(row["qP_plus_qv"]),
+            )
+            for row in rows
+        ],
+        dtype=np.float64,
+    )
+    if not np.all(np.isfinite(trajectory)):
+        raise RuntimeError("q trajectory fields must be finite")
+    if not np.allclose(trajectory[:, 4], trajectory[:, 0] + trajectory[:, 1]):
+        raise RuntimeError("qP_plus_qv does not match the q trajectory")
+    if not np.allclose(trajectory[0, 2:4], 0.0):
+        raise RuntimeError("update 0 must have zero q deltas")
+    if not np.allclose(
+        trajectory[1:, 2:4], np.diff(trajectory[:, :2], axis=0)
+    ):
+        raise RuntimeError("q deltas do not match consecutive q states")
 
 
 def _jsonable(value):
@@ -301,13 +335,20 @@ def _write_history(path, rows):
     temporary.replace(path)
 
 
-def _boundary_image(eta, shape, fixed_roi, bounding_box):
+def _boundary_image(
+    eta,
+    shape,
+    fixed_roi,
+    bounding_box,
+    *,
+    boundary_beta=BOUNDARY_BETA,
+):
     return np.asarray(
         roi_soft_boundary(
             jnp.asarray(_eta_xz(eta, shape)),
             jnp.asarray(fixed_roi, dtype=jnp.float32),
             bounding_box,
-            beta=BOUNDARY_BETA,
+            beta=boundary_beta,
         ),
         dtype=np.float32,
     )
@@ -369,8 +410,15 @@ def _hard_record(
     shape,
     spacing_um,
     boundary_mask,
+    boundary_beta,
 ):
-    boundary = _boundary_image(result["eta"], shape, fixed_roi, bounding_box)
+    boundary = _boundary_image(
+        result["eta"],
+        shape,
+        fixed_roi,
+        bounding_box,
+        boundary_beta=boundary_beta,
+    )
     components = vgg_bridge.components_np(boundary[None, ...])
     boundary_mse = _boundary_mse(boundary, target_boundary)
     normalized = normalized_image_components(
@@ -470,10 +518,54 @@ def gradient_behavior(rows):
                         "velocity_mm_per_s": float(row["velocity_mm_per_s"]),
                     }
                 )
+    relevant_updates = [
+        int(row["update"])
+        for row in gradient_rows
+        if float(row["gradient_norm"]) > GRADIENT_RELEVANCE_TOLERANCE
+    ]
+    irrelevant_updates = [
+        int(row["update"])
+        for row in gradient_rows
+        if float(row["gradient_norm"]) <= GRADIENT_RELEVANCE_TOLERANCE
+    ]
+    irrelevant_intervals = []
+    for update in irrelevant_updates:
+        if not irrelevant_intervals or update != irrelevant_intervals[-1][1] + 1:
+            irrelevant_intervals.append([update, update])
+        else:
+            irrelevant_intervals[-1][1] = update
+    checkpoints = {}
+    for row in gradient_rows:
+        update = int(row["update"])
+        if update in (0, 1, 2, 10, 20, 30, 40, 49):
+            checkpoints[str(update)] = {
+                "gradient_norm": float(row["gradient_norm"]),
+                "gradient_qP": float(row["gradient_qP"]),
+                "gradient_qv": float(row["gradient_qv"]),
+            }
+    late_rows = gradient_rows[-10:]
+    late_norms = np.asarray(
+        [float(row["gradient_norm"]) for row in late_rows], dtype=np.float64
+    )
     return {
         "first_exact_zero_update": first_zero,
         "exact_zero_intervals": zero_intervals,
         "nonzero_reappearances_after_first_zero": reappearances,
+        "relevance_tolerance": GRADIENT_RELEVANCE_TOLERANCE,
+        "relevant_gradient_update_count": len(relevant_updates),
+        "relevant_gradient_updates": relevant_updates,
+        "irrelevant_gradient_intervals": irrelevant_intervals,
+        "checkpoint_gradients": checkpoints,
+        "last_ten_gradient_range": {
+            "first_update": int(late_rows[0]["update"]),
+            "last_update": int(late_rows[-1]["update"]),
+            "minimum": float(np.min(late_norms)),
+            "maximum": float(np.max(late_norms)),
+            "median": float(np.median(late_norms)),
+            "relevant_count": int(
+                np.count_nonzero(late_norms > GRADIENT_RELEVANCE_TOLERANCE)
+            ),
+        },
     }
 
 
@@ -500,12 +592,21 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES):
     best_boundary = np.asarray(
         [row["best_boundary_so_far"] for row in rows], dtype=np.float64
     )
+    gradient_rows = [row for row in rows if row["gradient_norm"] != ""]
+    gradient_updates = np.asarray(
+        [row["update"] for row in gradient_rows], dtype=np.int32
+    )
+    gradient_norm = np.asarray(
+        [row["gradient_norm"] for row in gradient_rows], dtype=np.float64
+    )
+    display_floor = float(np.nextafter(np.float32(0.0), np.float32(1.0)))
+    gradient_display = np.maximum(gradient_norm, display_floor)
     figure, axes = plt.subplots(
-        2,
+        3,
         1,
-        figsize=(89.0 / 25.4, 92.0 / 25.4),
+        figsize=(110.0 / 25.4, 120.0 / 25.4),
         sharex=True,
-        gridspec_kw={"hspace": 0.12},
+        gridspec_kw={"hspace": 0.10},
     )
     axes[0].plot(updates, image, color="#7A8793", linewidth=1.0, label="Raw")
     axes[0].plot(
@@ -522,11 +623,19 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES):
         label="Best-so-far",
     )
     axes[1].set_ylabel("Boundary loss")
-    axes[1].set_xlabel("Update")
+    axes[2].plot(
+        gradient_updates,
+        gradient_display,
+        color="#3C5488",
+        linewidth=1.25,
+    )
+    axes[2].set_yscale("log")
+    axes[2].set_ylabel(r"$\|dL/dq\|_2$")
+    axes[2].set_xlabel("Update")
     for axis in axes:
         axis.set_xlim(0, n_updates)
         _style_axis(axis)
-    figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
+    figure.savefig(path, dpi=400, bbox_inches="tight", facecolor="white")
     plt.close(figure)
 
 
@@ -540,6 +649,9 @@ def run(
     artifact_prefix=None,
     task_name="Stage V2-4F high-contrast spatial VGG induction POC",
     snapshot_updates=(),
+    boundary_beta=BOUNDARY_BETA,
+    expected_normalizers=None,
+    expected_q0_gradient=None,
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
 
@@ -551,6 +663,8 @@ def run(
         raise ValueError("n_updates must be a positive integer")
     if not np.isfinite(learning_rate) or learning_rate <= 0.0:
         raise ValueError("learning_rate must be positive and finite")
+    if not np.isfinite(boundary_beta) or boundary_beta <= 0.0:
+        raise ValueError("boundary_beta must be positive and finite")
     if artifact_prefix is not None and (
         not isinstance(artifact_prefix, str) or not artifact_prefix
     ):
@@ -629,9 +743,19 @@ def run(
     )
     bounding_box = roi_bounding_box(fixed_roi, padding=1)
     initial_boundary = _boundary_image(
-        initial["eta"], shape, fixed_roi, bounding_box
+        initial["eta"],
+        shape,
+        fixed_roi,
+        bounding_box,
+        boundary_beta=boundary_beta,
     )
-    target_boundary = _boundary_image(target["eta"], shape, fixed_roi, bounding_box)
+    target_boundary = _boundary_image(
+        target["eta"],
+        shape,
+        fixed_roi,
+        bounding_box,
+        boundary_beta=boundary_beta,
+    )
     configure_vgg_target(target_boundary, device="cpu")
     initial_components = vgg_bridge.components_np(initial_boundary[None, ...])
     target_components = vgg_bridge.components_np(target_boundary[None, ...])
@@ -698,7 +822,7 @@ def run(
             _eta_xz(result["eta"], shape),
             fixed_roi_device,
             bounding_box,
-            beta=BOUNDARY_BETA,
+            beta=boundary_beta,
         )
         weighted_vgg, (style_loss, content_loss) = (
             vgg_bridge.weighted_vgg_loss_with_aux(
@@ -735,6 +859,24 @@ def run(
     (_, q0_auxiliary), q0_gradient = pending_value
     q0_gradient_host = np.asarray(q0_gradient, dtype=np.float64)
     q0_image = float(q0_auxiliary["image_loss"])
+    normalizers_match_expected = True
+    if expected_normalizers is not None:
+        expected = np.asarray(expected_normalizers, dtype=np.float64)
+        normalizers_match_expected = bool(
+            expected.shape == (3,)
+            and np.all(np.isfinite(expected))
+            and np.allclose(normalizers, expected, rtol=1.0e-5, atol=1.0e-6)
+        )
+    q0_gradient_matches_expected = True
+    if expected_q0_gradient is not None:
+        expected = np.asarray(expected_q0_gradient, dtype=np.float64)
+        q0_gradient_matches_expected = bool(
+            expected.shape == (2,)
+            and np.all(np.isfinite(expected))
+            and np.allclose(
+                q0_gradient_host, expected, rtol=1.0e-5, atol=1.0e-6
+            )
+        )
     gate_checks = {
         **endpoint_image_gate(
             initial_image["image_loss"],
@@ -756,6 +898,8 @@ def run(
             and _backward_result_valid(q0_auxiliary)
         ),
         "pf_custom_vjp": True,
+        "expected_normalizers": normalizers_match_expected,
+        "expected_q0_gradient": q0_gradient_matches_expected,
     }
     gate_report = {
         "passed": bool(all(gate_checks.values())),
@@ -788,6 +932,7 @@ def run(
     best_boundary = None
     image_refreshes = []
     boundary_refreshes = []
+    previous_q = None
     for update in range(n_updates):
         if update == 0:
             value, elapsed = pending_value, pending_elapsed
@@ -816,7 +961,22 @@ def run(
             boundary_refreshes.append(
                 {"update": update, "normalized_boundary": record["normalized_boundary"]}
             )
-        history.append(history_row(update, record, best_image, best_boundary))
+        current_q = np.asarray(record["q"], dtype=np.float64)
+        delta_q = (
+            np.zeros(2, dtype=np.float64)
+            if previous_q is None
+            else current_q - previous_q
+        )
+        history.append(
+            history_row(
+                update,
+                record,
+                best_image,
+                best_boundary,
+                delta_q=delta_q,
+            )
+        )
+        previous_q = current_q
         _write_history(history_path, history)
         _write_json(
             summary_path,
@@ -852,6 +1012,7 @@ def run(
         shape=shape,
         spacing_um=spacing_um,
         boundary_mask=boundary_mask,
+        boundary_beta=boundary_beta,
     )
     best_image, image_refreshed = update_best(
         best_image, final_record, n_updates, key="image_loss"
@@ -870,7 +1031,16 @@ def run(
                 "normalized_boundary": final_record["normalized_boundary"],
             }
         )
-    history.append(history_row(n_updates, final_record, best_image, best_boundary))
+    final_q = np.asarray(final_record["q"], dtype=np.float64)
+    history.append(
+        history_row(
+            n_updates,
+            final_record,
+            best_image,
+            best_boundary,
+            delta_q=final_q - previous_q,
+        )
+    )
     validate_complete_history(history, n_updates=n_updates)
     _write_history(history_path, history)
 
@@ -898,6 +1068,7 @@ def run(
         shape=shape,
         spacing_um=spacing_um,
         boundary_mask=boundary_mask,
+        boundary_beta=boundary_beta,
     )
     if not np.isclose(
         best_record["image_loss"], best_image["image_loss"], rtol=1.0e-5, atol=1.0e-6
@@ -917,6 +1088,7 @@ def run(
             ("Target", TARGET_PROCESS, target),
         ),
         colors,
+        dpi=400,
     )
     cached_results = {
         0: initial,
@@ -951,6 +1123,9 @@ def run(
                 "update",
                 "qP",
                 "qv",
+                "delta_qP",
+                "delta_qv",
+                "qP_plus_qv",
                 "power_W",
                 "velocity_mm_per_s",
                 "image_loss",
@@ -975,6 +1150,7 @@ def run(
             problem,
             tuple(snapshot_panels),
             colors,
+            dpi=400,
         )
     initial_loss = float(history[0]["image_loss"])
     best_loss = float(best_image["image_loss"])
@@ -993,7 +1169,7 @@ def run(
             "mean_undercooling_K": MEAN_UNDERCOOLING_K,
             "std_undercooling_K": STD_UNDERCOOLING_K,
             "q_occ_max": Q_OCC_MAX,
-            "boundary_beta": BOUNDARY_BETA,
+            "boundary_beta": boundary_beta,
             "image_loss": "0.5*style/S0 + 0.5*content/C0 + boundary/B0",
             "pf_integrator": "custom_vjp",
             "backward_kind": "time_only",
