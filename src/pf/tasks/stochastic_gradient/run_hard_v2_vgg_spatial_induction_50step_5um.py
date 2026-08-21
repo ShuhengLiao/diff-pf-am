@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 import time
 
@@ -82,9 +83,13 @@ TARGET_IMAGE_TOLERANCE = 1.0e-8
 INITIAL_IMAGE_RTOL = 1.0e-5
 INITIAL_IMAGE_ATOL = 1.0e-6
 GRADIENT_RELEVANCE_TOLERANCE = 1.0e-12
+CHECKPOINT_SCHEMA_VERSION = 1
 
 CSV_FIELDS = (
     "update",
+    "global_update",
+    "segment_update",
+    "boundary_beta",
     "qP",
     "qv",
     "delta_qP",
@@ -94,6 +99,12 @@ CSV_FIELDS = (
     "velocity_mm_per_s",
     "total_loss",
     "image_loss",
+    "style_loss_raw",
+    "content_loss_raw",
+    "boundary_mse_raw",
+    "S0",
+    "C0",
+    "B0",
     "normalized_style",
     "normalized_content",
     "normalized_boundary",
@@ -206,13 +217,33 @@ def update_best(best, record, update, *, key):
     return output, True
 
 
-def history_row(update, record, best_image, best_boundary, delta_q=(0.0, 0.0)):
+def history_row(
+    update,
+    record,
+    best_image,
+    best_boundary,
+    delta_q=(0.0, 0.0),
+    *,
+    segment_start=0,
+    boundary_beta=BOUNDARY_BETA,
+    normalizers=(1.0, 1.0, 1.0),
+):
     gradient = record["gradient"]
     delta = np.asarray(delta_q, dtype=np.float64)
+    scales = np.asarray(normalizers, dtype=np.float64)
     if delta.shape != (2,) or not np.all(np.isfinite(delta)):
         raise ValueError("delta_q must contain two finite values")
+    if (
+        scales.shape != (3,)
+        or not np.all(np.isfinite(scales))
+        or np.any(scales <= 0.0)
+    ):
+        raise ValueError("normalizers must contain three positive finite values")
     return {
         "update": int(update),
+        "global_update": int(update),
+        "segment_update": int(update) - int(segment_start),
+        "boundary_beta": float(boundary_beta),
         "qP": float(record["q"][0]),
         "qv": float(record["q"][1]),
         "delta_qP": float(delta[0]),
@@ -222,6 +253,24 @@ def history_row(update, record, best_image, best_boundary, delta_q=(0.0, 0.0)):
         "velocity_mm_per_s": float(record["process"][1]),
         "total_loss": float(record["total_loss"]),
         "image_loss": float(record["image_loss"]),
+        "style_loss_raw": float(
+            record.get(
+                "style_loss_raw", record["normalized_style"] * scales[0]
+            )
+        ),
+        "content_loss_raw": float(
+            record.get(
+                "content_loss_raw", record["normalized_content"] * scales[1]
+            )
+        ),
+        "boundary_mse_raw": float(
+            record.get(
+                "boundary_mse_raw", record["normalized_boundary"] * scales[2]
+            )
+        ),
+        "S0": float(scales[0]),
+        "C0": float(scales[1]),
+        "B0": float(scales[2]),
         "normalized_style": float(record["normalized_style"]),
         "normalized_content": float(record["normalized_content"]),
         "normalized_boundary": float(record["normalized_boundary"]),
@@ -248,12 +297,15 @@ def history_row(update, record, best_image, best_boundary, delta_q=(0.0, 0.0)):
     }
 
 
-def validate_complete_history(rows, n_updates=N_UPDATES):
-    expected = int(n_updates)
+def validate_complete_history(rows, n_updates=N_UPDATES, *, segment_start=0):
+    expected = int(n_updates) - int(segment_start)
     if len(rows) != expected + 1:
         raise RuntimeError(f"expected {expected + 1} states, found {len(rows)}")
-    if [int(row["update"]) for row in rows] != list(range(expected + 1)):
-        raise RuntimeError(f"history updates must be exactly 0..{expected}")
+    expected_updates = list(range(int(segment_start), int(n_updates) + 1))
+    if [int(row["update"]) for row in rows] != expected_updates:
+        raise RuntimeError(
+            f"history updates must be exactly {segment_start}..{n_updates}"
+        )
     for row in rows[:-1]:
         if row["gradient_qP"] == "" or row["gradient_runtime_seconds"] == "":
             raise RuntimeError("optimization states must contain gradient fields")
@@ -284,9 +336,9 @@ def validate_complete_history(rows, n_updates=N_UPDATES):
         raise RuntimeError("q trajectory fields must be finite")
     if not np.allclose(trajectory[:, 4], trajectory[:, 0] + trajectory[:, 1]):
         raise RuntimeError("qP_plus_qv does not match the q trajectory")
-    if not np.allclose(trajectory[0, 2:4], 0.0):
+    if int(segment_start) == 0 and not np.allclose(trajectory[0, 2:4], 0.0):
         raise RuntimeError("update 0 must have zero q deltas")
-    if not np.allclose(
+    if len(rows) > 1 and not np.allclose(
         trajectory[1:, 2:4], np.diff(trajectory[:, :2], axis=0)
     ):
         raise RuntimeError("q deltas do not match consecutive q states")
@@ -306,10 +358,164 @@ def _jsonable(value):
     return value
 
 
-def _prepare_output(output_dir):
+def adam_checkpoint_configuration(
+    *, n_steps, learning_rate, boundary_beta, normalizers
+):
+    return {
+        "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "initial_process": INITIAL_PROCESS,
+        "target_process": TARGET_PROCESS,
+        "n_steps": int(n_steps),
+        "capacity": CAPACITY,
+        "mean_undercooling_K": MEAN_UNDERCOOLING_K,
+        "std_undercooling_K": STD_UNDERCOOLING_K,
+        "q_occ_max": Q_OCC_MAX,
+        "bank_sha256": EXPECTED_BANK_SHA256,
+        "boundary_beta": float(boundary_beta),
+        "normalizers": np.asarray(normalizers, dtype=np.float64).tolist(),
+        "image_loss": "0.5*style/S0 + 0.5*content/C0 + boundary/B0",
+        "pf_integrator": "custom_vjp",
+        "backward_kind": "time_only",
+        "remat_mode": "two_level",
+        "remat_chunk_steps": REMAT_CHUNK_STEPS,
+        "adam": {
+            "learning_rate": float(learning_rate),
+            "beta1": BETA1,
+            "beta2": BETA2,
+            "epsilon": ADAM_EPSILON,
+            "dtype": "float32",
+        },
+    }
+
+
+def save_adam_checkpoint(
+    path,
+    *,
+    q,
+    previous_q,
+    optimizer_state,
+    next_update,
+    segment_start,
+    history,
+    best_image,
+    best_boundary,
+    refreshes,
+    configuration,
+    accumulated_seconds,
+    resume_count,
+    resume_reference,
+):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    adam, empty = optimizer_state
+    if not isinstance(adam, optax.ScaleByAdamState) or not isinstance(
+        empty, optax.EmptyState
+    ):
+        raise TypeError("checkpoint only supports the frozen Optax Adam state")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("wb") as stream:
+        np.savez_compressed(
+            stream,
+            q=np.asarray(q, dtype=np.float32),
+            previous_q=np.asarray(previous_q, dtype=np.float32),
+            adam_count=np.asarray(adam.count, dtype=np.int32),
+            adam_mu=np.asarray(adam.mu, dtype=np.float32),
+            adam_nu=np.asarray(adam.nu, dtype=np.float32),
+            next_update=np.asarray(int(next_update), dtype=np.int32),
+            segment_start=np.asarray(int(segment_start), dtype=np.int32),
+            history_json=np.asarray(json.dumps(_jsonable(history), sort_keys=True)),
+            best_image_json=np.asarray(
+                json.dumps(_jsonable(best_image), sort_keys=True)
+            ),
+            best_boundary_json=np.asarray(
+                json.dumps(_jsonable(best_boundary), sort_keys=True)
+            ),
+            refreshes_json=np.asarray(
+                json.dumps(_jsonable(refreshes), sort_keys=True)
+            ),
+            configuration_json=np.asarray(
+                json.dumps(_jsonable(configuration), sort_keys=True)
+            ),
+            accumulated_seconds=np.asarray(float(accumulated_seconds)),
+            resume_count=np.asarray(int(resume_count), dtype=np.int32),
+            resume_reference_json=np.asarray(
+                json.dumps(_jsonable(resume_reference), sort_keys=True)
+            ),
+        )
+    os.replace(temporary, path)
+
+
+def load_adam_checkpoint(path, configuration):
+    with np.load(Path(path), allow_pickle=False) as archive:
+        stored_configuration = json.loads(
+            str(archive["configuration_json"].item())
+        )
+        if stored_configuration != _jsonable(configuration):
+            raise RuntimeError("checkpoint configuration does not match this run")
+        q = np.asarray(archive["q"], dtype=np.float32)
+        previous_q = np.asarray(archive["previous_q"], dtype=np.float32)
+        count = np.asarray(archive["adam_count"], dtype=np.int32)
+        mu = np.asarray(archive["adam_mu"], dtype=np.float32)
+        nu = np.asarray(archive["adam_nu"], dtype=np.float32)
+        next_update = int(archive["next_update"])
+        segment_start = int(archive["segment_start"])
+        history = json.loads(str(archive["history_json"].item()))
+        best_image = json.loads(str(archive["best_image_json"].item()))
+        best_boundary = json.loads(str(archive["best_boundary_json"].item()))
+        refreshes = json.loads(str(archive["refreshes_json"].item()))
+        accumulated_seconds = float(archive["accumulated_seconds"])
+        resume_count = int(archive["resume_count"])
+        resume_reference = json.loads(
+            str(archive["resume_reference_json"].item())
+        )
+    if q.shape != (2,) or previous_q.shape != (2,):
+        raise RuntimeError("checkpoint q arrays have the wrong shape")
+    if mu.shape != (2,) or nu.shape != (2,):
+        raise RuntimeError("checkpoint Adam arrays have the wrong shape")
+    if not all(
+        np.all(np.isfinite(values))
+        for values in (q, previous_q, mu, nu)
+    ):
+        raise RuntimeError("checkpoint contains non-finite Adam data")
+    if int(count) != next_update:
+        raise RuntimeError("checkpoint Adam count and next update differ")
+    if next_update < segment_start:
+        raise RuntimeError("checkpoint next update precedes its segment")
+    expected_updates = list(range(segment_start, next_update))
+    if [int(row["update"]) for row in history] != expected_updates:
+        raise RuntimeError("checkpoint segment history is not contiguous")
+    if any(row["gradient_qP"] == "" for row in history):
+        raise RuntimeError("checkpoint history contains a terminal row")
+    if not isinstance(refreshes, dict) or set(refreshes) != {"image", "boundary"}:
+        raise RuntimeError("checkpoint refresh history is invalid")
+    optimizer_state = (
+        optax.ScaleByAdamState(
+            count=jnp.asarray(count),
+            mu=jnp.asarray(mu),
+            nu=jnp.asarray(nu),
+        ),
+        optax.EmptyState(),
+    )
+    return {
+        "q": q,
+        "previous_q": previous_q,
+        "optimizer_state": optimizer_state,
+        "next_update": next_update,
+        "segment_start": segment_start,
+        "history": history,
+        "best_image": best_image,
+        "best_boundary": best_boundary,
+        "refreshes": refreshes,
+        "accumulated_seconds": accumulated_seconds,
+        "resume_count": resume_count,
+        "resume_reference": resume_reference,
+    }
+
+
+def _prepare_output(output_dir, *, resume_from=None):
     output = Path(output_dir).resolve()
     live_log = output / "logs" / "run.log"
-    if output.exists():
+    if resume_from is None and output.exists():
         existing = [
             path
             for path in output.rglob("*")
@@ -319,11 +525,13 @@ def _prepare_output(output_dir):
             raise FileExistsError(f"refusing to overwrite nonempty {output}")
     reports = output / "reports"
     figures = output / "figures"
+    checkpoints = output / "checkpoints"
     logs = output / "logs"
     reports.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
+    checkpoints.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
-    return output, reports, figures
+    return output, reports, figures, checkpoints
 
 
 def _write_history(path, rows):
@@ -384,6 +592,9 @@ def _record_from_gradient(q, value, elapsed, normalizers, spacing_um):
         "q": np.asarray(q, dtype=np.float64),
         "process": np.asarray(auxiliary["process"], dtype=np.float64),
         "total_loss": float(total_loss),
+        "style_loss_raw": float(auxiliary["style_loss"]),
+        "content_loss_raw": float(auxiliary["content_loss"]),
+        "boundary_mse_raw": float(auxiliary["boundary_mse"]),
         **components,
         "melt_guard": float(auxiliary["melt_guard"]),
         "gradient": gradient_host,
@@ -430,6 +641,9 @@ def _hard_record(
         "q": np.asarray(q, dtype=np.float64),
         "process": np.asarray(process_from_q(q), dtype=np.float64),
         "total_loss": float(normalized["image_loss"] + guard),
+        "style_loss_raw": float(components["style"]),
+        "content_loss_raw": float(components["content"]),
+        "boundary_mse_raw": float(boundary_mse),
         **normalized,
         "melt_guard": guard,
         "gradient": None,
@@ -456,14 +670,15 @@ def _partial_summary(history, best_image, best_boundary, refreshes, *, task_name
     }
 
 
-def _gradient_timing(rows, *, n_updates=N_UPDATES):
+def _gradient_timing(rows, *, n_updates=N_UPDATES, segment_start=0):
     values = np.asarray(
         [float(row["gradient_runtime_seconds"]) for row in rows[:-1]],
         dtype=np.float64,
     )
-    if values.shape != (n_updates,) or not np.all(np.isfinite(values)):
+    expected = int(n_updates) - int(segment_start)
+    if values.shape != (expected,) or not np.all(np.isfinite(values)):
         raise RuntimeError(
-            f"complete run requires {n_updates} finite gradient runtimes"
+            f"complete segment requires {expected} finite gradient runtimes"
         )
     return {
         "median_seconds": float(np.median(values)),
@@ -580,7 +795,7 @@ def _style_axis(axis):
         spine.set_linewidth(0.88)
 
 
-def _save_loss_figure(path, rows, *, n_updates=N_UPDATES):
+def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
     image = np.asarray([row["image_loss"] for row in rows], dtype=np.float64)
     best_image = np.asarray(
@@ -633,7 +848,7 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES):
     axes[2].set_ylabel(r"$\|dL/dq\|_2$")
     axes[2].set_xlabel("Update")
     for axis in axes:
-        axis.set_xlim(0, n_updates)
+        axis.set_xlim(segment_start, n_updates)
         _style_axis(axis)
     figure.savefig(path, dpi=400, bbox_inches="tight", facecolor="white")
     plt.close(figure)
@@ -652,6 +867,10 @@ def run(
     boundary_beta=BOUNDARY_BETA,
     expected_normalizers=None,
     expected_q0_gradient=None,
+    resume_from=None,
+    history_filename=None,
+    checkpoint_filename=None,
+    sanity_only=False,
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
 
@@ -665,6 +884,8 @@ def run(
         raise ValueError("learning_rate must be positive and finite")
     if not np.isfinite(boundary_beta) or boundary_beta <= 0.0:
         raise ValueError("boundary_beta must be positive and finite")
+    if not isinstance(sanity_only, bool):
+        raise ValueError("sanity_only must be a boolean")
     if artifact_prefix is not None and (
         not isinstance(artifact_prefix, str) or not artifact_prefix
     ):
@@ -673,7 +894,9 @@ def run(
         snapshot_updates, n_updates=n_updates
     )
 
-    output, reports, figures = _prepare_output(output_dir)
+    output, reports, figures, checkpoints = _prepare_output(
+        output_dir, resume_from=resume_from
+    )
     _configure_style()
     mpl.rcParams.update(
         {
@@ -699,6 +922,15 @@ def run(
         loss_figure_path = figures / f"{artifact_prefix}_loss.png"
         morphology_figure_path = figures / f"{artifact_prefix}_morphology.png"
         snapshot_figure_path = figures / f"{artifact_prefix}_progression.png"
+    if history_filename is not None:
+        history_path = reports / history_filename
+    if checkpoint_filename is None:
+        checkpoint_filename = (
+            "vgg_spatial_induction_latest.npz"
+            if artifact_prefix is None
+            else f"{artifact_prefix}_latest.npz"
+        )
+    checkpoint_path = checkpoints / checkpoint_filename
 
     problem = build_poc_problem(tesr_path)
     shape = tuple(int(value) for value in problem["shape_zyx"])
@@ -849,16 +1081,76 @@ def run(
         }
         return image_loss + melt_guard, auxiliary
 
-    q_device = jnp.zeros((2,), dtype=jnp.float32)
+    checkpoint_configuration = adam_checkpoint_configuration(
+        n_steps=n_steps,
+        learning_rate=learning_rate,
+        boundary_beta=boundary_beta,
+        normalizers=normalizers,
+    )
+    optimizer = optax.adam(
+        learning_rate, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
+    )
+    if resume_from is None:
+        q_device = jnp.zeros((2,), dtype=jnp.float32)
+        optimizer_state = optimizer.init(q_device)
+        start_update = 0
+        segment_start = 0
+        history = []
+        best_image = None
+        best_boundary = None
+        image_refreshes = []
+        boundary_refreshes = []
+        previous_q = None
+        accumulated_seconds = 0.0
+        resume_count = 0
+        resume_reference = None
+    else:
+        restored = load_adam_checkpoint(resume_from, checkpoint_configuration)
+        q_device = jnp.asarray(restored["q"], dtype=jnp.float32)
+        optimizer_state = restored["optimizer_state"]
+        start_update = int(restored["next_update"])
+        segment_start = int(restored["segment_start"])
+        history = list(restored["history"])
+        best_image = restored["best_image"]
+        best_boundary = restored["best_boundary"]
+        image_refreshes = list(restored["refreshes"]["image"])
+        boundary_refreshes = list(restored["refreshes"]["boundary"])
+        previous_q = np.asarray(restored["previous_q"], dtype=np.float64)
+        accumulated_seconds = float(restored["accumulated_seconds"])
+        resume_count = int(restored["resume_count"]) + 1
+        resume_reference = restored["resume_reference"]
+        if start_update != segment_start + len(history):
+            raise RuntimeError("checkpoint segment history is not continuous")
+        if start_update >= n_updates:
+            raise RuntimeError("checkpoint is already at or beyond requested horizon")
+    start_q_host = np.asarray(jax.device_get(q_device), dtype=np.float32)
     compile_started = time.perf_counter()
     gradient_compiled = jax.jit(
         jax.value_and_grad(objective, has_aux=True)
     ).lower(q_device).compile()
     gradient_compile_seconds = time.perf_counter() - compile_started
     pending_value, pending_elapsed = _run_compiled(gradient_compiled, q_device)
-    (_, q0_auxiliary), q0_gradient = pending_value
-    q0_gradient_host = np.asarray(q0_gradient, dtype=np.float64)
-    q0_image = float(q0_auxiliary["image_loss"])
+    (_, start_auxiliary), start_gradient = pending_value
+    start_gradient_host = np.asarray(start_gradient, dtype=np.float64)
+    start_image = float(start_auxiliary["image_loss"])
+    start_hard_device, start_forward_seconds = _run_compiled(
+        hard_compiled, process_from_q(q_device)
+    )
+    start_hard_result = jax.device_get(start_hard_device)
+    if not _hard_result_valid(start_hard_result):
+        raise RuntimeError("segment-start hard forward failed software gates")
+    start_hard_record = _hard_record(
+        start_q_host,
+        start_hard_result,
+        fixed_roi=fixed_roi,
+        bounding_box=bounding_box,
+        target_boundary=target_boundary,
+        normalizers=normalizers,
+        shape=shape,
+        spacing_um=spacing_um,
+        boundary_mask=boundary_mask,
+        boundary_beta=boundary_beta,
+    )
     normalizers_match_expected = True
     if expected_normalizers is not None:
         expected = np.asarray(expected_normalizers, dtype=np.float64)
@@ -867,16 +1159,25 @@ def run(
             and np.all(np.isfinite(expected))
             and np.allclose(normalizers, expected, rtol=1.0e-5, atol=1.0e-6)
         )
-    q0_gradient_matches_expected = True
-    if expected_q0_gradient is not None:
+    start_gradient_matches_expected = True
+    if expected_q0_gradient is not None and start_update == 0:
         expected = np.asarray(expected_q0_gradient, dtype=np.float64)
-        q0_gradient_matches_expected = bool(
+        start_gradient_matches_expected = bool(
             expected.shape == (2,)
             and np.all(np.isfinite(expected))
             and np.allclose(
-                q0_gradient_host, expected, rtol=1.0e-5, atol=1.0e-6
+                start_gradient_host, expected, rtol=1.0e-5, atol=1.0e-6
             )
         )
+    if start_update == 0:
+        reference_image = initial_image["image_loss"]
+        reference_fired = _hard_counts(initial)["fired_count"]
+        reference_blocked = _hard_counts(initial)["blocked_count"]
+    else:
+        reference = start_hard_record if resume_reference is None else resume_reference
+        reference_image = float(reference["image_loss"])
+        reference_fired = int(reference["fired_count"])
+        reference_blocked = int(reference["blocked_count"])
     gate_checks = {
         **endpoint_image_gate(
             initial_image["image_loss"],
@@ -884,23 +1185,27 @@ def run(
             normalizers,
             initial_guard,
         ),
-        "q0_primal_parity": bool(
-            np.isclose(q0_image, initial_image["image_loss"], rtol=1.0e-5, atol=1.0e-6)
-            and np.count_nonzero(q0_auxiliary["fired"])
-            == _hard_counts(initial)["fired_count"]
-            and np.count_nonzero(q0_auxiliary["blocked"])
-            == _hard_counts(initial)["blocked_count"]
+        "start_primal_parity": bool(
+            np.isclose(start_image, reference_image, rtol=1.0e-5, atol=1.0e-6)
+            and np.count_nonzero(start_auxiliary["fired"]) == reference_fired
+            and np.count_nonzero(start_auxiliary["blocked"]) == reference_blocked
         ),
-        "q0_gradient": bool(
-            q0_gradient_host.shape == (2,)
-            and np.all(np.isfinite(q0_gradient_host))
-            and np.linalg.norm(q0_gradient_host) > 0.0
-            and _backward_result_valid(q0_auxiliary)
+        "start_gradient": bool(
+            start_gradient_host.shape == (2,)
+            and np.all(np.isfinite(start_gradient_host))
+            and (
+                start_update > 0
+                or np.linalg.norm(start_gradient_host) > 0.0
+            )
+            and _backward_result_valid(start_auxiliary)
         ),
         "pf_custom_vjp": True,
         "expected_normalizers": normalizers_match_expected,
-        "expected_q0_gradient": q0_gradient_matches_expected,
+        "expected_q0_gradient": start_gradient_matches_expected,
     }
+    if start_update == 0:
+        gate_checks["q0_primal_parity"] = gate_checks["start_primal_parity"]
+        gate_checks["q0_gradient"] = gate_checks["start_gradient"]
     gate_report = {
         "passed": bool(all(gate_checks.values())),
         "checks": gate_checks,
@@ -910,31 +1215,50 @@ def run(
         "initial_melt_guard": initial_guard,
         "target_melt_guard_diagnostic_only": target_guard,
         "target_through_thickness_diagnostic_only": target_melt["touches_bottom"],
-        "q0_gradient": q0_gradient_host,
-        "q0_gradient_norm": float(np.linalg.norm(q0_gradient_host)),
-        "q0_gradient_runtime_seconds": pending_elapsed,
+        "start_update": start_update,
+        "start_gradient": start_gradient_host,
+        "start_gradient_norm": float(np.linalg.norm(start_gradient_host)),
+        "start_gradient_runtime_seconds": pending_elapsed,
         "roi_cell_count": int(np.count_nonzero(fixed_roi)),
         "roi_fraction_of_xz": float(np.mean(fixed_roi)),
         "roi_bounding_box_z0_z1_x0_x1": bounding_box,
         "vgg": vgg_bridge.metadata(),
     }
+    if start_update == 0:
+        gate_report.update(
+            {
+                "q0_gradient": start_gradient_host,
+                "q0_gradient_norm": float(np.linalg.norm(start_gradient_host)),
+                "q0_gradient_runtime_seconds": pending_elapsed,
+            }
+        )
     print(json.dumps({"event": "pipeline_gate", **_jsonable(gate_report)}), flush=True)
     if not gate_report["passed"]:
         _write_json(summary_path, {"complete": False, "pipeline_gate": gate_report})
         raise RuntimeError("spatial VGG pipeline gate failed")
+    if sanity_only:
+        summary = {
+            "task": task_name,
+            "complete": True,
+            "sanity_only": True,
+            "pipeline_gate": gate_report,
+            "start_update": start_update,
+            "q": start_q_host,
+            "normalizers": {
+                "S0": normalizers[0],
+                "C0": normalizers[1],
+                "B0": normalizers[2],
+            },
+            "checkpoint_loaded_without_mutation": True,
+            "outputs": {"summary": summary_path},
+        }
+        _write_json(summary_path, summary)
+        print(json.dumps({"event": "sanity_complete", **_jsonable(summary)}), flush=True)
+        return summary
 
-    optimizer = optax.adam(
-        learning_rate, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
-    )
-    optimizer_state = optimizer.init(q_device)
-    history = []
-    best_image = None
-    best_boundary = None
-    image_refreshes = []
-    boundary_refreshes = []
-    previous_q = None
-    for update in range(n_updates):
-        if update == 0:
+    segment_wall_started = time.perf_counter()
+    for update in range(start_update, n_updates):
+        if update == start_update:
             value, elapsed = pending_value, pending_elapsed
         else:
             value, elapsed = _run_compiled(gradient_compiled, q_device)
@@ -952,7 +1276,7 @@ def run(
             best_boundary, record, update, key="normalized_boundary"
         )
         if best_image is None or best_boundary is None:
-            raise RuntimeError("q0 did not establish guard-zero best records")
+            raise RuntimeError("segment start did not establish guard-zero best records")
         if image_refreshed:
             image_refreshes.append(
                 {"update": update, "image_loss": record["image_loss"]}
@@ -974,6 +1298,9 @@ def run(
                 best_image,
                 best_boundary,
                 delta_q=delta_q,
+                segment_start=segment_start,
+                boundary_beta=boundary_beta,
+                normalizers=normalizers,
             )
         )
         previous_q = current_q
@@ -995,6 +1322,24 @@ def run(
             jnp.asarray(value[1], dtype=q_device.dtype), optimizer_state, q_device
         )
         q_device = optax.apply_updates(q_device, updates)
+        save_adam_checkpoint(
+            checkpoint_path,
+            q=jax.device_get(q_device),
+            previous_q=current_q,
+            optimizer_state=optimizer_state,
+            next_update=update + 1,
+            segment_start=segment_start,
+            history=history,
+            best_image=best_image,
+            best_boundary=best_boundary,
+            refreshes={"image": image_refreshes, "boundary": boundary_refreshes},
+            configuration=checkpoint_configuration,
+            accumulated_seconds=(
+                accumulated_seconds + time.perf_counter() - segment_wall_started
+            ),
+            resume_count=resume_count,
+            resume_reference=None,
+        )
 
     final_device, final_forward_seconds = _run_compiled(
         hard_compiled, process_from_q(q_device)
@@ -1039,14 +1384,22 @@ def run(
             best_image,
             best_boundary,
             delta_q=final_q - previous_q,
+            segment_start=segment_start,
+            boundary_beta=boundary_beta,
+            normalizers=normalizers,
         )
     )
-    validate_complete_history(history, n_updates=n_updates)
+    validate_complete_history(
+        history, n_updates=n_updates, segment_start=segment_start
+    )
     _write_history(history_path, history)
 
     best_q = jnp.asarray(best_image["q"], dtype=jnp.float32)
     if best_image["update"] == 0:
         best_result = initial
+        best_forward_seconds = 0.0
+    elif best_image["update"] == segment_start:
+        best_result = start_hard_result
         best_forward_seconds = 0.0
     elif best_image["update"] == n_updates:
         best_result = final_result
@@ -1075,34 +1428,53 @@ def run(
     ):
         raise RuntimeError("best hard morphology does not reproduce best image loss")
 
-    _save_loss_figure(loss_figure_path, history, n_updates=n_updates)
+    _save_loss_figure(
+        loss_figure_path,
+        history,
+        n_updates=n_updates,
+        segment_start=segment_start,
+    )
     colors = build_orientation_bank(
         int(problem["config"].num_orientations), seed=1
     ).ipf_z_colors
-    _save_morphology_figure(
-        morphology_figure_path,
-        problem,
-        (
+    if segment_start == 0:
+        morphology_panels = (
             ("Initial", INITIAL_PROCESS, initial),
             ("Best", tuple(best_image["process"]), best_result),
             ("Target", TARGET_PROCESS, target),
-        ),
-        colors,
-        dpi=400,
+        )
+    else:
+        morphology_panels = (
+            (
+                f"Update {segment_start}",
+                tuple(np.asarray(process_from_q(start_q_host), dtype=np.float64)),
+                start_hard_result,
+            ),
+            ("Best", tuple(best_image["process"]), best_result),
+            (f"Update {n_updates}", tuple(final_record["process"]), final_result),
+            ("Target", TARGET_PROCESS, target),
+        )
+    _save_morphology_figure(
+        morphology_figure_path, problem, morphology_panels, colors, dpi=400
     )
     cached_results = {
-        0: initial,
+        segment_start: start_hard_result,
         n_updates: final_result,
         int(best_image["update"]): best_result,
     }
+    if segment_start == 0:
+        cached_results[0] = initial
     snapshot_forward_seconds = {}
     snapshot_states = {}
     snapshot_panels = []
     missing_updates = set(
         missing_snapshot_updates(snapshot_updates, cached_results)
     )
+    history_by_update = {int(row["update"]): row for row in history}
     for update in snapshot_updates:
-        row = history[update]
+        if update not in history_by_update:
+            continue
+        row = history_by_update[update]
         if update in missing_updates:
             snapshot_device, elapsed = _run_compiled(
                 hard_compiled,
@@ -1165,6 +1537,7 @@ def run(
             "target_role": "real hard morphology reference; through-thickness is diagnostic",
             "n_steps": int(n_steps),
             "updates": n_updates,
+            "segment_start": segment_start,
             "capacity": CAPACITY,
             "mean_undercooling_K": MEAN_UNDERCOOLING_K,
             "std_undercooling_K": STD_UNDERCOOLING_K,
@@ -1188,7 +1561,15 @@ def run(
             "fraction_of_xz": float(np.mean(fixed_roi)),
             "bounding_box_z0_z1_x0_x1": bounding_box,
         },
-        "initial": {**history[0], **initial_melt},
+        "initial": history[0],
+        "physical_initial_diagnostic": {
+            "process": INITIAL_PROCESS,
+            **initial_image,
+            "melt_guard": initial_guard,
+            **_hard_counts(initial),
+            **initial_melt,
+        },
+        "segment_initial": history[0],
         "target": {
             "process": TARGET_PROCESS,
             **target_image,
@@ -1222,7 +1603,7 @@ def run(
         "all_scientific_best_guards_zero": best_image["melt_guard"] <= MELT_GUARD_ZERO_TOLERANCE,
         "maximum_observed_opportunities": max(row["maximum_opportunities"] for row in history),
         "history_row_count": len(history),
-        "gradient_call_count": n_updates,
+        "gradient_call_count": n_updates - segment_start,
         "gradient_behavior": gradient_behavior(history),
         "snapshot_states": snapshot_states,
         "timing": {
@@ -1230,11 +1611,25 @@ def run(
             "gradient_compile_seconds": gradient_compile_seconds,
             "initial_forward_seconds": initial_forward_seconds,
             "target_forward_seconds": target_forward_seconds,
+            "segment_start_forward_seconds": start_forward_seconds,
             "final_forward_seconds": final_forward_seconds,
             "best_forward_seconds": best_forward_seconds,
             "snapshot_forward_seconds": snapshot_forward_seconds,
-            "gradient": _gradient_timing(history, n_updates=n_updates),
+            "gradient": _gradient_timing(
+                history, n_updates=n_updates, segment_start=segment_start
+            ),
+            "segment_wall_seconds": time.perf_counter() - segment_wall_started,
+            "accumulated_wall_seconds": (
+                accumulated_seconds + time.perf_counter() - segment_wall_started
+            ),
             "wall_seconds": time.perf_counter() - started,
+        },
+        "resume": {
+            "resumed": resume_from is not None,
+            "source_checkpoint": resume_from,
+            "resume_count": resume_count,
+            "next_update": n_updates,
+            "checkpoint_horizon_independent": True,
         },
         "outputs": {
             "history": history_path,
@@ -1242,6 +1637,7 @@ def run(
             "loss_figure": loss_figure_path,
             "morphology_figure": morphology_figure_path,
             "snapshot_figure": snapshot_figure_path if snapshot_panels else None,
+            "checkpoint": checkpoint_path,
         },
     }
     _write_json(summary_path, summary)

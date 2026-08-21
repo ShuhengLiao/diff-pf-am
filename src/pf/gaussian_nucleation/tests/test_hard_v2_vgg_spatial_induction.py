@@ -2,8 +2,10 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+import optax
 
 from src.pf.tasks.stochastic_gradient import (
+    run_hard_v2_vgg_spatial_induction_beta10_resume_100step_5um as beta10_resume_runner,
     run_hard_v2_vgg_spatial_induction_beta10_50step_5um as beta10_runner,
     run_hard_v2_vgg_spatial_induction_lr01_20step_5um as lr01_runner,
     run_hard_v2_vgg_spatial_induction_lr01_100step_5um as lr01_100_runner,
@@ -16,15 +18,21 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5
     LEARNING_RATE,
     N_UPDATES,
     TARGET_PROCESS,
+    adam_checkpoint_configuration,
     endpoint_image_gate,
     gradient_behavior,
     history_row,
+    load_adam_checkpoint,
     missing_snapshot_updates,
     normalize_snapshot_updates,
     normalized_image_components,
     process_from_q,
+    save_adam_checkpoint,
     update_best,
     validate_complete_history,
+)
+from src.pf.tasks.stochastic_gradient.bootstrap_hard_v2_vgg_beta10_checkpoint_5um import (
+    enrich_old_segment_rows,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     _save_morphology_fields_figure,
@@ -289,6 +297,219 @@ def test_beta10_runner_fixes_only_requested_experiment_settings(monkeypatch):
         beta10_runner.EXPECTED_Q0_GRADIENT,
         (-1.1464251279830933, 3.6544408798217773),
     )
+
+
+def test_beta10_resume_wrapper_fixes_segment_contract(monkeypatch):
+    calls = []
+
+    def fake(output_dir, tesr_path, n_steps, **settings):
+        calls.append((output_dir, tesr_path, n_steps, settings))
+        return {"complete": True}
+
+    module_name = (
+        "src.pf.tasks.stochastic_gradient."
+        "run_hard_v2_vgg_spatial_induction_50step_5um"
+    )
+    monkeypatch.setattr(f"{module_name}.run", fake)
+    result = beta10_resume_runner.run(
+        "out", "input.tesr", "bootstrap.npz", n_steps=2
+    )
+    assert result == {"complete": True}
+    settings = calls[0][3]
+    assert settings["n_updates"] == 100
+    assert settings["learning_rate"] == 0.1
+    assert settings["boundary_beta"] == 10.0
+    assert settings["resume_from"] == "bootstrap.npz"
+    assert settings["history_filename"] == "beta10_segment_0050_0100_raw.csv"
+    assert settings["checkpoint_filename"] == "vgg_spatial_induction_beta10_latest.npz"
+    assert settings["sanity_only"] is False
+
+
+def test_segment_50_to_100_has_fifty_gradients_and_terminal_overlap_semantics():
+    record = _record()
+    best_image, _ = update_best(None, record, 50, key="image_loss")
+    best_boundary, _ = update_best(
+        None, record, 50, key="normalized_boundary"
+    )
+    rows = [
+        history_row(
+            update,
+            record,
+            best_image,
+            best_boundary,
+            segment_start=50,
+            boundary_beta=10.0,
+            normalizers=(4.0, 8.0, 2.0),
+        )
+        for update in range(50, 100)
+    ]
+    rows.append(
+        history_row(
+            100,
+            _record(gradient=None),
+            best_image,
+            best_boundary,
+            segment_start=50,
+            boundary_beta=10.0,
+            normalizers=(4.0, 8.0, 2.0),
+        )
+    )
+    validate_complete_history(rows, n_updates=100, segment_start=50)
+    assert len(rows) == 51
+    assert rows[0]["global_update"] == 50
+    assert rows[0]["segment_update"] == 0
+    assert rows[0]["gradient_norm"] != ""
+    assert rows[-1]["global_update"] == 100
+    assert rows[-1]["segment_update"] == 50
+    assert rows[-1]["gradient_norm"] == ""
+    assert {row["boundary_beta"] for row in rows} == {10.0}
+
+
+def test_old_segment_raw_sidecar_closes_without_mutating_source_rows():
+    record = _record()
+    best_image, _ = update_best(None, record, 0, key="image_loss")
+    best_boundary, _ = update_best(
+        None, record, 0, key="normalized_boundary"
+    )
+    rows = [
+        history_row(update, record, best_image, best_boundary)
+        for update in range(50)
+    ]
+    rows.append(
+        history_row(50, _record(gradient=None), best_image, best_boundary)
+    )
+    source = [
+        {
+            key: value
+            for key, value in row.items()
+            if key
+            not in {
+                "global_update",
+                "segment_update",
+                "boundary_beta",
+                "style_loss_raw",
+                "content_loss_raw",
+                "boundary_mse_raw",
+                "S0",
+                "C0",
+                "B0",
+            }
+        }
+        for row in rows
+    ]
+    original = [dict(row) for row in source]
+    enriched = enrich_old_segment_rows(source, (4.0, 8.0, 2.0))
+    assert source == original
+    assert enriched[50]["gradient_qP"] == ""
+    for row in enriched:
+        closure = (
+            0.5 * float(row["style_loss_raw"]) / float(row["S0"])
+            + 0.5 * float(row["content_loss_raw"]) / float(row["C0"])
+            + float(row["boundary_mse_raw"]) / float(row["B0"])
+        )
+        np.testing.assert_allclose(closure, float(row["image_loss"]))
+
+
+def test_adam_checkpoint_roundtrip_and_split_resume_are_exact(tmp_path):
+    gradients = [
+        jnp.asarray((0.3, -0.2), dtype=jnp.float32),
+        jnp.asarray((-0.4, 0.7), dtype=jnp.float32),
+        jnp.asarray((0.1, 0.6), dtype=jnp.float32),
+        jnp.asarray((-0.2, -0.5), dtype=jnp.float32),
+    ]
+    optimizer = optax.adam(0.1, b1=0.9, b2=0.999, eps=1.0e-8)
+
+    def advance(q, state, values):
+        for gradient in values:
+            updates, state = optimizer.update(gradient, state, q)
+            q = optax.apply_updates(q, updates)
+        return q, state
+
+    q0 = jnp.zeros(2, dtype=jnp.float32)
+    uninterrupted_q, uninterrupted_state = advance(
+        q0, optimizer.init(q0), gradients
+    )
+    split_q, split_state = advance(q0, optimizer.init(q0), gradients[:2])
+    configuration = adam_checkpoint_configuration(
+        n_steps=3,
+        learning_rate=0.1,
+        boundary_beta=10.0,
+        normalizers=(4.0, 8.0, 2.0),
+    )
+    path = tmp_path / "checkpoint.npz"
+    save_adam_checkpoint(
+        path,
+        q=split_q,
+        previous_q=np.zeros(2, dtype=np.float32),
+        optimizer_state=split_state,
+        next_update=2,
+        segment_start=0,
+        history=[
+            {"update": 0, "gradient_qP": 0.3},
+            {"update": 1, "gradient_qP": -0.4},
+        ],
+        best_image=None,
+        best_boundary=None,
+        refreshes={"image": [], "boundary": []},
+        configuration=configuration,
+        accumulated_seconds=1.5,
+        resume_count=0,
+        resume_reference=None,
+    )
+    restored = load_adam_checkpoint(path, configuration)
+    np.testing.assert_array_equal(restored["q"], np.asarray(split_q))
+    np.testing.assert_array_equal(
+        restored["optimizer_state"][0].mu, split_state[0].mu
+    )
+    np.testing.assert_array_equal(
+        restored["optimizer_state"][0].nu, split_state[0].nu
+    )
+    assert int(restored["optimizer_state"][0].count) == 2
+    resumed_q, resumed_state = advance(
+        jnp.asarray(restored["q"]), restored["optimizer_state"], gradients[2:]
+    )
+    np.testing.assert_array_equal(resumed_q, uninterrupted_q)
+    np.testing.assert_array_equal(resumed_state[0].mu, uninterrupted_state[0].mu)
+    np.testing.assert_array_equal(resumed_state[0].nu, uninterrupted_state[0].nu)
+    mismatched = dict(configuration)
+    mismatched["boundary_beta"] = 25.0
+    with np.testing.assert_raises(RuntimeError):
+        load_adam_checkpoint(path, mismatched)
+
+
+def test_corrupt_and_noncontinuous_checkpoints_fail_immediately(tmp_path):
+    configuration = adam_checkpoint_configuration(
+        n_steps=3,
+        learning_rate=0.1,
+        boundary_beta=10.0,
+        normalizers=(4.0, 8.0, 2.0),
+    )
+    corrupt = tmp_path / "corrupt.npz"
+    corrupt.write_bytes(b"not an npz checkpoint")
+    with np.testing.assert_raises(ValueError):
+        load_adam_checkpoint(corrupt, configuration)
+
+    optimizer = optax.adam(0.1, b1=0.9, b2=0.999, eps=1.0e-8)
+    q = jnp.zeros(2, dtype=jnp.float32)
+    discontinuous = tmp_path / "discontinuous.npz"
+    save_adam_checkpoint(
+        discontinuous,
+        q=q,
+        previous_q=q,
+        optimizer_state=optimizer.init(q),
+        next_update=0,
+        segment_start=0,
+        history=[{"update": 1, "gradient_qP": 1.0}],
+        best_image=None,
+        best_boundary=None,
+        refreshes={"image": [], "boundary": []},
+        configuration=configuration,
+        accumulated_seconds=0.0,
+        resume_count=0,
+        resume_reference=None,
+    )
+    with np.testing.assert_raises(RuntimeError):
+        load_adam_checkpoint(discontinuous, configuration)
 
 
 def test_snapshot_updates_are_sorted_deduplicated_and_bounded():
