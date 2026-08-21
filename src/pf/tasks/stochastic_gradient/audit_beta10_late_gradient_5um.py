@@ -592,16 +592,13 @@ def _event_cancellation_sums(cotangent, tau_qP, tau_qv):
     return output if suppressed else {}
 
 
-def _run_event_decomposition(
-    rows,
-    states,
-    hard_states,
+def make_event_decomposition_evaluator(
     problem,
     parameters,
     terminal_image_loss,
-    production_gradients,
     n_steps,
 ):
+    """Compile and return the validated direct/event diagnostic for one state."""
     accepted = int(problem["bank"].accepted_count)
     zero_offsets = jnp.zeros((accepted,), dtype=jnp.float32)
     diagnostic_forward = make_hard_v2_backward_forward(
@@ -671,11 +668,8 @@ def _run_event_decomposition(
         jnp.full((accepted,), -1, dtype=jnp.int32),
         jnp.asarray((1.0, 0.0), dtype=jnp.float32),
     ).compile()
-    by_state = {int(state["update"]): state for state in states}
-    by_row = {int(row["update"]): row for row in rows}
-    for update in EVENT_UPDATES:
-        state = by_state[update]
-        q = jnp.asarray(state["q"], dtype=jnp.float32)
+    def evaluate(q, expected_loss, hard_state, production_gradient):
+        q = jnp.asarray(q, dtype=jnp.float32)
         direct_result, _ = _run_compiled(direct_compiled, q)
         event_result, _ = _run_compiled(event_compiled, q)
         timing_result, _ = _run_compiled(timing_compiled, q, zero_offsets)
@@ -711,7 +705,7 @@ def _run_event_decomposition(
         for auxiliary in (direct_aux, event_aux, timing_aux):
             _validate_result(auxiliary, hard=False)
         _same_primal(
-            hard_states[update],
+            hard_state,
             (("direct", direct_aux), ("event", event_aux), ("timing", timing_aux)),
         )
         for name, loss in (
@@ -720,11 +714,11 @@ def _run_event_decomposition(
             ("timing", timing_loss),
         ):
             if not np.isclose(
-                float(loss), state["image_loss"], rtol=1.0e-5, atol=1.0e-6
+                float(loss), expected_loss, rtol=1.0e-5, atol=1.0e-6
             ):
-                raise RuntimeError(f"update {update} {name} primal loss changed")
+                raise RuntimeError(f"{name} event diagnostic primal loss changed")
 
-        hard = hard_states[update]
+        hard = hard_state
         resolved = np.asarray(hard["state"].resolved, dtype=bool)
         resolved_ids = np.flatnonzero(resolved).astype(np.int32)
         resolution_steps = np.asarray(hard["resolution_step"], dtype=np.int32)
@@ -732,7 +726,7 @@ def _run_event_decomposition(
             resolved_ids
         ]
         if resolved_ids.size == 0 or np.any(resolution_steps[resolved_ids] < 0):
-            raise RuntimeError(f"update {update} resolved event trace is invalid")
+            raise RuntimeError("resolved event trace is invalid")
         tau_qP_result, _ = _run_compiled(
             tau_jvp_compiled,
             q,
@@ -763,29 +757,27 @@ def _run_event_decomposition(
         if not np.allclose(
             tau_primal, hard_tau, rtol=TAU_PARITY_RTOL, atol=TAU_PARITY_ATOL
         ):
-            raise RuntimeError(f"update {update} fixed-path tau differs")
+            raise RuntimeError("fixed-path tau differs")
         cotangent = np.asarray(timing_gradient, dtype=np.float64)[resolved_ids]
         direct_gradient = np.asarray(direct_gradient, dtype=np.float64)
         event_gradient = np.asarray(event_gradient, dtype=np.float64)
         explicit_event = np.asarray(explicit_event, dtype=np.float64)
         event_residual = explicit_event - event_gradient
         total = direct_gradient + event_gradient
-        production = production_gradients[update]
+        production = np.asarray(production_gradient, dtype=np.float64)
         scale = float(np.linalg.norm(direct_gradient) + np.linalg.norm(event_gradient))
         limit = max(Q_CLOSURE_ATOL, Q_CLOSURE_RTOL * scale)
         closure_residual = total - production
         if np.linalg.norm(event_residual) > max(
             Q_CLOSURE_ATOL, Q_CLOSURE_RTOL * np.linalg.norm(event_gradient)
         ):
-            raise RuntimeError(f"update {update} event contraction closure failed")
+            raise RuntimeError("event contraction closure failed")
         if np.linalg.norm(closure_residual) > limit:
-            raise RuntimeError(f"update {update} direct/event closure failed")
+            raise RuntimeError("direct/event closure failed")
         tau_stats = _vector_statistics(cotangent)
         tau_qP_stats = _vector_statistics(tau_qP)
         tau_qv_stats = _vector_statistics(tau_qv)
-        row = by_row[update]
-        row.update(
-            {
+        output = {
                 "resolved_event_count": int(resolved_ids.size),
                 "loss_tau_grad_norm": tau_stats["norm"],
                 "loss_tau_grad_max": tau_stats["max"],
@@ -811,8 +803,38 @@ def _run_event_decomposition(
                 "direct_event_closure_limit": limit,
                 "direct_event_closure_passed": True,
             }
+        output.update(_event_cancellation_sums(cotangent, tau_qP, tau_qv))
+        return output
+
+    return evaluate
+
+
+def _run_event_decomposition(
+    rows,
+    states,
+    hard_states,
+    problem,
+    parameters,
+    terminal_image_loss,
+    production_gradients,
+    n_steps,
+):
+    evaluate = make_event_decomposition_evaluator(
+        problem, parameters, terminal_image_loss, n_steps
+    )
+    by_state = {int(state["update"]): state for state in states}
+    by_row = {int(row["update"]): row for row in rows}
+    for update in EVENT_UPDATES:
+        state = by_state[update]
+        row = by_row[update]
+        row.update(
+            evaluate(
+                state["q"],
+                state["image_loss"],
+                hard_states[update],
+                production_gradients[update],
+            )
         )
-        row.update(_event_cancellation_sums(cotangent, tau_qP, tau_qv))
         print(json.dumps({"event": "event_audit", **row}), flush=True)
 
 
