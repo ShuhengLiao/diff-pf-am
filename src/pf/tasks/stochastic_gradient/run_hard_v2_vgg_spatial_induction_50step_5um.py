@@ -798,14 +798,11 @@ def _style_axis(axis):
 def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
     image = np.asarray([row["image_loss"] for row in rows], dtype=np.float64)
-    best_image = np.asarray(
-        [row["best_image_loss_so_far"] for row in rows], dtype=np.float64
-    )
     boundary = np.asarray(
         [row["normalized_boundary"] for row in rows], dtype=np.float64
     )
-    best_boundary = np.asarray(
-        [row["best_boundary_so_far"] for row in rows], dtype=np.float64
+    total = np.asarray(
+        [row["total_loss"] for row in rows], dtype=np.float64
     )
     gradient_rows = [row for row in rows if row["gradient_norm"] != ""]
     gradient_updates = np.asarray(
@@ -817,36 +814,41 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
     display_floor = float(np.nextafter(np.float32(0.0), np.float32(1.0)))
     gradient_display = np.maximum(gradient_norm, display_floor)
     figure, axes = plt.subplots(
-        3,
+        2,
         1,
-        figsize=(110.0 / 25.4, 120.0 / 25.4),
+        figsize=(110.0 / 25.4, 85.0 / 25.4),
         sharex=True,
-        gridspec_kw={"hspace": 0.10},
+        gridspec_kw={"hspace": 0.10, "height_ratios": (1.15, 1.0)},
     )
-    axes[0].plot(updates, image, color="#7A8793", linewidth=1.0, label="Raw")
     axes[0].plot(
-        updates, best_image, color="#2166AC", linewidth=1.8, label="Best-so-far"
+        updates, image, color="#2166AC", linewidth=1.45, label="Image loss"
     )
-    axes[0].set_ylabel("Image loss")
-    axes[0].legend(loc="best", fontsize=6.5, frameon=False)
-    axes[1].plot(updates, boundary, color="#7A8793", linewidth=1.0, label="Raw")
-    axes[1].plot(
+    axes[0].plot(
         updates,
-        best_boundary,
+        boundary,
         color="#B23A48",
-        linewidth=1.8,
-        label="Best-so-far",
+        linewidth=1.35,
+        label="Boundary loss",
     )
-    axes[1].set_ylabel("Boundary loss")
-    axes[2].plot(
+    axes[0].plot(
+        updates,
+        total,
+        color="#202124",
+        linewidth=1.1,
+        linestyle=(0, (4, 2)),
+        label="Total loss",
+    )
+    axes[0].set_ylabel("Loss")
+    axes[0].legend(loc="best", ncol=3, fontsize=6.5, frameon=False)
+    axes[1].plot(
         gradient_updates,
         gradient_display,
         color="#3C5488",
         linewidth=1.25,
     )
-    axes[2].set_yscale("log")
-    axes[2].set_ylabel(r"$\|dL/dq\|_2$")
-    axes[2].set_xlabel("Update")
+    axes[1].set_yscale("log")
+    axes[1].set_ylabel(r"$\|dL/dq\|_2$")
+    axes[1].set_xlabel("Update")
     for axis in axes:
         axis.set_xlim(segment_start, n_updates)
         _style_axis(axis)
