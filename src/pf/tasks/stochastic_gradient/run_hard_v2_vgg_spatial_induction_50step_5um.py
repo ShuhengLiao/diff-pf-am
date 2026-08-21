@@ -797,7 +797,12 @@ def _style_axis(axis):
 
 def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
-    image = np.asarray([row["image_loss"] for row in rows], dtype=np.float64)
+    style = np.asarray(
+        [row["normalized_style"] for row in rows], dtype=np.float64
+    )
+    content = np.asarray(
+        [row["normalized_content"] for row in rows], dtype=np.float64
+    )
     boundary = np.asarray(
         [row["normalized_boundary"] for row in rows], dtype=np.float64
     )
@@ -820,29 +825,39 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
         sharex=True,
         gridspec_kw={"hspace": 0.10, "height_ratios": (1.15, 1.0)},
     )
-    image_line = axes[0].plot(
-        updates, image, color="#2166AC", linewidth=1.45, label="Image loss"
-    )[0]
     total_line = axes[0].plot(
         updates,
         total,
         color="#202124",
-        linewidth=1.1,
-        linestyle=(0, (4, 2)),
+        linewidth=1.55,
         label="Total loss",
     )[0]
-    boundary_axis = axes[0].twinx()
-    boundary_line = boundary_axis.plot(
+    component_axis = axes[0].twinx()
+    style_line = component_axis.plot(
+        updates,
+        style,
+        color="#2166AC",
+        linewidth=1.25,
+        label="Style",
+    )[0]
+    content_line = component_axis.plot(
+        updates,
+        content,
+        color="#7B6BA8",
+        linewidth=1.25,
+        label="Content",
+    )[0]
+    boundary_line = component_axis.plot(
         updates,
         boundary,
         color="#B23A48",
-        linewidth=1.35,
-        label="Boundary loss",
+        linewidth=1.25,
+        label="Boundary",
     )[0]
-    axes[0].set_ylabel("Image / total loss")
-    boundary_axis.set_ylabel("Boundary loss", color="#B23A48")
-    boundary_axis.grid(False)
-    boundary_axis.tick_params(
+    axes[0].set_ylabel("Total loss")
+    component_axis.set_ylabel("Normalized component")
+    component_axis.grid(False)
+    component_axis.tick_params(
         axis="y",
         direction="in",
         width=0.88,
@@ -851,17 +866,17 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
         right=True,
         labelleft=False,
         labelright=True,
-        colors="#B23A48",
+        colors="#202124",
     )
-    for name, spine in boundary_axis.spines.items():
+    for name, spine in component_axis.spines.items():
         spine.set_visible(name == "right")
         spine.set_color("#202124")
         spine.set_linewidth(0.88)
     axes[0].legend(
-        (image_line, boundary_line, total_line),
-        ("Image loss", "Boundary loss", "Total loss"),
+        (style_line, content_line, boundary_line, total_line),
+        ("Style", "Content", "Boundary", "Total"),
         loc="best",
-        ncol=3,
+        ncol=2,
         fontsize=6.5,
         frameon=False,
     )
