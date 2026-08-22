@@ -140,6 +140,7 @@ SCHEDULE_CSV_FIELDS = CSV_FIELDS + (
     "vgg_gradient_norm",
     "mask_gradient_norm",
     "weighted_mask_gradient_norm",
+    "guard_gradient_norm",
     "scientific_best_image",
 )
 
@@ -189,6 +190,19 @@ def linear_hold_mask_weight(update, start=50, full=80, maximum=0.5):
     if update >= full:
         return float(maximum)
     return float(maximum) * float(update - start) / float(full - start)
+
+
+def mask_weight_at_update(update, *, mask_schedule=None, fixed_mask_weight=None):
+    """Return the frozen mask coefficient for one optimizer state."""
+    if mask_schedule is not None and fixed_mask_weight is not None:
+        raise ValueError("mask schedule and fixed mask weight are mutually exclusive")
+    if fixed_mask_weight is not None:
+        if not np.isfinite(fixed_mask_weight) or fixed_mask_weight < 0.0:
+            raise ValueError("fixed mask weight must be finite and nonnegative")
+        return float(fixed_mask_weight)
+    if mask_schedule is not None:
+        return linear_hold_mask_weight(update, *mask_schedule)
+    return 0.0
 
 
 def normalized_mask_mse(candidate, target, initial_scale):
@@ -242,6 +256,34 @@ def validate_schedule_configuration(
     if n_updates != 100:
         raise ValueError("the late-mask schedule terminates at update 100")
     return prefix_schedule
+
+
+def validate_mask_configuration(
+    *,
+    mask_schedule,
+    fixed_mask_weight,
+    n_updates,
+    resume_from,
+    prefix_history_path,
+    stitched_history_filename,
+):
+    """Validate the two mutually exclusive frozen melt-mask policies."""
+    if mask_schedule is not None and fixed_mask_weight is not None:
+        raise ValueError("mask schedule and fixed mask weight are mutually exclusive")
+    if fixed_mask_weight is not None:
+        if not np.isfinite(fixed_mask_weight) or fixed_mask_weight <= 0.0:
+            raise ValueError("fixed mask weight must be positive and finite")
+        if prefix_history_path is not None or stitched_history_filename is not None:
+            raise ValueError("fixed mask runs cannot use stitched prefix history")
+        return "fixed"
+    validate_schedule_configuration(
+        mask_schedule,
+        n_updates=n_updates,
+        resume_from=resume_from,
+        prefix_history_path=prefix_history_path,
+        stitched_history_filename=stitched_history_filename,
+    )
+    return "schedule" if mask_schedule is not None else None
 
 
 def update_scalar_best(best, record, update, *, key):
@@ -501,6 +543,11 @@ def scheduled_history_row(
                     * np.linalg.norm(record["mask_gradient"])
                 )
             ),
+            "guard_gradient_norm": (
+                ""
+                if record.get("guard_gradient") is None
+                else float(np.linalg.norm(record["guard_gradient"]))
+            ),
             "scientific_best_image": float(best_image["image_loss"]),
         }
     )
@@ -575,6 +622,7 @@ def adam_checkpoint_configuration(
     boundary_beta,
     normalizers,
     morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
+    mask_policy=None,
 ):
     weights = validate_morphology_weights(morphology_weights)
     configuration = {
@@ -604,6 +652,8 @@ def adam_checkpoint_configuration(
     }
     if weights != DEFAULT_MORPHOLOGY_WEIGHTS:
         configuration["morphology_weights"] = list(weights)
+    if mask_policy is not None:
+        configuration["mask_policy"] = _jsonable(mask_policy)
     return configuration
 
 
@@ -830,6 +880,7 @@ def stitch_schedule_history(prefix_rows, prefix_mask_hats, segment_rows):
                 "image_gradient_norm": float(source["gradient_norm"]),
                 "mask_gradient_norm": "",
                 "weighted_mask_gradient_norm": 0.0,
+                "guard_gradient_norm": "",
                 "scientific_best_image": float(source["best_image_loss_so_far"]),
             }
         )
@@ -1234,14 +1285,15 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
     plt.close(figure)
 
 
-def _save_schedule_loss_figure(path, rows, *, morphology_label="Image"):
+def _save_schedule_loss_figure(
+    path, rows, *, morphology_label="Image", show_mask_weight=True
+):
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
     image = np.asarray([row["image_loss"] for row in rows], dtype=np.float64)
     best = np.asarray(
         [row["scientific_best_image"] for row in rows], dtype=np.float64
     )
     mask = np.asarray([row["mask_hat"] for row in rows], dtype=np.float64)
-    weight = np.asarray([row["lambda_mask"] for row in rows], dtype=np.float64)
     figure, axis = plt.subplots(figsize=(150.0 / 25.4, 82.0 / 25.4))
     loss_label = r"$L_{VGG}$" if morphology_label == "VGG" else r"$L_{image}$"
     best_label = (
@@ -1262,17 +1314,22 @@ def _save_schedule_loss_figure(path, rows, *, morphology_label="Image"):
     mask_line = right.plot(
         updates, mask, color="#225EA8", linewidth=1.35, label=r"$\hat{L}_{mask}$"
     )[0]
-    weight_line = right.plot(
-        updates,
-        weight,
-        color="#409A99",
-        linewidth=1.35,
-        label=r"$\lambda_{mask}$",
-    )[0]
+    weight_line = None
+    if show_mask_weight:
+        weight = np.asarray(
+            [row["lambda_mask"] for row in rows], dtype=np.float64
+        )
+        weight_line = right.plot(
+            updates,
+            weight,
+            color="#409A99",
+            linewidth=1.35,
+            label=r"$\lambda_{mask}$",
+        )[0]
     axis.set_xlabel("Update")
     axis.set_ylabel("VGG loss" if morphology_label == "VGG" else "Image loss")
-    right.set_ylabel("Mask / weight")
-    axis.set_xlim(0, 100)
+    right.set_ylabel("Mask" if not show_mask_weight else "Mask / weight")
+    axis.set_xlim(int(updates.min()), int(updates.max()))
     _style_axis(axis)
     right.grid(False)
     right.tick_params(
@@ -1282,13 +1339,36 @@ def _save_schedule_loss_figure(path, rows, *, morphology_label="Image"):
         spine.set_visible(True)
         spine.set_color("#202124")
         spine.set_linewidth(0.88)
-    axis.legend(
-        (image_line, best_line, mask_line, weight_line),
-        (loss_label, best_label, r"$\hat{L}_{mask}$", r"$\lambda_{mask}$"),
-        loc="best",
-        ncol=2,
-        frameon=False,
+    handles = [image_line, best_line, mask_line]
+    labels = [loss_label, best_label, r"$\hat{L}_{mask}$"]
+    if weight_line is not None:
+        handles.append(weight_line)
+        labels.append(r"$\lambda_{mask}$")
+    axis.legend(handles, labels, loc="best", ncol=2, frameon=False)
+    figure.savefig(path, dpi=400, bbox_inches="tight", facecolor="white")
+    plt.close(figure)
+
+
+def _save_boundary_monitor_figure(path, rows):
+    updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
+    boundary = np.asarray(
+        [row["normalized_boundary"] for row in rows], dtype=np.float64
     )
+    if not np.all(np.isfinite(boundary)):
+        raise RuntimeError("boundary monitor history must be finite")
+    figure, axis = plt.subplots(figsize=(150.0 / 25.4, 82.0 / 25.4))
+    axis.plot(
+        updates,
+        boundary,
+        color="#225EA8",
+        linewidth=1.55,
+        label=r"$\hat{L}_{boundary}$",
+    )
+    axis.set_xlim(int(updates.min()), int(updates.max()))
+    axis.set_xlabel("Update")
+    axis.set_ylabel("Boundary monitor")
+    axis.legend(loc="best", frameon=False)
+    _style_axis(axis)
     figure.savefig(path, dpi=400, bbox_inches="tight", facecolor="white")
     plt.close(figure)
 
@@ -1353,11 +1433,14 @@ def run(
     checkpoint_filename=None,
     sanity_only=False,
     mask_schedule=None,
+    fixed_mask_weight=None,
     prefix_history_path=None,
     stitched_history_filename=None,
     expected_mask_scale=None,
     morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
     morphology_label="Image",
+    boundary_monitor_figure=False,
+    morphology_anchor_update=None,
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
 
@@ -1385,14 +1468,26 @@ def run(
         and morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
     ):
         raise ValueError("the VGG label requires the VGG-only morphology weights")
-    schedule_enabled = mask_schedule is not None
-    validate_schedule_configuration(
-        mask_schedule,
+    mask_policy_kind = validate_mask_configuration(
+        mask_schedule=mask_schedule,
+        fixed_mask_weight=fixed_mask_weight,
         n_updates=n_updates,
         resume_from=resume_from,
         prefix_history_path=prefix_history_path,
         stitched_history_filename=stitched_history_filename,
     )
+    schedule_enabled = mask_policy_kind == "schedule"
+    mask_enabled = mask_policy_kind is not None
+    if not isinstance(boundary_monitor_figure, bool):
+        raise ValueError("boundary_monitor_figure must be a boolean")
+    if boundary_monitor_figure and not mask_enabled:
+        raise ValueError("the boundary monitor figure requires a mask-enabled run")
+    if morphology_anchor_update is not None and (
+        not isinstance(morphology_anchor_update, int)
+        or isinstance(morphology_anchor_update, bool)
+        or not 0 <= morphology_anchor_update <= n_updates
+    ):
+        raise ValueError("morphology anchor must be an update in the run horizon")
     snapshot_updates = normalize_snapshot_updates(
         snapshot_updates, n_updates=n_updates
     )
@@ -1420,6 +1515,7 @@ def run(
         morphology_figure_path = figures / "vgg_spatial_induction_morphology.png"
         snapshot_figure_path = figures / "vgg_spatial_induction_progression.png"
         gradient_figure_path = figures / "vgg_spatial_induction_gradient.png"
+        boundary_monitor_figure_path = figures / "vgg_spatial_induction_boundary.png"
     else:
         history_path = reports / f"{artifact_prefix}_{n_updates}step.csv"
         summary_path = reports / f"{artifact_prefix}_summary.json"
@@ -1427,6 +1523,7 @@ def run(
         morphology_figure_path = figures / f"{artifact_prefix}_morphology.png"
         snapshot_figure_path = figures / f"{artifact_prefix}_progression.png"
         gradient_figure_path = figures / f"{artifact_prefix}_gradient.png"
+        boundary_monitor_figure_path = figures / f"{artifact_prefix}_boundary.png"
     if history_filename is not None:
         history_path = reports / history_filename
     stitched_history_path = (
@@ -1540,7 +1637,7 @@ def run(
     target_mask = None
     initial_mask_hat = None
     target_mask_hat = None
-    if schedule_enabled:
+    if mask_enabled:
         z0, z1, x0, x1 = (int(value) for value in bounding_box)
         initial_mask = melt_soft_mask(
             jnp.asarray(initial_maximum_xz), tau_K=MELT_MASK_TAU_K
@@ -1584,7 +1681,7 @@ def run(
     boundary_scale_device = jax.lax.stop_gradient(
         jnp.asarray(normalizers[2], dtype=jnp.float32)
     )
-    if schedule_enabled:
+    if mask_enabled:
         target_mask_device = jax.lax.stop_gradient(
             jnp.asarray(target_mask, dtype=jnp.float32)
         )
@@ -1681,6 +1778,16 @@ def run(
         boundary_beta=boundary_beta,
         normalizers=normalizers,
         morphology_weights=morphology_weights,
+        mask_policy=(
+            {
+                "kind": "fixed",
+                "weight": float(fixed_mask_weight),
+                "tau_K": MELT_MASK_TAU_K,
+                "M0": float(mask_scale),
+            }
+            if mask_policy_kind == "fixed"
+            else None
+        ),
     )
     optimizer = optax.adam(
         learning_rate, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
@@ -1751,7 +1858,7 @@ def run(
                 )
     start_q_host = np.asarray(jax.device_get(q_device), dtype=np.float32)
     compile_started = time.perf_counter()
-    if schedule_enabled:
+    if mask_enabled:
         image_gradient_compiled = jax.jit(
             jax.value_and_grad(image_objective, has_aux=True)
         ).lower(q_device).compile()
@@ -1786,7 +1893,11 @@ def run(
             atol=1.0e-8,
         ):
             raise RuntimeError("thermal mask and guard primals disagree")
-        lambda_mask = linear_hold_mask_weight(update, *mask_schedule)
+        lambda_mask = mask_weight_at_update(
+            update,
+            mask_schedule=mask_schedule,
+            fixed_mask_weight=fixed_mask_weight,
+        )
         optimizer_gradient = compose_scheduled_gradient(
             image_gradient, mask_gradient, guard_gradient, lambda_mask
         )
@@ -1813,7 +1924,7 @@ def run(
             optimizer_gradient,
         ), image_elapsed + mask_elapsed + guard_elapsed
 
-    if schedule_enabled:
+    if mask_enabled:
         pending_value, pending_elapsed = run_scheduled_gradients(
             q_device, start_update
         )
@@ -1892,8 +2003,19 @@ def run(
         "pf_custom_vjp": True,
         "expected_normalizers": normalizers_match_expected,
         "expected_q0_gradient": start_gradient_matches_expected,
+        "initial_boundary_one": bool(
+            np.isclose(
+                initial_image["normalized_boundary"],
+                1.0,
+                rtol=1.0e-6,
+                atol=1.0e-7,
+            )
+        ),
+        "target_boundary_zero": bool(
+            abs(float(target_image["normalized_boundary"])) <= 1.0e-8
+        ),
     }
-    if schedule_enabled:
+    if mask_enabled:
         expected_composed = np.asarray(
             compose_scheduled_gradient(
                 start_auxiliary["image_gradient"],
@@ -1918,12 +2040,23 @@ def run(
                         atol=1.0e-7,
                     )
                 ),
-                "scheduled_gradient_closure": bool(
+                "mask_gradient_closure": bool(
                     np.allclose(
                         start_gradient_host,
                         expected_composed,
                         rtol=1.0e-6,
                         atol=1.0e-9,
+                    )
+                ),
+                "mask_objective_closure": bool(
+                    np.isclose(
+                        float(start_auxiliary["L_opt"]),
+                        float(start_auxiliary["image_loss"])
+                        + float(start_auxiliary["lambda_mask"])
+                        * float(start_auxiliary["mask_hat"])
+                        + float(start_auxiliary["melt_guard"]),
+                        rtol=1.0e-6,
+                        atol=1.0e-8,
                     )
                 ),
                 "boundary_objective_coefficient": bool(
@@ -1965,16 +2098,45 @@ def run(
         if start_update == 0:
             gate_checks.update(
                 {
-                    "lambda0_zero": bool(
-                        float(start_auxiliary["lambda_mask"]) == 0.0
+                    "lambda0_expected": bool(
+                        np.isclose(
+                            float(start_auxiliary["lambda_mask"]),
+                            mask_weight_at_update(
+                                0,
+                                mask_schedule=mask_schedule,
+                                fixed_mask_weight=fixed_mask_weight,
+                            ),
+                            rtol=0.0,
+                            atol=np.finfo(np.float32).eps,
+                        )
                     ),
                     "fresh_adam_count_zero": bool(
                         resume_from is None
                         and int(np.asarray(optimizer_state[0].count)) == 0
                     ),
+                    "fresh_q_zero": bool(
+                        resume_from is None
+                        and np.array_equal(
+                            start_q_host, np.zeros(2, dtype=np.float32)
+                        )
+                    ),
                     "vgg_only_boundary_monitor": bool(
                         morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
                         or morphology_weights[2] == 0.0
+                    ),
+                    "direct_boundary_gradient_zero": bool(
+                        morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
+                        or float(
+                            jax.grad(
+                                lambda boundary: compose_morphology_loss(
+                                    jnp.asarray(2.0, dtype=jnp.float32),
+                                    boundary,
+                                    jnp.asarray(1.0, dtype=jnp.float32),
+                                    morphology_weights[2],
+                                )
+                            )(jnp.asarray(1.0, dtype=jnp.float32))
+                        )
+                        == 0.0
                     ),
                 }
             )
@@ -1999,7 +2161,7 @@ def run(
         "roi_bounding_box_z0_z1_x0_x1": bounding_box,
         "vgg": vgg_bridge.metadata(),
     }
-    if schedule_enabled:
+    if mask_enabled:
         gate_report["mask"] = {
             "tau_K": MELT_MASK_TAU_K,
             "M0": mask_scale,
@@ -2058,7 +2220,7 @@ def run(
             },
             "outputs": {"summary": summary_path},
         }
-        if schedule_enabled:
+        if mask_enabled:
             summary["mask"] = gate_report["mask"]
         _write_json(summary_path, summary)
         print(json.dumps({"event": "sanity_complete", **_jsonable(summary)}), flush=True)
@@ -2066,7 +2228,7 @@ def run(
 
     best_opt = None
     best_mask = None
-    if schedule_enabled:
+    if mask_enabled:
         for row in history:
             restored_record = {
                 "q": np.asarray((row["qP"], row["qv"]), dtype=np.float64),
@@ -2092,7 +2254,7 @@ def run(
     for update in range(start_update, n_updates):
         if update == start_update:
             value, elapsed = pending_value, pending_elapsed
-        elif schedule_enabled:
+        elif mask_enabled:
             value, elapsed = run_scheduled_gradients(q_device, update)
         else:
             value, elapsed = _run_compiled(gradient_compiled, q_device)
@@ -2110,7 +2272,7 @@ def run(
         best_boundary, boundary_refreshed = update_best(
             best_boundary, record, update, key="normalized_boundary"
         )
-        if schedule_enabled:
+        if mask_enabled:
             best_opt, _ = update_scalar_best(
                 best_opt, record, update, key="L_opt"
             )
@@ -2133,10 +2295,10 @@ def run(
             if previous_q is None
             else current_q - previous_q
         )
-        row_builder = scheduled_history_row if schedule_enabled else history_row
+        row_builder = scheduled_history_row if mask_enabled else history_row
         row_options = (
             {"morphology_weights": morphology_weights}
-            if schedule_enabled
+            if mask_enabled
             else {}
         )
         history.append(
@@ -2156,7 +2318,7 @@ def run(
         _write_history(
             history_path,
             history,
-            fieldnames=SCHEDULE_CSV_FIELDS if schedule_enabled else CSV_FIELDS,
+            fieldnames=SCHEDULE_CSV_FIELDS if mask_enabled else CSV_FIELDS,
         )
         _write_json(
             summary_path,
@@ -2215,10 +2377,14 @@ def run(
         boundary_beta=boundary_beta,
         morphology_weights=morphology_weights,
     )
-    if schedule_enabled:
+    if mask_enabled:
         final_mask_device, _ = _run_compiled(mask_forward_compiled, q_device)
         final_mask_hat = float(final_mask_device)
-        final_lambda = linear_hold_mask_weight(n_updates, *mask_schedule)
+        final_lambda = mask_weight_at_update(
+            n_updates,
+            mask_schedule=mask_schedule,
+            fixed_mask_weight=fixed_mask_weight,
+        )
         final_record.update(
             {
                 "lambda_mask": final_lambda,
@@ -2245,7 +2411,7 @@ def run(
     best_boundary, boundary_refreshed = update_best(
         best_boundary, final_record, n_updates, key="normalized_boundary"
     )
-    if schedule_enabled:
+    if mask_enabled:
         best_opt, _ = update_scalar_best(best_opt, final_record, n_updates, key="L_opt")
         best_mask, _ = update_scalar_best(
             best_mask, final_record, n_updates, key="mask_hat"
@@ -2262,9 +2428,9 @@ def run(
             }
         )
     final_q = np.asarray(final_record["q"], dtype=np.float64)
-    row_builder = scheduled_history_row if schedule_enabled else history_row
+    row_builder = scheduled_history_row if mask_enabled else history_row
     row_options = (
-        {"morphology_weights": morphology_weights} if schedule_enabled else {}
+        {"morphology_weights": morphology_weights} if mask_enabled else {}
     )
     history.append(
         row_builder(
@@ -2285,7 +2451,7 @@ def run(
     _write_history(
         history_path,
         history,
-        fieldnames=SCHEDULE_CSV_FIELDS if schedule_enabled else CSV_FIELDS,
+        fieldnames=SCHEDULE_CSV_FIELDS if mask_enabled else CSV_FIELDS,
     )
 
     best_q = jnp.asarray(best_image["q"], dtype=jnp.float32)
@@ -2347,7 +2513,7 @@ def run(
             fieldnames=SCHEDULE_CSV_FIELDS,
         )
         analysis_history = stitched_history
-    if schedule_enabled:
+    if mask_enabled:
         best_opt = None
         best_mask = None
         for row in analysis_history:
@@ -2381,12 +2547,18 @@ def run(
             loss_figure_path,
             analysis_history,
             morphology_label=morphology_label,
+            show_mask_weight=mask_policy_kind != "fixed",
         )
-        _save_schedule_gradient_figure(
-            gradient_figure_path,
-            analysis_history,
-            morphology_label=morphology_label,
-        )
+        if boundary_monitor_figure:
+            _save_boundary_monitor_figure(
+                boundary_monitor_figure_path, analysis_history
+            )
+        else:
+            _save_schedule_gradient_figure(
+                gradient_figure_path,
+                analysis_history,
+                morphology_label=morphology_label,
+            )
     else:
         _save_loss_figure(
             loss_figure_path,
@@ -2397,8 +2569,14 @@ def run(
     colors = build_orientation_bank(
         int(problem["config"].num_orientations), seed=1
     ).ipf_z_colors
-    if schedule_enabled:
-        anchor_update = segment_start if segment_start > 0 else 50
+    if mask_enabled:
+        anchor_update = (
+            segment_start
+            if segment_start > 0
+            else 50
+            if morphology_anchor_update is None
+            else morphology_anchor_update
+        )
         if anchor_update == segment_start:
             anchor_result = start_hard_result
             anchor_forward_seconds = 0.0
@@ -2440,13 +2618,13 @@ def run(
         anchor_update = None
         anchor_result = None
         anchor_forward_seconds = 0.0
-    if not schedule_enabled and segment_start == 0:
+    if not mask_enabled and segment_start == 0:
         morphology_panels = (
             ("Initial", INITIAL_PROCESS, initial),
             ("Best", tuple(best_image["process"]), best_result),
             ("Target", TARGET_PROCESS, target),
         )
-    elif not schedule_enabled:
+    elif not mask_enabled:
         morphology_panels = (
             (
                 f"Update {segment_start}",
@@ -2465,7 +2643,7 @@ def run(
         n_updates: final_result,
         int(best_image["update"]): best_result,
     }
-    if schedule_enabled:
+    if mask_enabled:
         cached_results[anchor_update] = anchor_result
     if segment_start == 0:
         cached_results[0] = initial
@@ -2530,25 +2708,29 @@ def run(
             dpi=400,
         )
     scientific_best_stage = None
-    if schedule_enabled:
+    if mask_enabled:
         best_history_row = next(
             row
             for row in analysis_history
             if int(row["update"]) == int(best_image["update"])
         )
         best_update = int(best_image["update"])
-        scientific_best_stage = (
-            "morphology_only"
-            if best_update <= 50
-            else "linear_ramp"
-            if best_update < 80
-            else "fixed_0.5"
-        )
+        if mask_policy_kind == "fixed":
+            scientific_best_stage = f"fixed_{float(fixed_mask_weight):g}"
+        else:
+            scientific_best_stage = (
+                "morphology_only"
+                if best_update <= 50
+                else "linear_ramp"
+                if best_update < 80
+                else "fixed_0.5"
+            )
         best_image = {
             **best_image,
             "lambda_mask": float(best_history_row["lambda_mask"]),
             "mask_hat": float(best_history_row["mask_hat"]),
             "L_opt": float(best_history_row["L_opt"]),
+            "mask_stage": scientific_best_stage,
             "schedule_stage": scientific_best_stage,
         }
     initial_loss = float(analysis_history[0]["image_loss"])
@@ -2634,6 +2816,7 @@ def run(
         "maximum_observed_opportunities": max(row["maximum_opportunities"] for row in history),
         "history_row_count": len(history),
         "gradient_call_count": n_updates - segment_start,
+        "adam_count": int(np.asarray(optimizer_state[0].count)),
         "gradient_behavior": gradient_behavior(history),
         "snapshot_states": snapshot_states,
         "timing": {
@@ -2671,18 +2854,22 @@ def run(
             "checkpoint": checkpoint_path,
         },
     }
-    if schedule_enabled:
-        summary["configuration"]["mask"] = {
+    if mask_enabled:
+        mask_configuration = {
             "loss": "MSE(current,target)/MSE(initial,target)",
             "tau_K": MELT_MASK_TAU_K,
             "M0": mask_scale,
-            "schedule": {
+            "guard_separate": True,
+        }
+        if mask_policy_kind == "fixed":
+            mask_configuration["fixed_weight"] = float(fixed_mask_weight)
+        else:
+            mask_configuration["schedule"] = {
                 "start_update": int(mask_schedule[0]),
                 "full_update": int(mask_schedule[1]),
                 "maximum": float(mask_schedule[2]),
-            },
-            "guard_separate": True,
-        }
+            }
+        summary["configuration"]["mask"] = mask_configuration
         summary["initial"] = analysis_history[0]
         summary["segment_initial"] = history[0]
         summary["segment_initial_to_best_image_improvement_fraction"] = (
@@ -2695,7 +2882,9 @@ def run(
         summary["best_image"] = best_image
         summary["best_L_opt"] = best_opt
         summary["best_mask_hat"] = best_mask
-        summary["scientific_best_schedule_stage"] = scientific_best_stage
+        summary["scientific_best_mask_stage"] = scientific_best_stage
+        if schedule_enabled:
+            summary["scientific_best_schedule_stage"] = scientific_best_stage
         if morphology_weights == DEFAULT_MORPHOLOGY_WEIGHTS:
             summary["quantitative_image_gate"] = {
                 "morphology_only_best": 1.102672,
@@ -2732,14 +2921,50 @@ def run(
                     atol=1.0e-6,
                 )
             )
+            final_vgg = float(analysis_history[-1]["image_loss"])
+            final_boundary_hat = float(
+                analysis_history[-1]["normalized_boundary"]
+            )
+            final_mask_hat = float(analysis_history[-1]["mask_hat"])
+            final_vgg_improved = bool(
+                final_vgg < initial_vgg
+                and not np.isclose(
+                    final_vgg, initial_vgg, rtol=1.0e-6, atol=1.0e-6
+                )
+            )
+            final_boundary_improved = bool(
+                final_boundary_hat < initial_boundary_hat
+                and not np.isclose(
+                    final_boundary_hat,
+                    initial_boundary_hat,
+                    rtol=1.0e-6,
+                    atol=1.0e-6,
+                )
+            )
+            final_mask_improved = bool(
+                final_mask_hat < float(analysis_history[0]["mask_hat"])
+                and not np.isclose(
+                    final_mask_hat,
+                    float(analysis_history[0]["mask_hat"]),
+                    rtol=1.0e-6,
+                    atol=1.0e-6,
+                )
+            )
             summary["best_vgg"] = best_image
             summary["quantitative_scientific_gate"] = {
                 "initial_vgg_loss": initial_vgg,
                 "initial_boundary_hat": initial_boundary_hat,
                 "best_vgg_loss_below_initial": loss_improved,
                 "boundary_hat_at_best_below_initial": boundary_improved,
+                "final_vgg_loss_below_initial": final_vgg_improved,
+                "final_boundary_hat_below_initial": final_boundary_improved,
+                "final_mask_hat_below_initial": final_mask_improved,
                 "quantitative_prerequisites_passed": bool(
-                    loss_improved and boundary_improved
+                    loss_improved
+                    and boundary_improved
+                    and final_vgg_improved
+                    and final_boundary_improved
+                    and final_mask_improved
                 ),
                 "hard_morphology_review_required": True,
             }
@@ -2749,6 +2974,7 @@ def run(
         summary["milestones"] = {
             str(update): analysis_by_update[update]
             for update in (0, 20, 50, 80, 100)
+            if update in analysis_by_update
         }
         summary["milestones"]["scientific_best"] = best_image
         summary["history_row_count"] = len(analysis_history)
@@ -2756,8 +2982,53 @@ def run(
         summary["timing"]["prefix_mask_forward_seconds"] = (
             prefix_mask_forward_seconds
         )
-        summary["outputs"]["gradient_figure"] = gradient_figure_path
+        if boundary_monitor_figure:
+            summary["outputs"]["boundary_monitor_figure"] = (
+                boundary_monitor_figure_path
+            )
+            summary["outputs"]["gradient_figure"] = None
+        else:
+            summary["outputs"]["gradient_figure"] = gradient_figure_path
         summary["outputs"]["snapshot_figure"] = None
+        summary["endpoint_gates"] = {
+            "expected_state_count": len(history) == n_updates - segment_start + 1,
+            "expected_gradient_count": sum(
+                row["gradient_norm"] != "" for row in history
+            )
+            == n_updates - segment_start,
+            "adam_count_matches_updates": int(
+                np.asarray(optimizer_state[0].count)
+            )
+            == n_updates,
+            "final_is_pure_hard": all(
+                history[-1][field] == ""
+                for field in (
+                    "gradient_qP",
+                    "gradient_qv",
+                    "gradient_norm",
+                    "image_gradient_norm",
+                    "vgg_gradient_norm",
+                    "mask_gradient_norm",
+                    "weighted_mask_gradient_norm",
+                    "guard_gradient_norm",
+                )
+            ),
+            "fixed_mask_weight_every_state": bool(
+                mask_policy_kind != "fixed"
+                or all(
+                    np.isclose(
+                        float(row["lambda_mask"]),
+                        float(fixed_mask_weight),
+                        rtol=0.0,
+                        atol=np.finfo(np.float32).eps,
+                    )
+                    for row in history
+                )
+            ),
+        }
+        summary["endpoint_gates"]["passed"] = bool(
+            all(summary["endpoint_gates"].values())
+        )
         if stitched_history is not None:
             summary["outputs"].update(
                 {
