@@ -276,15 +276,6 @@ def test_cross_init_exports_exactly_three_clear_pngs(tmp_path):
         "Initial A", "Best u25", "Target B"
     ))
     colors = np.asarray(((0.2, 0.4, 0.8), (0.8, 0.4, 0.2)))
-    fields = generic._argmax_morphology_fields(
-        problem, result, colors
-    )
-    orientation_rgb = fields["orientation_rgb"]
-    assert np.array_equal(orientation_rgb[0, 0], colors[0])
-    assert np.array_equal(orientation_rgb[0, 2], colors[1])
-    assert not np.any(np.all(orientation_rgb == 1.0, axis=-1))
-    assert fields["boundary_rgba"].shape == (5, 7, 4)
-
     generic._save_cross_init_morphology_figure(
         morphology_path,
         problem,
@@ -297,3 +288,19 @@ def test_cross_init_exports_exactly_three_clear_pngs(tmp_path):
         "morphology.png",
     ]
     assert all(path.stat().st_size > 0 for path in tmp_path.glob("*.png"))
+
+
+def test_cross_init_morphology_reuses_reference_renderer(tmp_path):
+    path = tmp_path / "morphology.png"
+    problem = object()
+    panels = (
+        ("Initial A", (190.0, 700.0), object()),
+        ("Best u17", (210.0, 650.0), object()),
+        ("Target B", (310.0, 300.0), object()),
+    )
+    colors = object()
+    with mock.patch.object(generic, "_save_morphology_figure") as save:
+        generic._save_cross_init_morphology_figure(
+            path, problem, panels, colors
+        )
+    save.assert_called_once_with(path, problem, panels, colors, dpi=400)

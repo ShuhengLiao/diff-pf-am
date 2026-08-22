@@ -58,13 +58,10 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     REMAT_CHUNK_STEPS,
     _hard_counts,
-    _save_morphology_fields_figure,
     _save_morphology_figure,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
-    _boundary_rgba,
     _configure_style,
-    hard_orientation_boundary,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_real_target_vgg_induction_20step_5um import (
     EXPECTED_BANK_SHA256,
@@ -1543,31 +1540,7 @@ def _save_cross_init_morphology_figure(
         raise ValueError(
             "cross-init morphology plate must be Initial A, Best, Target B"
         )
-    field_panels = tuple(
-        (
-            label,
-            process,
-            _argmax_morphology_fields(problem, result, colors),
-        )
-        for label, process, result in panels
-    )
-    _save_morphology_fields_figure(path, field_panels, dpi=400)
-
-
-def _argmax_morphology_fields(problem, result, colors):
-    """Render every cell by argmax orientation, independent of phase state."""
-    shape = tuple(int(value) for value in problem["shape_zyx"])
-    eta = np.asarray(result["eta"])
-    eta_grid = eta.reshape((*shape, eta.shape[-1]))
-    y_index = int(problem["xz_index"])
-    orientation_ids = np.argmax(eta_grid[:, y_index, :, :], axis=-1)
-    boundary = hard_orientation_boundary(
-        orientation_ids, np.ones_like(orientation_ids, dtype=bool)
-    )
-    return {
-        "orientation_rgb": np.asarray(colors)[orientation_ids],
-        "boundary_rgba": _boundary_rgba(boundary),
-    }
+    _save_morphology_figure(path, problem, panels, colors, dpi=400)
 
 
 def _save_schedule_gradient_figure(path, rows, *, morphology_label="Image"):
