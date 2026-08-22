@@ -58,6 +58,7 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     REMAT_CHUNK_STEPS,
     _hard_counts,
+    _save_morphology_fields_figure,
     _save_morphology_figure,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
@@ -1531,7 +1532,6 @@ def _save_cross_init_morphology_figure(
     problem,
     panels,
     colors,
-    bounding_box,
 ):
     labels = tuple(str(panel[0]) for panel in panels)
     if (
@@ -1543,61 +1543,15 @@ def _save_cross_init_morphology_figure(
         raise ValueError(
             "cross-init morphology plate must be Initial A, Best, Target B"
         )
-    z0, z1, x0, x1 = (int(value) for value in bounding_box)
-    if z1 <= z0 or x1 <= x0:
-        raise ValueError("cross-init morphology crop must be nonempty")
-    spacing_um = tuple(1000.0 * float(value) for value in problem["config"].spacing)
-    hx, _, hz = spacing_um
-    extent = (x0 * hx, x1 * hx, z0 * hz, z1 * hz)
-    figure, axes = plt.subplots(
-        len(panels),
-        1,
-        squeeze=False,
-        figsize=(183.0 / 25.4, 105.0 / 25.4),
-        gridspec_kw={"hspace": 0.48},
-    )
-    axes = axes[:, 0]
-    for index, (label, _, result) in enumerate(panels):
-        orientation_rgb, boundary_rgba = _argmax_morphology_fields(
-            problem, result, colors
-        )
-        axes[index].imshow(
-            orientation_rgb[z0:z1, x0:x1],
-            origin="lower",
-            interpolation="nearest",
-            extent=extent,
-            aspect="equal",
-        )
-        axes[index].imshow(
-            boundary_rgba[z0:z1, x0:x1],
-            origin="lower",
-            interpolation="nearest",
-            extent=extent,
-            aspect="equal",
-        )
-        axes[index].set_xlim(extent[0], extent[1])
-        axes[index].set_ylim(extent[2], extent[3])
-        axes[index].set_xticks((extent[0], 0.5 * (extent[0] + extent[1]), extent[1]))
-        axes[index].set_yticks((extent[2], extent[3]))
-        axes[index].set_xlabel("x (µm)" if index == len(panels) - 1 else "")
-        axes[index].set_ylabel("z (µm)" if index == len(panels) // 2 else "")
-        axes[index].tick_params(
-            labelbottom=index == len(panels) - 1,
-            labelleft=True,
-        )
-        axes[index].text(
-            0.5,
-            1.06,
+    field_panels = tuple(
+        (
             label,
-            transform=axes[index].transAxes,
-            ha="center",
-            va="bottom",
-            fontsize=7.0,
-            color="#111111",
+            process,
+            _argmax_morphology_fields(problem, result, colors),
         )
-        _style_axis(axes[index])
-    figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
-    plt.close(figure)
+        for label, process, result in panels
+    )
+    _save_morphology_fields_figure(path, field_panels, dpi=400)
 
 
 def _argmax_morphology_fields(problem, result, colors):
@@ -1610,7 +1564,10 @@ def _argmax_morphology_fields(problem, result, colors):
     boundary = hard_orientation_boundary(
         orientation_ids, np.ones_like(orientation_ids, dtype=bool)
     )
-    return np.asarray(colors)[orientation_ids], _boundary_rgba(boundary)
+    return {
+        "orientation_rgb": np.asarray(colors)[orientation_ids],
+        "boundary_rgba": _boundary_rgba(boundary),
+    }
 
 
 def _save_schedule_gradient_figure(path, rows, *, morphology_label="Image"):
@@ -3125,7 +3082,6 @@ def run(
             problem,
             morphology_panels,
             colors,
-            bounding_box,
         )
     else:
         _save_morphology_figure(

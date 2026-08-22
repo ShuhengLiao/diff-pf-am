@@ -226,6 +226,7 @@ def test_dedicated_runner_freezes_cross_init_configuration(tmp_path):
     assert arguments.kwargs["learning_rate"] == 0.1
     assert arguments.kwargs["boundary_beta"] == 10.0
     assert arguments.kwargs["morphology_weights"] == (0.5, 1.5, 0.0)
+    assert arguments.kwargs["morphology_anchor_update"] is None
     assert arguments.kwargs["monitor_mask_only"] is True
     assert arguments.kwargs["cross_init_outputs"] is True
     assert arguments.kwargs.get("mask_schedule") is None
@@ -275,19 +276,20 @@ def test_cross_init_exports_exactly_three_clear_pngs(tmp_path):
         "Initial A", "Best u25", "Target B"
     ))
     colors = np.asarray(((0.2, 0.4, 0.8), (0.8, 0.4, 0.2)))
-    orientation_rgb, _ = generic._argmax_morphology_fields(
+    fields = generic._argmax_morphology_fields(
         problem, result, colors
     )
+    orientation_rgb = fields["orientation_rgb"]
     assert np.array_equal(orientation_rgb[0, 0], colors[0])
     assert np.array_equal(orientation_rgb[0, 2], colors[1])
     assert not np.any(np.all(orientation_rgb == 1.0, axis=-1))
+    assert fields["boundary_rgba"].shape == (5, 7, 4)
 
     generic._save_cross_init_morphology_figure(
         morphology_path,
         problem,
         panels,
         colors,
-        (0, 2, 0, 3),
     )
     assert sorted(path.name for path in tmp_path.glob("*.png")) == [
         "loss.png",
