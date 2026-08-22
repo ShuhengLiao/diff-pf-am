@@ -58,6 +58,7 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     REMAT_CHUNK_STEPS,
     _hard_counts,
+    _save_morphology_figure,
     _save_morphology_fields_figure,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
@@ -159,6 +160,7 @@ CROSS_INIT_CSV_FIELDS = CSV_FIELDS + (
     "L_guard",
     "fired",
     "blocked",
+    "software_valid",
     "best_L_VGG_so_far",
 )
 
@@ -638,6 +640,7 @@ def cross_init_history_row(
             "L_guard": float(record["melt_guard"]),
             "fired": int(record["fired_count"]),
             "blocked": int(record["blocked_count"]),
+            "software_valid": bool(record["software_valid"]),
             "best_L_VGG_so_far": float(best_image["image_loss"]),
         }
     )
@@ -1526,6 +1529,89 @@ def _save_cross_init_monitor_figure(path, rows):
     plt.close(figure)
 
 
+def _save_pure_vgg_loss_figure(path, rows):
+    """Plot the frozen pure-VGG components and scientific running best."""
+    updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
+    series = (
+        ("normalized_style", "Style", "#2166AC", "-"),
+        ("normalized_content", "Content", "#7B6BA8", "-"),
+        ("image_loss", r"$L_{VGG}$", "#202124", "-"),
+        ("best_image_loss_so_far", "Best so far", "#B23A48", "--"),
+    )
+    figure, axis = plt.subplots(figsize=(118.0 / 25.4, 76.0 / 25.4))
+    for field, label, color, linestyle in series:
+        values = np.asarray([row[field] for row in rows], dtype=np.float64)
+        if not np.all(np.isfinite(values)):
+            raise RuntimeError(f"pure-VGG {field} history must be finite")
+        axis.plot(
+            updates,
+            values,
+            color=color,
+            linewidth=1.55,
+            linestyle=linestyle,
+            label=label,
+        )
+    axis.set_xlim(int(updates.min()), int(updates.max()))
+    axis.set_xlabel("Update")
+    axis.set_ylabel("Normalized loss")
+    axis.legend(loc="best", ncol=2, frameon=False)
+    _style_axis(axis)
+    figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
+    plt.close(figure)
+
+
+def _save_pure_vgg_monitor_figure(path, rows):
+    """Plot detached spatial monitors and the usable gradient history."""
+    updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
+    boundary = np.asarray(
+        [row["normalized_boundary"] for row in rows], dtype=np.float64
+    )
+    mask = np.asarray([row["mask_hat"] for row in rows], dtype=np.float64)
+    gradient_rows = [row for row in rows if row["gradient_norm"] != ""]
+    gradient_updates = np.asarray(
+        [row["update"] for row in gradient_rows], dtype=np.int32
+    )
+    gradient = np.asarray(
+        [row["gradient_norm"] for row in gradient_rows], dtype=np.float64
+    )
+    if (
+        not np.all(np.isfinite(boundary))
+        or not np.all(np.isfinite(mask))
+        or not np.all(np.isfinite(gradient))
+    ):
+        raise RuntimeError("pure-VGG monitor histories must be finite")
+    gradient = np.maximum(
+        gradient,
+        float(np.nextafter(np.float32(0.0), np.float32(1.0))),
+    )
+    figure, axes = plt.subplots(
+        2,
+        1,
+        figsize=(118.0 / 25.4, 86.0 / 25.4),
+        sharex=True,
+        gridspec_kw={"hspace": 0.12},
+    )
+    axes[0].plot(
+        updates, boundary, color="#B23A48", linewidth=1.55, label="Boundary"
+    )
+    axes[0].plot(
+        updates, mask, color="#409A99", linewidth=1.55, label="Melt mask"
+    )
+    axes[0].set_ylabel("Normalized monitor")
+    axes[0].legend(loc="best", ncol=2, frameon=False)
+    axes[1].plot(
+        gradient_updates, gradient, color="#3C5488", linewidth=1.55
+    )
+    axes[1].set_yscale("log")
+    axes[1].set_ylabel("Gradient norm")
+    axes[1].set_xlabel("Update")
+    for axis in axes:
+        axis.set_xlim(int(updates.min()), int(updates.max()))
+        _style_axis(axis)
+    figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
+    plt.close(figure)
+
+
 def _save_cross_init_morphology_figure(
     path,
     problem,
@@ -1701,6 +1787,13 @@ def run(
     expected_bank_sha256=EXPECTED_BANK_SHA256,
     monitor_mask_only=False,
     cross_init_outputs=False,
+    pure_vgg_outputs=False,
+    resolution="5um",
+    expected_shape=None,
+    expected_spacing_um=5.0,
+    remat_mode="two_level",
+    remat_inner_steps=32,
+    remat_chunks_per_block=16,
     experiment_metadata=None,
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
@@ -1721,6 +1814,16 @@ def run(
         raise ValueError("monitor_mask_only must be a boolean")
     if not isinstance(cross_init_outputs, bool):
         raise ValueError("cross_init_outputs must be a boolean")
+    if not isinstance(pure_vgg_outputs, bool):
+        raise ValueError("pure_vgg_outputs must be a boolean")
+    if resolution not in ("5um", "2um"):
+        raise ValueError("resolution must be 5um or 2um")
+    if not np.isfinite(expected_spacing_um) or expected_spacing_um <= 0.0:
+        raise ValueError("expected spacing must be positive and finite")
+    if remat_mode not in ("two_level", "three_level"):
+        raise ValueError("remat mode must be two_level or three_level")
+    if remat_inner_steps <= 0 or remat_chunks_per_block <= 0:
+        raise ValueError("remat sizes must be positive")
     if artifact_prefix is not None and (
         not isinstance(artifact_prefix, str) or not artifact_prefix
     ):
@@ -1746,6 +1849,12 @@ def run(
         raise ValueError("cross-init outputs require monitor-only mask")
     if cross_init_outputs and resume_from is not None:
         raise ValueError("cross-init induction must start from a fresh state")
+    if pure_vgg_outputs and not monitor_mask_only:
+        raise ValueError("pure-VGG outputs require monitor-only mask")
+    if pure_vgg_outputs and cross_init_outputs:
+        raise ValueError("pure-VGG and cross-init outputs are mutually exclusive")
+    if pure_vgg_outputs and resume_from is not None:
+        raise ValueError("pure-VGG induction must start from a fresh state")
     mask_monitor_enabled = mask_enabled or monitor_mask_only
     if not isinstance(boundary_monitor_figure, bool):
         raise ValueError("boundary_monitor_figure must be a boolean")
@@ -1793,6 +1902,8 @@ def run(
         snapshot_figure_path = figures / f"{artifact_prefix}_progression.png"
         gradient_figure_path = figures / f"{artifact_prefix}_gradient.png"
         boundary_monitor_figure_path = figures / f"{artifact_prefix}_boundary.png"
+    if pure_vgg_outputs:
+        boundary_monitor_figure_path = figures / f"{artifact_prefix}_monitors.png"
     if history_filename is not None:
         history_path = reports / history_filename
     stitched_history_path = (
@@ -1830,8 +1941,13 @@ def run(
     target_spacing_um = tuple(
         1000.0 * float(value) for value in target_problem["config"].spacing
     )
-    if not np.allclose(spacing_um, (5.0, 5.0, 5.0)):
-        raise RuntimeError(f"spatial induction requires 5 um spacing, got {spacing_um}")
+    if expected_shape is not None and shape != tuple(int(v) for v in expected_shape):
+        raise RuntimeError(f"unexpected {resolution} shape {shape}")
+    if not np.allclose(spacing_um, (float(expected_spacing_um),) * 3):
+        raise RuntimeError(
+            f"spatial induction requires {expected_spacing_um:g} um spacing, "
+            f"got {spacing_um}"
+        )
     if not np.allclose(target_spacing_um, spacing_um):
         raise RuntimeError("initial and target problem spacing differs")
     if (
@@ -2002,7 +2118,9 @@ def run(
         backward_kind="time_only",
         q_occ_max=Q_OCC_MAX,
         remat_chunk_steps=REMAT_CHUNK_STEPS,
-        remat_mode="two_level",
+        remat_mode=remat_mode,
+        remat_inner_steps=remat_inner_steps,
+        remat_chunks_per_block=remat_chunks_per_block,
         pf_integrator="custom_vjp",
         fixed_pf_parameters=parameters,
     )
@@ -2994,7 +3112,12 @@ def run(
             fieldnames=SCHEDULE_CSV_FIELDS,
         )
         analysis_history = stitched_history
-    if cross_init_outputs:
+    if pure_vgg_outputs:
+        _save_pure_vgg_loss_figure(loss_figure_path, analysis_history)
+        _save_pure_vgg_monitor_figure(
+            boundary_monitor_figure_path, analysis_history
+        )
+    elif cross_init_outputs:
         _save_cross_init_loss_figure(loss_figure_path, analysis_history)
         _save_cross_init_monitor_figure(
             boundary_monitor_figure_path, analysis_history
@@ -3155,7 +3278,11 @@ def run(
         )
     else:
         _save_morphology_figure(
-            morphology_figure_path, problem, morphology_panels, colors, dpi=400
+            morphology_figure_path,
+            problem,
+            morphology_panels,
+            colors,
+            dpi=600 if pure_vgg_outputs else 400,
         )
     cached_results = {
         segment_start: start_hard_result,
@@ -3276,8 +3403,16 @@ def run(
             "morphology_label": morphology_label,
             "morphology_weights": morphology_weights,
             "boundary_monitor_only": morphology_weights[2] == 0.0,
+            "resolution": resolution,
+            "shape_zyx": shape,
+            "spacing_um": spacing_um,
             "pf_integrator": "custom_vjp",
             "backward_kind": "time_only",
+            "rematerialization": {
+                "mode": remat_mode,
+                "inner_steps": int(remat_inner_steps),
+                "chunks_per_block": int(remat_chunks_per_block),
+            },
             "snapshot_updates": snapshot_updates,
             "adam": {
                 "learning_rate": learning_rate,
@@ -3475,6 +3610,107 @@ def run(
                 "snapshot_figure": None,
                 "gradient_figure": None,
                 "forward_states": forward_states_path,
+            }
+        )
+    if pure_vgg_outputs:
+        analysis_by_update = {
+            int(row["update"]): row for row in analysis_history
+        }
+        target_state = {
+            "update": "Target",
+            "P_W": float(TARGET_PROCESS[0]),
+            "v_mm_per_s": float(TARGET_PROCESS[1]),
+            "power_W": float(TARGET_PROCESS[0]),
+            "velocity_mm_per_s": float(TARGET_PROCESS[1]),
+            "style_loss_raw": float(target_components["style"]),
+            "content_loss_raw": float(target_components["content"]),
+            "style_hat": float(target_image["normalized_style"]),
+            "content_hat": float(target_image["normalized_content"]),
+            "L_VGG": float(target_image["image_loss"]),
+            "boundary_hat": float(target_image["normalized_boundary"]),
+            "mask_hat": float(target_mask_hat),
+            "L_guard": float(target_guard),
+            "L_opt": float(target_image["image_loss"] + target_guard),
+            "fired": int(_hard_counts(target)["fired_count"]),
+            "blocked": int(_hard_counts(target)["blocked_count"]),
+            "melt_x_extent_um": float(target_melt["melt_x_extent_um"]),
+            "melt_depth_um": float(target_melt["melt_depth_um"]),
+            "software_valid": True,
+        }
+        best_state = dict(analysis_by_update[int(best_image["update"])])
+        summary["configuration"].update(
+            {
+                "objective_identity": "2um_pure_vgg_content_heavy_1_to_3",
+                "same_initial_grains": target_problem is problem,
+                "mask_monitor": {
+                    "loss": "MSE(current,target)/MSE(initial,target)",
+                    "tau_K": MELT_MASK_TAU_K,
+                    "M0": mask_scale,
+                    "enters_objective": False,
+                },
+            }
+        )
+        summary["milestones"] = {
+            "Initial": analysis_by_update[0],
+            "u25": analysis_by_update[25],
+            "Best": best_state,
+            "u50": analysis_by_update[n_updates],
+            "Target": target_state,
+        }
+        summary["best"] = {
+            "update": int(best_image["update"]),
+            "P_W": float(best_state["P_W"]),
+            "v_mm_per_s": float(best_state["v_mm_per_s"]),
+            "L_VGG": float(best_state["L_VGG"]),
+            "style_hat": float(best_state["style_hat"]),
+            "content_hat": float(best_state["content_hat"]),
+            "boundary_hat": float(best_state["boundary_hat"]),
+            "mask_hat": float(best_state["mask_hat"]),
+            "L_guard": float(best_state["L_guard"]),
+        }
+        summary["endpoint_gates"] = {
+            "expected_state_count": len(history) == n_updates + 1,
+            "expected_gradient_count": sum(
+                row["gradient_norm"] != "" for row in history
+            )
+            == n_updates,
+            "adam_count_matches_updates": int(
+                np.asarray(optimizer_state[0].count)
+            )
+            == n_updates,
+            "final_is_pure_hard": all(
+                history[-1][field] == ""
+                for field in (
+                    "gradient_qP",
+                    "gradient_qv",
+                    "gradient_norm",
+                    "gradient_runtime_seconds",
+                )
+            ),
+            "scientific_best_guard_zero": bool(
+                float(best_state["L_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
+            ),
+            "scientific_best_software_valid": bool(best_state["software_valid"]),
+            "earliest_minimum": int(best_image["update"])
+            == min(
+                int(row["update"])
+                for row in analysis_history
+                if bool(row["software_valid"])
+                and float(row["melt_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
+                and float(row["image_loss"]) == float(best_image["image_loss"])
+            ),
+            "monitor_terms_excluded": bool(
+                morphology_weights[2] == 0.0 and not mask_enabled
+            ),
+        }
+        summary["endpoint_gates"]["passed"] = bool(
+            all(summary["endpoint_gates"].values())
+        )
+        summary["outputs"].update(
+            {
+                "monitor_figure": boundary_monitor_figure_path,
+                "snapshot_figure": None,
+                "gradient_figure": None,
             }
         )
     if mask_enabled:
