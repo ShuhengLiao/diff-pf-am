@@ -32,6 +32,7 @@ from src.pf.gaussian_nucleation.hard_v2.solver import make_hard_v2_forward
 from src.pf.orientations import build_orientation_bank
 from src.pf.ss316l_design.roi_vgg_design import (
     configure_vgg_target,
+    melt_soft_mask,
     roi_bounding_box,
     roi_soft_boundary,
 )
@@ -84,6 +85,7 @@ INITIAL_IMAGE_RTOL = 1.0e-5
 INITIAL_IMAGE_ATOL = 1.0e-6
 GRADIENT_RELEVANCE_TOLERANCE = 1.0e-12
 CHECKPOINT_SCHEMA_VERSION = 1
+MELT_MASK_TAU_K = 2.0
 
 CSV_FIELDS = (
     "update",
@@ -126,6 +128,85 @@ CSV_FIELDS = (
     "gradient_runtime_seconds",
 )
 
+SCHEDULE_CSV_FIELDS = CSV_FIELDS + (
+    "lambda_mask",
+    "mask_hat",
+    "weighted_mask_loss",
+    "L_opt",
+    "image_gradient_norm",
+    "mask_gradient_norm",
+    "weighted_mask_gradient_norm",
+    "scientific_best_image",
+)
+
+
+def linear_hold_mask_weight(update, start=50, full=80, maximum=0.5):
+    """Return the fixed late-mask ramp without adaptive behavior."""
+    if not all(
+        isinstance(value, int) and not isinstance(value, bool)
+        for value in (update, start, full)
+    ):
+        raise TypeError("update, start, and full must be integers")
+    if full <= start:
+        raise ValueError("full update must follow start update")
+    if not np.isfinite(maximum) or maximum < 0.0:
+        raise ValueError("maximum mask weight must be finite and nonnegative")
+    if update <= start:
+        return 0.0
+    if update >= full:
+        return float(maximum)
+    return float(maximum) * float(update - start) / float(full - start)
+
+
+def normalized_mask_mse(candidate, target, initial_scale):
+    """Return Target-matching mask MSE normalized by Initial-to-Target MSE."""
+    left = jnp.asarray(candidate)
+    right = jnp.asarray(target)
+    scale = jnp.asarray(initial_scale, dtype=left.dtype)
+    if left.shape != right.shape or left.ndim != 2:
+        raise ValueError("melt masks must share one two-dimensional shape")
+    return jnp.mean((left - right) ** 2) / scale
+
+
+def compose_scheduled_gradient(image, mask, guard, lambda_mask):
+    """Compose the exact optimizer gradient from independent objectives."""
+    image_values = jnp.asarray(image)
+    mask_values = jnp.asarray(mask)
+    guard_values = jnp.asarray(guard)
+    if (
+        image_values.shape != (2,)
+        or mask_values.shape != (2,)
+        or guard_values.shape != (2,)
+    ):
+        raise ValueError("all q-gradients must have shape (2,)")
+    return (
+        image_values
+        + jnp.asarray(lambda_mask, dtype=image_values.dtype) * mask_values
+        + guard_values
+    )
+
+
+def update_scalar_best(best, record, update, *, key):
+    """Track a strict guard-zero scalar diagnostic, retaining the earliest tie."""
+    if key not in ("L_opt", "mask_hat"):
+        raise ValueError("diagnostic best key must be L_opt or mask_hat")
+    if not _eligible(record) or not np.isfinite(float(record[key])):
+        return best, False
+    if best is not None and float(record[key]) >= float(best[key]):
+        return best, False
+    output = {
+        "update": int(update),
+        "q": np.asarray(record["q"], dtype=np.float64).tolist(),
+        "process": np.asarray(record["process"], dtype=np.float64).tolist(),
+        "L_opt": float(record["L_opt"]),
+        "image_loss": float(record["image_loss"]),
+        "mask_hat": float(record["mask_hat"]),
+        "lambda_mask": float(record["lambda_mask"]),
+        "normalized_boundary": float(record["normalized_boundary"]),
+        "melt_guard": float(record["melt_guard"]),
+    }
+    return output, True
+
 
 def process_from_q(q):
     values = jnp.asarray(q)
@@ -152,7 +233,9 @@ def normalized_image_components(style, content, boundary, normalizers):
     }
 
 
-def endpoint_image_gate(initial_image_loss, target_image_loss, normalizers, initial_guard):
+def endpoint_image_gate(
+    initial_image_loss, target_image_loss, normalizers, initial_guard
+):
     """Validate image normalization and q0 guard without gating Target melt."""
     scales = np.asarray(normalizers, dtype=np.float64)
     return {
@@ -295,6 +378,57 @@ def history_row(
             else float(record["gradient_runtime_seconds"])
         ),
     }
+
+
+def scheduled_history_row(
+    update,
+    record,
+    best_image,
+    best_boundary,
+    delta_q=(0.0, 0.0),
+    *,
+    segment_start=50,
+    boundary_beta=10.0,
+    normalizers=(1.0, 1.0, 1.0),
+):
+    row = history_row(
+        update,
+        record,
+        best_image,
+        best_boundary,
+        delta_q=delta_q,
+        segment_start=segment_start,
+        boundary_beta=boundary_beta,
+        normalizers=normalizers,
+    )
+    row.update(
+        {
+            "lambda_mask": float(record["lambda_mask"]),
+            "mask_hat": float(record["mask_hat"]),
+            "weighted_mask_loss": float(record["weighted_mask_loss"]),
+            "L_opt": float(record["L_opt"]),
+            "image_gradient_norm": (
+                ""
+                if record["image_gradient"] is None
+                else float(np.linalg.norm(record["image_gradient"]))
+            ),
+            "mask_gradient_norm": (
+                ""
+                if record["mask_gradient"] is None
+                else float(np.linalg.norm(record["mask_gradient"]))
+            ),
+            "weighted_mask_gradient_norm": (
+                ""
+                if record["mask_gradient"] is None
+                else float(
+                    record["lambda_mask"]
+                    * np.linalg.norm(record["mask_gradient"])
+                )
+            ),
+            "scientific_best_image": float(best_image["image_loss"]),
+        }
+    )
+    return row
 
 
 def validate_complete_history(rows, n_updates=N_UPDATES, *, segment_start=0):
@@ -534,13 +668,91 @@ def _prepare_output(output_dir, *, resume_from=None):
     return output, reports, figures, checkpoints
 
 
-def _write_history(path, rows):
+def _write_history(path, rows, *, fieldnames=CSV_FIELDS):
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
     temporary.replace(path)
+
+
+def _read_history(path):
+    with Path(path).open(newline="", encoding="utf-8") as stream:
+        return list(csv.DictReader(stream))
+
+
+def validate_prefix_history(rows, *, split_update=50):
+    if len(rows) != split_update + 1:
+        raise RuntimeError("prefix history must contain updates 0 through 50")
+    if [int(row["update"]) for row in rows] != list(range(split_update + 1)):
+        raise RuntimeError("prefix history updates must be exactly 0..50")
+    if rows[-1]["gradient_qP"] != "":
+        raise RuntimeError("prefix update 50 must be a pure-hard state")
+
+
+def seed_best_from_prefix(rows, *, key):
+    if key not in ("image_loss", "normalized_boundary"):
+        raise ValueError("prefix best key must be image_loss or normalized_boundary")
+    best = None
+    for row in rows:
+        guard = float(row["melt_guard"])
+        value = float(row[key])
+        if not np.isfinite(guard) or guard > MELT_GUARD_ZERO_TOLERANCE:
+            continue
+        if not np.isfinite(value) or (best is not None and value >= float(best[key])):
+            continue
+        best = {
+            "update": int(row["update"]),
+            "q": [float(row["qP"]), float(row["qv"])],
+            "qP_plus_qv": float(row["qP_plus_qv"]),
+            "process": [float(row["power_W"]), float(row["velocity_mm_per_s"])],
+            "image_loss": float(row["image_loss"]),
+            "normalized_style": float(row["normalized_style"]),
+            "normalized_content": float(row["normalized_content"]),
+            "normalized_boundary": float(row["normalized_boundary"]),
+            "total_loss": float(row["total_loss"]),
+            "melt_guard": guard,
+            "fired_count": int(row["fired_count"]),
+            "blocked_count": int(row["blocked_count"]),
+            "maximum_opportunities": int(row["maximum_opportunities"]),
+            "melt_x_extent_um": float(row["melt_x_extent_um"]),
+            "melt_depth_um": float(row["melt_depth_um"]),
+            "touches_x_boundary": str(row["touches_x_boundary"]).lower() == "true",
+            "touches_bottom": str(row["touches_bottom"]).lower() == "true",
+        }
+    if best is None:
+        raise RuntimeError("prefix history contains no guard-zero best state")
+    return best
+
+
+def stitch_schedule_history(prefix_rows, prefix_mask_hats, segment_rows):
+    validate_prefix_history(prefix_rows)
+    mask_values = np.asarray(prefix_mask_hats, dtype=np.float64)
+    if mask_values.shape != (50,) or not np.all(np.isfinite(mask_values)):
+        raise RuntimeError("prefix mask values must contain 50 finite entries")
+    if [int(row["update"]) for row in segment_rows] != list(range(50, 101)):
+        raise RuntimeError("schedule segment must contain updates 50..100")
+    stitched = []
+    for source, mask_hat in zip(prefix_rows[:50], mask_values, strict=True):
+        row = {field: source.get(field, "") for field in SCHEDULE_CSV_FIELDS}
+        row.update(
+            {
+                "lambda_mask": 0.0,
+                "mask_hat": float(mask_hat),
+                "weighted_mask_loss": 0.0,
+                "L_opt": float(source["total_loss"]),
+                "image_gradient_norm": float(source["gradient_norm"]),
+                "mask_gradient_norm": "",
+                "weighted_mask_gradient_norm": 0.0,
+                "scientific_best_image": float(source["best_image_loss_so_far"]),
+            }
+        )
+        stitched.append(row)
+    stitched.extend(dict(row) for row in segment_rows)
+    if [int(row["update"]) for row in stitched] != list(range(101)):
+        raise RuntimeError("stitched schedule history must contain updates 0..100")
+    return stitched
 
 
 def _boundary_image(
@@ -588,7 +800,7 @@ def _record_from_gradient(q, value, elapsed, normalizers, spacing_um):
         auxiliary["boundary_mse"],
         normalizers,
     )
-    return {
+    record = {
         "q": np.asarray(q, dtype=np.float64),
         "process": np.asarray(auxiliary["process"], dtype=np.float64),
         "total_loss": float(total_loss),
@@ -608,6 +820,34 @@ def _record_from_gradient(q, value, elapsed, normalizers, spacing_um):
         "ordering_error_count": int(auxiliary["ordering_error_count"]),
         **xz_melt_metrics(auxiliary["maximum_temperature_xz"], spacing_um),
     }
+    if "mask_hat" in auxiliary:
+        record.update(
+            {
+                "lambda_mask": float(auxiliary["lambda_mask"]),
+                "mask_hat": float(auxiliary["mask_hat"]),
+                "weighted_mask_loss": float(auxiliary["weighted_mask_loss"]),
+                "L_opt": float(auxiliary["L_opt"]),
+                "image_gradient": np.asarray(
+                    auxiliary["image_gradient"], dtype=np.float64
+                ),
+                "mask_gradient": np.asarray(
+                    auxiliary["mask_gradient"], dtype=np.float64
+                ),
+                "guard_gradient": np.asarray(
+                    auxiliary["guard_gradient"], dtype=np.float64
+                ),
+                "image_gradient_runtime_seconds": float(
+                    auxiliary["image_gradient_runtime_seconds"]
+                ),
+                "mask_gradient_runtime_seconds": float(
+                    auxiliary["mask_gradient_runtime_seconds"]
+                ),
+                "guard_gradient_runtime_seconds": float(
+                    auxiliary["guard_gradient_runtime_seconds"]
+                ),
+            }
+        )
+    return record
 
 
 def _hard_record(
@@ -896,6 +1136,97 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
     plt.close(figure)
 
 
+def _save_schedule_loss_figure(path, rows):
+    updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
+    image = np.asarray([row["image_loss"] for row in rows], dtype=np.float64)
+    best = np.asarray(
+        [row["scientific_best_image"] for row in rows], dtype=np.float64
+    )
+    mask = np.asarray([row["mask_hat"] for row in rows], dtype=np.float64)
+    weight = np.asarray([row["lambda_mask"] for row in rows], dtype=np.float64)
+    figure, axis = plt.subplots(figsize=(150.0 / 25.4, 82.0 / 25.4))
+    image_line = axis.plot(
+        updates, image, color="#202124", linewidth=1.55, label=r"$L_{image}$"
+    )[0]
+    best_line = axis.plot(
+        updates,
+        best,
+        color="#B23A48",
+        linewidth=1.35,
+        linestyle="--",
+        label=r"Best $L_{image}$",
+    )[0]
+    right = axis.twinx()
+    mask_line = right.plot(
+        updates, mask, color="#225EA8", linewidth=1.35, label=r"$\hat{L}_{mask}$"
+    )[0]
+    weight_line = right.plot(
+        updates,
+        weight,
+        color="#409A99",
+        linewidth=1.35,
+        label=r"$\lambda_{mask}$",
+    )[0]
+    axis.set_xlabel("Update")
+    axis.set_ylabel("Image loss")
+    right.set_ylabel("Mask / weight")
+    axis.set_xlim(0, 100)
+    _style_axis(axis)
+    right.grid(False)
+    right.tick_params(
+        axis="y", direction="in", width=0.88, length=3.0, left=False, right=True
+    )
+    for spine in right.spines.values():
+        spine.set_visible(True)
+        spine.set_color("#202124")
+        spine.set_linewidth(0.88)
+    axis.legend(
+        (image_line, best_line, mask_line, weight_line),
+        (r"$L_{image}$", r"Best $L_{image}$", r"$\hat{L}_{mask}$", r"$\lambda_{mask}$"),
+        loc="best",
+        ncol=2,
+        frameon=False,
+    )
+    figure.savefig(path, dpi=400, bbox_inches="tight", facecolor="white")
+    plt.close(figure)
+
+
+def _save_schedule_gradient_figure(path, rows):
+    gradient_rows = [row for row in rows if row["gradient_norm"] != ""]
+    updates = np.asarray([row["update"] for row in gradient_rows], dtype=np.int32)
+    image = np.asarray(
+        [row["image_gradient_norm"] for row in gradient_rows], dtype=np.float64
+    )
+    weighted_mask = np.asarray(
+        [row["weighted_mask_gradient_norm"] for row in gradient_rows],
+        dtype=np.float64,
+    )
+    combined = np.asarray(
+        [row["gradient_norm"] for row in gradient_rows], dtype=np.float64
+    )
+    weighted_mask = np.where(weighted_mask > 0.0, weighted_mask, np.nan)
+    if not np.all(np.isfinite(image)) or not np.all(np.isfinite(combined)):
+        raise RuntimeError("image and combined gradient histories must be finite")
+    figure, axis = plt.subplots(figsize=(150.0 / 25.4, 82.0 / 25.4))
+    axis.plot(updates, image, color="#202124", linewidth=1.45, label="Image")
+    axis.plot(
+        updates,
+        weighted_mask,
+        color="#225EA8",
+        linewidth=1.45,
+        label="Weighted mask",
+    )
+    axis.plot(updates, combined, color="#B23A48", linewidth=1.45, label="Combined")
+    axis.set_yscale("log")
+    axis.set_xlim(0, 100)
+    axis.set_xlabel("Update")
+    axis.set_ylabel("Gradient norm")
+    axis.legend(loc="best", frameon=False)
+    _style_axis(axis)
+    figure.savefig(path, dpi=400, bbox_inches="tight", facecolor="white")
+    plt.close(figure)
+
+
 def run(
     output_dir,
     tesr_path,
@@ -913,6 +1244,10 @@ def run(
     history_filename=None,
     checkpoint_filename=None,
     sanity_only=False,
+    mask_schedule=None,
+    prefix_history_path=None,
+    stitched_history_filename=None,
+    expected_mask_scale=None,
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
 
@@ -932,6 +1267,22 @@ def run(
         not isinstance(artifact_prefix, str) or not artifact_prefix
     ):
         raise ValueError("artifact_prefix must be a nonempty string or None")
+    schedule_enabled = mask_schedule is not None
+    if schedule_enabled:
+        if tuple(mask_schedule) != (50, 80, 0.5):
+            raise ValueError("the supported mask schedule is fixed at (50, 80, 0.5)")
+        if (
+            resume_from is None
+            or prefix_history_path is None
+            or stitched_history_filename is None
+        ):
+            raise ValueError(
+                "scheduled runs require resume, prefix, and stitched histories"
+            )
+        if n_updates != 100:
+            raise ValueError("the late-mask schedule terminates at update 100")
+    elif prefix_history_path is not None or stitched_history_filename is not None:
+        raise ValueError("prefix and stitched histories require a mask schedule")
     snapshot_updates = normalize_snapshot_updates(
         snapshot_updates, n_updates=n_updates
     )
@@ -958,14 +1309,21 @@ def run(
         loss_figure_path = figures / "vgg_spatial_induction_loss.png"
         morphology_figure_path = figures / "vgg_spatial_induction_morphology.png"
         snapshot_figure_path = figures / "vgg_spatial_induction_progression.png"
+        gradient_figure_path = figures / "vgg_spatial_induction_gradient.png"
     else:
         history_path = reports / f"{artifact_prefix}_{n_updates}step.csv"
         summary_path = reports / f"{artifact_prefix}_summary.json"
         loss_figure_path = figures / f"{artifact_prefix}_loss.png"
         morphology_figure_path = figures / f"{artifact_prefix}_morphology.png"
         snapshot_figure_path = figures / f"{artifact_prefix}_progression.png"
+        gradient_figure_path = figures / f"{artifact_prefix}_gradient.png"
     if history_filename is not None:
         history_path = reports / history_filename
+    stitched_history_path = (
+        None
+        if stitched_history_filename is None
+        else reports / stitched_history_filename
+    )
     if checkpoint_filename is None:
         checkpoint_filename = (
             "vgg_spatial_induction_latest.npz"
@@ -973,6 +1331,10 @@ def run(
             else f"{artifact_prefix}_latest.npz"
         )
     checkpoint_path = checkpoints / checkpoint_filename
+    prefix_rows = None
+    if schedule_enabled:
+        prefix_rows = _read_history(prefix_history_path)
+        validate_prefix_history(prefix_rows)
 
     problem = build_poc_problem(tesr_path)
     shape = tuple(int(value) for value in problem["shape_zyx"])
@@ -1062,6 +1424,35 @@ def run(
     )
     initial_melt = xz_melt_metrics(initial_maximum_xz, spacing_um)
     target_melt = xz_melt_metrics(target_maximum_xz, spacing_um)
+    mask_scale = None
+    target_mask = None
+    initial_mask_hat = None
+    target_mask_hat = None
+    if schedule_enabled:
+        z0, z1, x0, x1 = (int(value) for value in bounding_box)
+        initial_mask = melt_soft_mask(
+            jnp.asarray(initial_maximum_xz), tau_K=MELT_MASK_TAU_K
+        )[z0:z1, x0:x1]
+        target_mask = melt_soft_mask(
+            jnp.asarray(target_maximum_xz), tau_K=MELT_MASK_TAU_K
+        )[z0:z1, x0:x1]
+        mask_scale = float(jnp.mean((initial_mask - target_mask) ** 2))
+        if not np.isfinite(mask_scale) or mask_scale <= 0.0:
+            raise RuntimeError("Initial-to-Target mask MSE must be positive and finite")
+        initial_mask_hat = float(
+            normalized_mask_mse(initial_mask, target_mask, mask_scale)
+        )
+        target_mask_hat = float(
+            normalized_mask_mse(target_mask, target_mask, mask_scale)
+        )
+        if not np.isclose(initial_mask_hat, 1.0, rtol=1.0e-6, atol=1.0e-7):
+            raise RuntimeError("Initial mask normalization is not one")
+        if not np.isclose(target_mask_hat, 0.0, rtol=0.0, atol=1.0e-8):
+            raise RuntimeError("Target mask normalization is not zero")
+        if expected_mask_scale is not None and not np.isclose(
+            mask_scale, float(expected_mask_scale), rtol=1.0e-5, atol=1.0e-7
+        ):
+            raise RuntimeError("melt-mask normalizer differs from the fixed audit")
 
     fixed_roi_device = jax.lax.stop_gradient(
         jnp.asarray(fixed_roi, dtype=jnp.float32)
@@ -1075,6 +1466,13 @@ def run(
     boundary_scale_device = jax.lax.stop_gradient(
         jnp.asarray(normalizers[2], dtype=jnp.float32)
     )
+    if schedule_enabled:
+        target_mask_device = jax.lax.stop_gradient(
+            jnp.asarray(target_mask, dtype=jnp.float32)
+        )
+        mask_scale_device = jax.lax.stop_gradient(
+            jnp.asarray(mask_scale, dtype=jnp.float32)
+        )
     time_forward = make_hard_v2_backward_forward(
         problem,
         n_steps=n_steps,
@@ -1088,10 +1486,9 @@ def run(
     )
     thermal_monitor = make_center_xz_thermal_monitor(problem, n_steps)
 
-    def objective(q):
+    def image_objective(q):
         process = process_from_q(q)
         result = time_forward(process, parameters)
-        maximum_xz, melt_guard = thermal_monitor(process)
         rendered = roi_soft_boundary(
             _eta_xz(result["eta"], shape),
             fixed_roi_device,
@@ -1111,8 +1508,6 @@ def run(
             "content_loss": content_loss,
             "boundary_mse": boundary_mse,
             "image_loss": image_loss,
-            "melt_guard": melt_guard,
-            "maximum_temperature_xz": maximum_xz,
             "fired": result["state"].fired,
             "blocked": result["blocked"],
             "maximum_opportunities": result["maximum_opportunities"],
@@ -1120,6 +1515,40 @@ def run(
             "overflow_count": result["overflow_count"],
             "invalid_time_count": result["invalid_time_count"],
             "ordering_error_count": result["ordering_error_count"],
+        }
+        return image_loss, auxiliary
+
+    def thermal_values(q):
+        process = process_from_q(q)
+        maximum_xz, melt_guard = thermal_monitor(process)
+        z0, z1, x0, x1 = (int(value) for value in bounding_box)
+        current_mask = melt_soft_mask(maximum_xz, tau_K=MELT_MASK_TAU_K)[
+            z0:z1, x0:x1
+        ]
+        mask_hat = normalized_mask_mse(
+            current_mask, target_mask_device, mask_scale_device
+        )
+        return mask_hat, melt_guard, maximum_xz
+
+    def mask_objective(q):
+        mask_hat, melt_guard, maximum_xz = thermal_values(q)
+        return mask_hat, {
+            "melt_guard": melt_guard,
+            "maximum_temperature_xz": maximum_xz,
+        }
+
+    def guard_objective(q):
+        _, melt_guard, _ = thermal_values(q)
+        return melt_guard
+
+    def objective(q):
+        image_loss, auxiliary = image_objective(q)
+        process = process_from_q(q)
+        maximum_xz, melt_guard = thermal_monitor(process)
+        auxiliary = {
+            **auxiliary,
+            "melt_guard": melt_guard,
+            "maximum_temperature_xz": maximum_xz,
         }
         return image_loss + melt_guard, auxiliary
 
@@ -1165,13 +1594,107 @@ def run(
             raise RuntimeError("checkpoint segment history is not continuous")
         if start_update >= n_updates:
             raise RuntimeError("checkpoint is already at or beyond requested horizon")
+        if schedule_enabled:
+            prefix_scales = np.asarray(
+                [
+                    float(prefix_rows[-1]["S0"]),
+                    float(prefix_rows[-1]["C0"]),
+                    float(prefix_rows[-1]["B0"]),
+                ],
+                dtype=np.float64,
+            )
+            if not np.allclose(
+                prefix_scales, normalizers, rtol=1.0e-5, atol=1.0e-6
+            ):
+                raise RuntimeError("prefix beta10 normalizers changed")
+            if start_update == 50:
+                expected_q50 = np.asarray(
+                    (
+                        float(prefix_rows[-1]["qP"]),
+                        float(prefix_rows[-1]["qv"]),
+                    ),
+                    dtype=np.float32,
+                )
+                if not np.array_equal(np.asarray(restored["q"]), expected_q50):
+                    raise RuntimeError("checkpoint q does not match prefix update 50")
+                if history:
+                    raise RuntimeError(
+                        "bootstrap update-50 checkpoint history must be empty"
+                    )
+                best_image = seed_best_from_prefix(prefix_rows[:50], key="image_loss")
+                best_boundary = seed_best_from_prefix(
+                    prefix_rows[:50], key="normalized_boundary"
+                )
     start_q_host = np.asarray(jax.device_get(q_device), dtype=np.float32)
     compile_started = time.perf_counter()
-    gradient_compiled = jax.jit(
-        jax.value_and_grad(objective, has_aux=True)
-    ).lower(q_device).compile()
+    if schedule_enabled:
+        image_gradient_compiled = jax.jit(
+            jax.value_and_grad(image_objective, has_aux=True)
+        ).lower(q_device).compile()
+        mask_gradient_compiled = jax.jit(
+            jax.value_and_grad(mask_objective, has_aux=True)
+        ).lower(q_device).compile()
+        guard_gradient_compiled = jax.jit(jax.value_and_grad(guard_objective)).lower(
+            q_device
+        ).compile()
+        mask_forward_compiled = jax.jit(
+            lambda q: mask_objective(q)[0]
+        ).lower(q_device).compile()
+    else:
+        gradient_compiled = jax.jit(
+            jax.value_and_grad(objective, has_aux=True)
+        ).lower(q_device).compile()
     gradient_compile_seconds = time.perf_counter() - compile_started
-    pending_value, pending_elapsed = _run_compiled(gradient_compiled, q_device)
+
+    def run_scheduled_gradients(q, update):
+        image_result, image_elapsed = _run_compiled(image_gradient_compiled, q)
+        mask_result, mask_elapsed = _run_compiled(mask_gradient_compiled, q)
+        guard_result, guard_elapsed = _run_compiled(guard_gradient_compiled, q)
+        (image_value, image_gradient) = image_result
+        image_loss, image_auxiliary = image_value
+        (mask_value, mask_gradient) = mask_result
+        mask_hat, mask_auxiliary = mask_value
+        guard_value, guard_gradient = guard_result
+        if not np.isclose(
+            float(mask_auxiliary["melt_guard"]),
+            float(guard_value),
+            rtol=1.0e-6,
+            atol=1.0e-8,
+        ):
+            raise RuntimeError("thermal mask and guard primals disagree")
+        lambda_mask = linear_hold_mask_weight(update, *mask_schedule)
+        optimizer_gradient = compose_scheduled_gradient(
+            image_gradient, mask_gradient, guard_gradient, lambda_mask
+        )
+        L_opt = image_loss + lambda_mask * mask_hat + guard_value
+        auxiliary = {
+            **image_auxiliary,
+            **mask_auxiliary,
+            "image_loss": image_loss,
+            "mask_hat": mask_hat,
+            "lambda_mask": jnp.asarray(
+                lambda_mask, dtype=jnp.asarray(image_loss).dtype
+            ),
+            "weighted_mask_loss": lambda_mask * mask_hat,
+            "L_opt": L_opt,
+            "image_gradient": image_gradient,
+            "mask_gradient": mask_gradient,
+            "guard_gradient": guard_gradient,
+            "image_gradient_runtime_seconds": image_elapsed,
+            "mask_gradient_runtime_seconds": mask_elapsed,
+            "guard_gradient_runtime_seconds": guard_elapsed,
+        }
+        return (
+            (L_opt, auxiliary),
+            optimizer_gradient,
+        ), image_elapsed + mask_elapsed + guard_elapsed
+
+    if schedule_enabled:
+        pending_value, pending_elapsed = run_scheduled_gradients(
+            q_device, start_update
+        )
+    else:
+        pending_value, pending_elapsed = _run_compiled(gradient_compiled, q_device)
     (_, start_auxiliary), start_gradient = pending_value
     start_gradient_host = np.asarray(start_gradient, dtype=np.float64)
     start_image = float(start_auxiliary["image_loss"])
@@ -1245,6 +1768,67 @@ def run(
         "expected_normalizers": normalizers_match_expected,
         "expected_q0_gradient": start_gradient_matches_expected,
     }
+    if schedule_enabled:
+        expected_composed = np.asarray(
+            compose_scheduled_gradient(
+                start_auxiliary["image_gradient"],
+                start_auxiliary["mask_gradient"],
+                start_auxiliary["guard_gradient"],
+                start_auxiliary["lambda_mask"],
+            ),
+            dtype=np.float64,
+        )
+        gate_checks.update(
+            {
+                "mask_initial_one": bool(
+                    np.isclose(initial_mask_hat, 1.0, rtol=1.0e-6, atol=1.0e-7)
+                ),
+                "mask_target_zero": bool(abs(target_mask_hat) <= 1.0e-8),
+                "mask_scale_expected": bool(
+                    expected_mask_scale is None
+                    or np.isclose(
+                        mask_scale,
+                        float(expected_mask_scale),
+                        rtol=1.0e-5,
+                        atol=1.0e-7,
+                    )
+                ),
+                "scheduled_gradient_closure": bool(
+                    np.allclose(
+                        start_gradient_host,
+                        expected_composed,
+                        rtol=1.0e-6,
+                        atol=1.0e-9,
+                    )
+                ),
+            }
+        )
+        if start_update == 50:
+            gate_checks.update(
+                {
+                    "lambda50_zero": bool(
+                        float(start_auxiliary["lambda_mask"]) == 0.0
+                    ),
+                    "u50_image_loss": bool(
+                        np.isclose(
+                            start_image,
+                            float(prefix_rows[-1]["image_loss"]),
+                            rtol=1.0e-5,
+                            atol=1.0e-6,
+                        )
+                    ),
+                    "u50_optimizer_equals_image_gradient": bool(
+                        np.allclose(
+                            start_gradient_host,
+                            np.asarray(
+                                start_auxiliary["image_gradient"], dtype=np.float64
+                            ),
+                            rtol=1.0e-6,
+                            atol=1.0e-9,
+                        )
+                    ),
+                }
+            )
     if start_update == 0:
         gate_checks["q0_primal_parity"] = gate_checks["start_primal_parity"]
         gate_checks["q0_gradient"] = gate_checks["start_gradient"]
@@ -1266,6 +1850,25 @@ def run(
         "roi_bounding_box_z0_z1_x0_x1": bounding_box,
         "vgg": vgg_bridge.metadata(),
     }
+    if schedule_enabled:
+        gate_report["mask"] = {
+            "tau_K": MELT_MASK_TAU_K,
+            "M0": mask_scale,
+            "initial_mask_hat": initial_mask_hat,
+            "target_mask_hat": target_mask_hat,
+            "start_mask_hat": float(start_auxiliary["mask_hat"]),
+            "start_lambda_mask": float(start_auxiliary["lambda_mask"]),
+            "start_image_gradient_norm": float(
+                np.linalg.norm(np.asarray(start_auxiliary["image_gradient"]))
+            ),
+            "start_mask_gradient_norm": float(
+                np.linalg.norm(np.asarray(start_auxiliary["mask_gradient"]))
+            ),
+            "start_weighted_mask_gradient_norm": float(
+                float(start_auxiliary["lambda_mask"])
+                * np.linalg.norm(np.asarray(start_auxiliary["mask_gradient"]))
+            ),
+        }
     if start_update == 0:
         gate_report.update(
             {
@@ -1294,14 +1897,42 @@ def run(
             "checkpoint_loaded_without_mutation": True,
             "outputs": {"summary": summary_path},
         }
+        if schedule_enabled:
+            summary["mask"] = gate_report["mask"]
         _write_json(summary_path, summary)
         print(json.dumps({"event": "sanity_complete", **_jsonable(summary)}), flush=True)
         return summary
 
+    best_opt = None
+    best_mask = None
+    if schedule_enabled:
+        for row in history:
+            restored_record = {
+                "q": np.asarray((row["qP"], row["qv"]), dtype=np.float64),
+                "process": np.asarray(
+                    (row["power_W"], row["velocity_mm_per_s"]),
+                    dtype=np.float64,
+                ),
+                "software_valid": True,
+                "melt_guard": float(row["melt_guard"]),
+                "L_opt": float(row["L_opt"]),
+                "image_loss": float(row["image_loss"]),
+                "mask_hat": float(row["mask_hat"]),
+                "lambda_mask": float(row["lambda_mask"]),
+                "normalized_boundary": float(row["normalized_boundary"]),
+            }
+            best_opt, _ = update_scalar_best(
+                best_opt, restored_record, int(row["update"]), key="L_opt"
+            )
+            best_mask, _ = update_scalar_best(
+                best_mask, restored_record, int(row["update"]), key="mask_hat"
+            )
     segment_wall_started = time.perf_counter()
     for update in range(start_update, n_updates):
         if update == start_update:
             value, elapsed = pending_value, pending_elapsed
+        elif schedule_enabled:
+            value, elapsed = run_scheduled_gradients(q_device, update)
         else:
             value, elapsed = _run_compiled(gradient_compiled, q_device)
         record = _record_from_gradient(
@@ -1317,6 +1948,13 @@ def run(
         best_boundary, boundary_refreshed = update_best(
             best_boundary, record, update, key="normalized_boundary"
         )
+        if schedule_enabled:
+            best_opt, _ = update_scalar_best(
+                best_opt, record, update, key="L_opt"
+            )
+            best_mask, _ = update_scalar_best(
+                best_mask, record, update, key="mask_hat"
+            )
         if best_image is None or best_boundary is None:
             raise RuntimeError("segment start did not establish guard-zero best records")
         if image_refreshed:
@@ -1333,8 +1971,9 @@ def run(
             if previous_q is None
             else current_q - previous_q
         )
+        row_builder = scheduled_history_row if schedule_enabled else history_row
         history.append(
-            history_row(
+            row_builder(
                 update,
                 record,
                 best_image,
@@ -1346,7 +1985,11 @@ def run(
             )
         )
         previous_q = current_q
-        _write_history(history_path, history)
+        _write_history(
+            history_path,
+            history,
+            fieldnames=SCHEDULE_CSV_FIELDS if schedule_enabled else CSV_FIELDS,
+        )
         _write_json(
             summary_path,
             _partial_summary(
@@ -1361,7 +2004,9 @@ def run(
         if not record["software_valid"]:
             raise RuntimeError("spatial VGG induction encountered an invalid state")
         updates, optimizer_state = optimizer.update(
-            jnp.asarray(value[1], dtype=q_device.dtype), optimizer_state, q_device
+            jnp.asarray(record["gradient"], dtype=q_device.dtype),
+            optimizer_state,
+            q_device,
         )
         q_device = optax.apply_updates(q_device, updates)
         save_adam_checkpoint(
@@ -1401,12 +2046,41 @@ def run(
         boundary_mask=boundary_mask,
         boundary_beta=boundary_beta,
     )
+    if schedule_enabled:
+        final_mask_device, _ = _run_compiled(mask_forward_compiled, q_device)
+        final_mask_hat = float(final_mask_device)
+        final_lambda = linear_hold_mask_weight(n_updates, *mask_schedule)
+        final_record.update(
+            {
+                "lambda_mask": final_lambda,
+                "mask_hat": final_mask_hat,
+                "weighted_mask_loss": final_lambda * final_mask_hat,
+                "L_opt": float(
+                    final_record["image_loss"]
+                    + final_lambda * final_mask_hat
+                    + final_record["melt_guard"]
+                ),
+                "total_loss": float(
+                    final_record["image_loss"]
+                    + final_lambda * final_mask_hat
+                    + final_record["melt_guard"]
+                ),
+                "image_gradient": None,
+                "mask_gradient": None,
+                "guard_gradient": None,
+            }
+        )
     best_image, image_refreshed = update_best(
         best_image, final_record, n_updates, key="image_loss"
     )
     best_boundary, boundary_refreshed = update_best(
         best_boundary, final_record, n_updates, key="normalized_boundary"
     )
+    if schedule_enabled:
+        best_opt, _ = update_scalar_best(best_opt, final_record, n_updates, key="L_opt")
+        best_mask, _ = update_scalar_best(
+            best_mask, final_record, n_updates, key="mask_hat"
+        )
     if image_refreshed:
         image_refreshes.append(
             {"update": n_updates, "image_loss": final_record["image_loss"]}
@@ -1419,8 +2093,9 @@ def run(
             }
         )
     final_q = np.asarray(final_record["q"], dtype=np.float64)
+    row_builder = scheduled_history_row if schedule_enabled else history_row
     history.append(
-        history_row(
+        row_builder(
             n_updates,
             final_record,
             best_image,
@@ -1434,7 +2109,11 @@ def run(
     validate_complete_history(
         history, n_updates=n_updates, segment_start=segment_start
     )
-    _write_history(history_path, history)
+    _write_history(
+        history_path,
+        history,
+        fieldnames=SCHEDULE_CSV_FIELDS if schedule_enabled else CSV_FIELDS,
+    )
 
     best_q = jnp.asarray(best_image["q"], dtype=jnp.float32)
     if best_image["update"] == 0:
@@ -1470,16 +2149,84 @@ def run(
     ):
         raise RuntimeError("best hard morphology does not reproduce best image loss")
 
-    _save_loss_figure(
-        loss_figure_path,
-        history,
-        n_updates=n_updates,
-        segment_start=segment_start,
-    )
+    stitched_history = None
+    prefix_mask_forward_seconds = 0.0
+    if schedule_enabled:
+        prefix_mask_hats = []
+        for prefix_row in prefix_rows[:50]:
+            prefix_q = jnp.asarray(
+                (float(prefix_row["qP"]), float(prefix_row["qv"])),
+                dtype=jnp.float32,
+            )
+            prefix_mask_device, elapsed = _run_compiled(
+                mask_forward_compiled, prefix_q
+            )
+            prefix_mask_hats.append(float(prefix_mask_device))
+            prefix_mask_forward_seconds += elapsed
+        stitched_history = stitch_schedule_history(
+            prefix_rows, prefix_mask_hats, history
+        )
+        _write_history(
+            stitched_history_path,
+            stitched_history,
+            fieldnames=SCHEDULE_CSV_FIELDS,
+        )
+        best_opt = None
+        best_mask = None
+        for row in stitched_history:
+            diagnostic_record = {
+                "q": np.asarray((row["qP"], row["qv"]), dtype=np.float64),
+                "process": np.asarray(
+                    (row["power_W"], row["velocity_mm_per_s"]),
+                    dtype=np.float64,
+                ),
+                "software_valid": True,
+                "melt_guard": float(row["melt_guard"]),
+                "L_opt": float(row["L_opt"]),
+                "image_loss": float(row["image_loss"]),
+                "mask_hat": float(row["mask_hat"]),
+                "lambda_mask": float(row["lambda_mask"]),
+                "normalized_boundary": float(row["normalized_boundary"]),
+            }
+            best_opt, _ = update_scalar_best(
+                best_opt,
+                diagnostic_record,
+                int(row["update"]),
+                key="L_opt",
+            )
+            best_mask, _ = update_scalar_best(
+                best_mask,
+                diagnostic_record,
+                int(row["update"]),
+                key="mask_hat",
+            )
+        _save_schedule_loss_figure(loss_figure_path, stitched_history)
+        _save_schedule_gradient_figure(
+            gradient_figure_path, stitched_history
+        )
+    else:
+        _save_loss_figure(
+            loss_figure_path,
+            history,
+            n_updates=n_updates,
+            segment_start=segment_start,
+        )
     colors = build_orientation_bank(
         int(problem["config"].num_orientations), seed=1
     ).ipf_z_colors
-    if segment_start == 0:
+    if schedule_enabled:
+        morphology_panels = (
+            ("Initial", INITIAL_PROCESS, initial),
+            (
+                f"Update {segment_start}",
+                tuple(np.asarray(process_from_q(start_q_host), dtype=np.float64)),
+                start_hard_result,
+            ),
+            ("Best", tuple(best_image["process"]), best_result),
+            (f"Update {n_updates}", tuple(final_record["process"]), final_result),
+            ("Target", TARGET_PROCESS, target),
+        )
+    elif segment_start == 0:
         morphology_panels = (
             ("Initial", INITIAL_PROCESS, initial),
             ("Best", tuple(best_image["process"]), best_result),
@@ -1566,6 +2313,28 @@ def run(
             colors,
             dpi=400,
         )
+    scientific_best_stage = None
+    if schedule_enabled:
+        best_history_row = next(
+            row
+            for row in stitched_history
+            if int(row["update"]) == int(best_image["update"])
+        )
+        best_update = int(best_image["update"])
+        scientific_best_stage = (
+            "morphology_only"
+            if best_update <= 50
+            else "linear_ramp"
+            if best_update < 80
+            else "fixed_0.5"
+        )
+        best_image = {
+            **best_image,
+            "lambda_mask": float(best_history_row["lambda_mask"]),
+            "mask_hat": float(best_history_row["mask_hat"]),
+            "L_opt": float(best_history_row["L_opt"]),
+            "schedule_stage": scientific_best_stage,
+        }
     initial_loss = float(history[0]["image_loss"])
     best_loss = float(best_image["image_loss"])
     summary = {
@@ -1682,6 +2451,55 @@ def run(
             "checkpoint": checkpoint_path,
         },
     }
+    if schedule_enabled:
+        summary["configuration"]["mask"] = {
+            "loss": "MSE(current,target)/MSE(initial,target)",
+            "tau_K": MELT_MASK_TAU_K,
+            "M0": mask_scale,
+            "schedule": {
+                "start_update": int(mask_schedule[0]),
+                "full_update": int(mask_schedule[1]),
+                "maximum": float(mask_schedule[2]),
+            },
+            "guard_separate": True,
+        }
+        summary["initial"] = stitched_history[0]
+        summary["segment_initial"] = history[0]
+        summary["segment_initial_to_best_image_improvement_fraction"] = (
+            float(history[0]["image_loss"]) - float(best_image["image_loss"])
+        ) / float(history[0]["image_loss"])
+        summary["initial_to_best_image_improvement_fraction"] = (
+            float(stitched_history[0]["image_loss"])
+            - float(best_image["image_loss"])
+        ) / float(stitched_history[0]["image_loss"])
+        summary["best_image"] = best_image
+        summary["best_L_opt"] = best_opt
+        summary["best_mask_hat"] = best_mask
+        summary["scientific_best_schedule_stage"] = scientific_best_stage
+        summary["quantitative_image_gate"] = {
+            "morphology_only_best": 1.102672,
+            "finite_radius_candidate": 0.994969,
+            "beta100_reference": 0.735580,
+            "breaks_morphology_only_platform": bool(
+                float(best_image["image_loss"]) < 1.102672
+            ),
+            "beats_finite_radius_candidate": bool(
+                float(best_image["image_loss"]) < 0.994969
+            ),
+        }
+        summary["history_row_count"] = len(stitched_history)
+        summary["segment_history_row_count"] = len(history)
+        summary["timing"]["prefix_mask_forward_seconds"] = (
+            prefix_mask_forward_seconds
+        )
+        summary["outputs"].update(
+            {
+                "segment_history": history_path,
+                "stitched_history": stitched_history_path,
+                "gradient_figure": gradient_figure_path,
+                "snapshot_figure": None,
+            }
+        )
     _write_json(summary_path, summary)
     print(json.dumps({"event": "complete", **_jsonable(summary)}), flush=True)
     return summary
