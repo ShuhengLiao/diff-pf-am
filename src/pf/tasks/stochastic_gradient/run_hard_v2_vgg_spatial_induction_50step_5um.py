@@ -88,6 +88,7 @@ CHECKPOINT_SCHEMA_VERSION = 1
 MELT_MASK_TAU_K = 2.0
 DEFAULT_MORPHOLOGY_WEIGHTS = (0.5, 0.5, 1.0)
 VGG_ONLY_MORPHOLOGY_WEIGHTS = (1.0, 1.0, 0.0)
+CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS = (0.5, 1.5, 0.0)
 
 CSV_FIELDS = (
     "update",
@@ -146,14 +147,16 @@ SCHEDULE_CSV_FIELDS = CSV_FIELDS + (
 
 
 def validate_morphology_weights(weights):
-    """Return one of the two frozen morphology objectives."""
+    """Return one of the frozen morphology objectives."""
     values = tuple(float(value) for value in weights)
     if values not in (
         DEFAULT_MORPHOLOGY_WEIGHTS,
         VGG_ONLY_MORPHOLOGY_WEIGHTS,
+        CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS,
     ):
         raise ValueError(
-            "morphology weights must be (0.5, 0.5, 1.0) or (1.0, 1.0, 0.0)"
+            "morphology weights must be (0.5, 0.5, 1.0), "
+            "(1.0, 1.0, 0.0), or (0.5, 1.5, 0.0)"
         )
     return values
 
@@ -162,7 +165,9 @@ def morphology_formula(weights):
     values = validate_morphology_weights(weights)
     if values == DEFAULT_MORPHOLOGY_WEIGHTS:
         return "0.5*style/S0 + 0.5*content/C0 + boundary/B0"
-    return "style/S0 + content/C0"
+    if values == VGG_ONLY_MORPHOLOGY_WEIGHTS:
+        return "style/S0 + content/C0"
+    return "0.5*style/S0 + 1.5*content/C0"
 
 
 def compose_morphology_loss(weighted_vgg, boundary_mse, boundary_scale, weight):
@@ -246,15 +251,29 @@ def validate_schedule_configuration(
         if prefix_history_path is not None or stitched_history_filename is not None:
             raise ValueError("prefix and stitched histories require a mask schedule")
         return False
-    if tuple(mask_schedule) != (50, 80, 0.5):
-        raise ValueError("the supported mask schedule is fixed at (50, 80, 0.5)")
+    schedule = tuple(mask_schedule)
+    supported_horizons = {
+        (50, 80, 0.5): 100,
+        (25, 40, 0.5): 50,
+    }
+    if schedule not in supported_horizons:
+        raise ValueError(
+            "the supported mask schedules are fixed at (50, 80, 0.5) "
+            "and (25, 40, 0.5)"
+        )
     prefix_schedule = prefix_history_path is not None
     if prefix_schedule != (stitched_history_filename is not None):
         raise ValueError("prefix and stitched histories must be provided together")
     if prefix_schedule and resume_from is None:
         raise ValueError("a prefixed schedule requires an update-50 checkpoint")
-    if n_updates != 100:
-        raise ValueError("the late-mask schedule terminates at update 100")
+    if n_updates != supported_horizons[schedule]:
+        raise ValueError(
+            f"mask schedule {schedule} requires {supported_horizons[schedule]} updates"
+        )
+    if schedule == (25, 40, 0.5) and (
+        resume_from is not None or prefix_schedule
+    ):
+        raise ValueError("the content-heavy late-mask schedule must start fresh")
     return prefix_schedule
 
 
@@ -499,6 +518,7 @@ def scheduled_history_row(
     normalizers=(1.0, 1.0, 1.0),
     morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
 ):
+    weights = validate_morphology_weights(morphology_weights)
     row = history_row(
         update,
         record,
@@ -521,13 +541,13 @@ def scheduled_history_row(
                 else float(np.linalg.norm(record["image_gradient"]))
             ),
             "vgg_loss": float(
-                record["normalized_style"] + record["normalized_content"]
+                weights[0] * record["normalized_style"]
+                + weights[1] * record["normalized_content"]
             ),
             "vgg_gradient_norm": (
                 ""
                 if record["image_gradient"] is None
-                or validate_morphology_weights(morphology_weights)
-                != VGG_ONLY_MORPHOLOGY_WEIGHTS
+                or weights[2] != 0.0
                 else float(np.linalg.norm(record["image_gradient"]))
             ),
             "mask_gradient_norm": (
@@ -1463,11 +1483,8 @@ def run(
     morphology_weights = validate_morphology_weights(morphology_weights)
     if morphology_label not in ("Image", "VGG"):
         raise ValueError("morphology_label must be Image or VGG")
-    if (
-        morphology_label == "VGG"
-        and morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
-    ):
-        raise ValueError("the VGG label requires the VGG-only morphology weights")
+    if morphology_label == "VGG" and morphology_weights[2] != 0.0:
+        raise ValueError("the VGG label requires a boundary-zero morphology objective")
     mask_policy_kind = validate_mask_configuration(
         mask_schedule=mask_schedule,
         fixed_mask_weight=fixed_mask_weight,
@@ -2061,11 +2078,7 @@ def run(
                 ),
                 "boundary_objective_coefficient": bool(
                     morphology_weights[2]
-                    == (
-                        0.0
-                        if morphology_weights == VGG_ONLY_MORPHOLOGY_WEIGHTS
-                        else 1.0
-                    )
+                    == (0.0 if morphology_label == "VGG" else 1.0)
                 ),
             }
         )
@@ -2121,11 +2134,11 @@ def run(
                         )
                     ),
                     "vgg_only_boundary_monitor": bool(
-                        morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
+                        morphology_label != "VGG"
                         or morphology_weights[2] == 0.0
                     ),
                     "direct_boundary_gradient_zero": bool(
-                        morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
+                        morphology_label != "VGG"
                         or float(
                             jax.grad(
                                 lambda boundary: compose_morphology_loss(
@@ -2718,12 +2731,13 @@ def run(
         if mask_policy_kind == "fixed":
             scientific_best_stage = f"fixed_{float(fixed_mask_weight):g}"
         else:
+            schedule_start, schedule_full, schedule_maximum = mask_schedule
             scientific_best_stage = (
                 "morphology_only"
-                if best_update <= 50
+                if best_update <= schedule_start
                 else "linear_ramp"
-                if best_update < 80
-                else "fixed_0.5"
+                if best_update < schedule_full
+                else f"fixed_{float(schedule_maximum):g}"
             )
         best_image = {
             **best_image,
@@ -2971,9 +2985,15 @@ def run(
         analysis_by_update = {
             int(row["update"]): row for row in analysis_history
         }
+        milestone_updates = [0, 20]
+        if mask_schedule is not None:
+            milestone_updates.extend(
+                (int(mask_schedule[0]), int(mask_schedule[1]))
+            )
+        milestone_updates.append(int(n_updates))
         summary["milestones"] = {
             str(update): analysis_by_update[update]
-            for update in (0, 20, 50, 80, 100)
+            for update in dict.fromkeys(milestone_updates)
             if update in analysis_by_update
         }
         summary["milestones"]["scientific_best"] = best_image
