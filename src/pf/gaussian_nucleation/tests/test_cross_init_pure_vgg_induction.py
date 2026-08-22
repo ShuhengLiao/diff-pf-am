@@ -16,6 +16,9 @@ from src.pf.tasks.stochastic_gradient import (
 from src.pf.tasks.stochastic_gradient import (
     run_hard_v2_vgg_spatial_induction_50step_5um as generic,
 )
+from src.pf.tasks.stochastic_gradient import (
+    render_cross_init_morphology_forward_states as retained_renderer,
+)
 from src.pf.ss316l_design.roi_vgg_design import _orientation_probabilities
 
 
@@ -330,7 +333,48 @@ def test_cross_init_morphology_is_phase_neutral_outside_melted_roi():
     expected_boundary = generic._boundary_rgba(
         generic.hard_orientation_boundary(
             np.asarray(((0, 0, 1, 0),)),
-            np.asarray(((False, True, True, False),)),
+            np.asarray(((False, True, True, True),)),
         )
     )
     assert np.array_equal(fields["boundary_rgba"], expected_boundary)
+
+
+def test_cross_init_forward_states_preserve_full_arrays(tmp_path):
+    shape = (2, 1, 3)
+    eta = np.arange(12, dtype=np.float32).reshape(6, 2)
+    maximum_temperature = np.arange(6, dtype=np.float64)
+    result = {
+        "eta": eta,
+        "maximum_temperature": maximum_temperature,
+    }
+    panels = (
+        ("Initial A", (190.0, 700.0), result),
+        ("Best u17", (350.0, 382.0), result),
+        ("Target B", (310.0, 300.0), result),
+    )
+    problem = {
+        "shape_zyx": shape,
+        "xz_index": 0,
+        "config": SimpleNamespace(
+            spacing=(0.005, 0.005, 0.005),
+            nucleation=SimpleNamespace(liquidus_temperature=1700.0),
+        ),
+    }
+    path = tmp_path / "forward_states.npz"
+    generic._save_cross_init_forward_states(
+        path, problem, panels, np.ones((2, 3), dtype=np.float32)
+    )
+
+    with np.load(path, allow_pickle=False) as archive:
+        assert archive["eta"].shape == (3, 6, 2)
+        assert archive["eta"].dtype == eta.dtype
+        assert archive["maximum_temperature"].shape == (3, 6)
+        assert archive["maximum_temperature"].dtype == maximum_temperature.dtype
+        assert archive["labels"].tolist() == [
+            "Initial A", "Best u17", "Target B"
+        ]
+        assert archive["shape_zyx"].tolist() == list(shape)
+
+    figure_path = tmp_path / "retained_forward_states.png"
+    retained_renderer.render(path, figure_path)
+    assert figure_path.stat().st_size > 0

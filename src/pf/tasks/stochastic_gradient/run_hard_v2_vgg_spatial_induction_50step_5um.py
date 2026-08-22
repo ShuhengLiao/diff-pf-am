@@ -1555,7 +1555,7 @@ def _save_cross_init_morphology_figure(
 
 
 def _cross_init_morphology_fields(problem, result, colors):
-    """Color the melted ROI by argmax and keep its exterior phase-neutral."""
+    """Color the melted ROI and keep its exterior fully phase-neutral."""
     shape = tuple(int(value) for value in problem["shape_zyx"])
     eta = np.asarray(result["eta"])
     eta_grid = eta.reshape((*shape, eta.shape[-1]))
@@ -1573,12 +1573,60 @@ def _cross_init_morphology_fields(problem, result, colors):
     orientation_rgb[melted_xz] = np.asarray(colors, dtype=np.float32)[
         dominant_xz[melted_xz]
     ]
-    boundary = hard_orientation_boundary(dominant_xz, solid_xz)
+    boundary_eligible_xz = (~melted_xz) | solid_xz
+    boundary = hard_orientation_boundary(dominant_xz, boundary_eligible_xz)
     return {
         "orientation_rgb": orientation_rgb,
         "boundary_rgba": _boundary_rgba(boundary),
         "melted_xz": melted_xz,
     }
+
+
+def _save_cross_init_forward_states(path, problem, panels, colors):
+    """Persist complete morphology-bearing hard-forward arrays for replotting."""
+    labels = tuple(str(panel[0]) for panel in panels)
+    if (
+        len(labels) != 3
+        or labels[0] != "Initial A"
+        or not labels[1].startswith("Best")
+        or labels[2] != "Target B"
+    ):
+        raise ValueError(
+            "cross-init forward states must be Initial A, Best, Target B"
+        )
+    eta = np.stack(
+        tuple(np.asarray(panel[2]["eta"]) for panel in panels), axis=0
+    )
+    maximum_temperature = np.stack(
+        tuple(
+            np.asarray(panel[2]["maximum_temperature"]) for panel in panels
+        ),
+        axis=0,
+    )
+    processes = np.asarray(
+        tuple(panel[1] for panel in panels), dtype=np.float64
+    )
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("wb") as stream:
+        np.savez_compressed(
+            stream,
+            schema_version=np.asarray(1, dtype=np.int32),
+            labels=np.asarray(labels),
+            processes=processes,
+            eta=eta,
+            maximum_temperature=maximum_temperature,
+            shape_zyx=np.asarray(problem["shape_zyx"], dtype=np.int32),
+            spacing_mm=np.asarray(problem["config"].spacing, dtype=np.float64),
+            xz_index=np.asarray(int(problem["xz_index"]), dtype=np.int32),
+            liquidus_temperature=np.asarray(
+                float(problem["config"].nucleation.liquidus_temperature),
+                dtype=np.float64,
+            ),
+            colors=np.asarray(colors),
+        )
+    os.replace(temporary, path)
 
 
 def _save_schedule_gradient_figure(path, rows, *, morphology_label="Image"):
@@ -3087,9 +3135,21 @@ def run(
             (f"Update {n_updates}", tuple(final_record["process"]), final_result),
             ("Target", TARGET_PROCESS, target),
         )
+    forward_states_path = None
     if cross_init_outputs:
         _save_cross_init_morphology_figure(
             morphology_figure_path,
+            problem,
+            morphology_panels,
+            colors,
+        )
+        forward_states_path = (
+            output
+            / "numpy"
+            / f"{artifact_prefix or 'cross_init_pure_vgg'}_forward_states.npz"
+        )
+        _save_cross_init_forward_states(
+            forward_states_path,
             problem,
             morphology_panels,
             colors,
@@ -3415,6 +3475,7 @@ def run(
                 "monitor_figure": boundary_monitor_figure_path,
                 "snapshot_figure": None,
                 "gradient_figure": None,
+                "forward_states": forward_states_path,
             }
         )
     if mask_enabled:
