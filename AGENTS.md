@@ -66,6 +66,20 @@ safe: the padded ROI reaches 500 µm, so 520 µm is the smallest validated defau
   `scan body function carry input and carry output must have equal types` 属于状态数据契约失败，
   不是 OOM、NaN 或 GPU 故障；应先定位发生变化的具体字段，不得用宽泛的强制类型转换绕过。
 
+### Stage V2 5 µm TESR launch contract
+
+All Stage V2 5 µm stochastic-gradient runners that call
+`build_poc_problem(tesr_path)` have two distinct TESR inputs. Do not interchange them:
+
+- Run from the deployed `code/` repository root. The internal 2 µm reference is the
+  repo-relative `data/neper/ex2_full/raster.tesr` with grid `300 × 100 × 50`; it is
+  used to construct the full grain/orientation reference and is not the CLI input.
+- Pass `data/neper/ex2_full_5um/raster.tesr` to `--tesr`. Its required grid is
+  `120 × 40 × 20`.
+- Before launching JAX or a GPU job, record the code-root working directory, absolute
+  CLI TESR path, and parsed TESR grid in the log. A `300 × 100 × 50` CLI grid means
+  the internal 2 µm reference was passed by mistake.
+
 ## GPU memory settings
 
 For the full AM-Bench VGG soft-boundary calibration (`100^3` cells, `30` orientations,

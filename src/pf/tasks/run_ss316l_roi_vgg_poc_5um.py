@@ -48,6 +48,8 @@ DOMAIN_UM = (520, 200, 100)
 SPACING_UM = 5.0
 FULL_NEPER_SHAPE_ZYX = (20, 40, 120)
 SHAPE_ZYX = (20, 40, 104)
+POC_REFERENCE_2UM_TESR = Path("data/neper/ex2_full/raster.tesr")
+CANONICAL_5UM_TESR = Path("data/neper/ex2_full_5um/raster.tesr")
 INITIAL_POWER_W = 190.0
 INITIAL_VELOCITY_MM_PER_S = 400.0
 TARGET_POWER_W = 250.0
@@ -116,7 +118,10 @@ def _direct_neper_fields(tesr_path):
     expected_xyz = tuple(reversed(FULL_NEPER_SHAPE_ZYX))
     if tuple(grid_xyz) != expected_xyz:
         raise RuntimeError(
-            f"5 um Neper raster has grid {grid_xyz}, expected {expected_xyz}"
+            f"5 um --tesr {Path(tesr_path)} has grid {grid_xyz}, expected "
+            f"{expected_xyz}. Use {CANONICAL_5UM_TESR}; "
+            f"{POC_REFERENCE_2UM_TESR} is the separate 2 um reference and "
+            "must not be passed as --tesr."
         )
     full_grains = grain_ids.reshape(FULL_NEPER_SHAPE_ZYX)
     grains = full_grains[:, :, : SHAPE_ZYX[2]]
@@ -129,6 +134,23 @@ def _direct_neper_fields(tesr_path):
         grains.reshape(-1).astype(np.int32),
         orientations.reshape(-1).astype(np.int32),
     )
+
+
+def _validate_poc_launch_contract(tesr_path):
+    """Fail before JAX setup when the 5 um POC is launched from wrong inputs."""
+    if not POC_REFERENCE_2UM_TESR.is_file():
+        raise FileNotFoundError(
+            "5 um POC must run from the deployed code repository root; "
+            f"missing internal reference {POC_REFERENCE_2UM_TESR} from "
+            f"working directory {Path.cwd()}."
+        )
+    requested = Path(tesr_path).expanduser()
+    if not requested.is_file():
+        raise FileNotFoundError(
+            f"5 um --tesr does not exist: {requested}. "
+            f"Use {CANONICAL_5UM_TESR}."
+        )
+    return requested.resolve()
 
 
 def _map_gaussian_bank(fine, coarse_config, coarse_orientations):
@@ -198,6 +220,8 @@ def _cell_centers():
 
 def build_poc_problem(tesr_path):
     """Construct the 520 x 200 x 100 um problem on a direct 5 um raster."""
+    tesr_path = _validate_poc_launch_contract(tesr_path)
+    grains, orientations = _direct_neper_fields(tesr_path)
     fine = build_x_problem(520)
     fine_shape = tuple(int(value) for value in fine["shape_zyx"])
     if fine_shape != (50, 100, 260):
@@ -210,7 +234,6 @@ def build_poc_problem(tesr_path):
         grid_shape=SHAPE_ZYX,
         spacing=spacing_mm,
     )
-    grains, orientations = _direct_neper_fields(tesr_path)
     problem["grain_ids"] = grains
     problem["initial_orientation_indices"] = orientations
     problem["initial_eta"] = initialization(orientations, NUM_ORIENTATIONS)
