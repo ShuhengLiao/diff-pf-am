@@ -1,5 +1,72 @@
 # Repository Guidelines
 
+## Canonical Hard-Morphology Boundary Figure Loop
+
+Unless the user explicitly requests a different diagnostic, use the following fixed pipeline for
+SS316L hard-morphology image plates. This is the canonical display contract; do not silently replace
+it with a physical `solid-solid` boundary mask.
+
+### 1. Retain forward states before plotting
+
+- A completed hard-forward workflow must persist the morphology-bearing forward fields before or
+  together with the final figure. At minimum retain full-domain `eta` and `maximum_temperature` for
+  every displayed state, plus labels, process values, `shape_zyx`, spacing, center `xz_index`,
+  liquidus temperature, orientation colors, schema version, and original dtypes.
+- Store them in a compressed NPZ under the result collection's `numpy/` directory. Load with
+  `allow_pickle=False`; validate schema, labels, shapes, dtypes, and process-array dimensions.
+- If a valid retained NPZ exists, all redraws, crop/layout changes, and boundary-style corrections
+  must use that NPZ locally. Do not rerun the phase-field forward merely to redraw a figure. Rerun a
+  forward only when the required state is absent or corrupt and the user authorizes recomputation.
+- The Stage V2-4X writer is `_save_cross_init_forward_states`; the canonical offline entrypoint is
+  `python -m src.pf.tasks.stochastic_gradient.render_cross_init_morphology_forward_states --input
+  INPUT.npz --output OUTPUT.png`.
+
+### 2. Fixed pixel semantics
+
+- Use the full center-XZ section with no morphology crop, no rotation, and no z remapping. For the
+  current 5 µm V2 domain this is `x=0–520 µm`, `z=0–100 µm`, and `y_index=20`.
+- Compute `dominant_xz = argmax(eta_xz, axis=-1)` over the entire XZ domain, independent of phase.
+- Define the per-state colored melt region by
+  `melted_xz = maximum_temperature_xz >= liquidus_temperature`. This display mask is not the fixed
+  VGG-loss ROI and must not inherit its crop or padding.
+- Start the RGB image as pure white. Inside `melted_xz`, assign the IPF color of `dominant_xz`
+  without testing `final_solid`; outside `melted_xz`, keep pure white without gray/white solid-liquid
+  shading.
+- Draw black interfaces wherever adjacent full-domain `dominant_xz` IDs differ. Boundary eligibility
+  is all `True`: do not gate the display outline by `solid`, `melted`, ROI, `phi`, or temperature.
+  Use the established edge-centered renderer so every argmax region is outlined both inside and
+  outside the colored melt region.
+- These black lines are **argmax segmentation outlines for visualization**, not the physical
+  `solid-solid` grain-boundary monitor. Keep `boundary_hat`, soft-boundary losses, and physical
+  boundary diagnostics separate; never reuse their masks to suppress morphology-plate outlines.
+
+### 3. Layout and output
+
+- Reuse the established horizontal morphology-plate layout: white background, hard IPF colors,
+  black outlines, full dark frame, inward ticks, no grid, short English labels, and identical physical
+  extent across panels.
+- For the V2-4X comparison, keep exactly `Initial A | Best | Target B` unless the user requests a
+  different panel set. Do not add explanatory small text inside the figure.
+- Preserve the task's requested export scope. The current V2-4X artifact is PNG-only; broader figure
+  tasks follow the repository-wide SVG/PDF/high-resolution-PNG rules above.
+
+### 4. Closed-loop verification
+
+1. Unit-test that a melted but non-solid cell with a different argmax ID still produces a black
+   interface; also test an outside-melt non-solid cell. This catches accidental reintroduction of
+   `solid-solid` or ROI masking.
+2. Unit-test NPZ round-trip shape/dtype preservation and render directly from the retained archive
+   while forbidding any hard-forward call.
+3. Run the targeted tests, `py_compile`, `git diff --check`, and the figure-source preflight on the
+   underlying plotting implementation. For the explicitly PNG-only V2-4X artifact, record and accept
+   only vector/editable-text/TIFF findings caused by the format override; do not create extra formats
+   merely to clear them.
+4. Render from the retained NPZ, inspect the PNG at intended physical size, and explicitly check the
+   Initial panel's left/right edge regions for missing outlines before delivery.
+5. If an outline appears missing, compare the rendered alpha map against the all-domain
+   `hard_orientation_boundary(dominant_xz, ones_like(dominant_xz, bool))` result. Fix the renderer or
+   overlay alignment; do not alter physics, rerun optimization, or invent a phase mask.
+
 ## Default Phase-Field Model
 
 Unless the user explicitly requests an ablation, legacy reproduction, or a different physical model,

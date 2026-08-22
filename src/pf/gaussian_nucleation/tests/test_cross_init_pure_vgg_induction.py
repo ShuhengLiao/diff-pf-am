@@ -299,7 +299,7 @@ def test_cross_init_morphology_uses_all_argmax_boundaries():
     shape = (1, 1, 4)
     eta = np.asarray(
         (
-            (0.0, 0.0),
+            (0.0, 0.1),
             (1.0, 0.0),
             (0.0, 1.0),
             (0.0, 0.0),
@@ -326,13 +326,13 @@ def test_cross_init_morphology_uses_all_argmax_boundaries():
         problem, result, colors
     )
 
-    assert np.array_equal(fields["orientation_rgb"][0, 0], colors[0])
+    assert np.array_equal(fields["orientation_rgb"][0, 0], colors[1])
     assert np.array_equal(
         fields["orientation_rgb"][0, 1:], np.ones((3, 3))
     )
     expected_boundary = generic._boundary_rgba(
         generic.hard_orientation_boundary(
-            np.asarray(((0, 0, 1, 0),)),
+            np.asarray(((1, 0, 1, 0),)),
             np.asarray(((True, True, True, True),)),
         )
     )
@@ -376,5 +376,10 @@ def test_cross_init_forward_states_preserve_full_arrays(tmp_path):
         assert archive["shape_zyx"].tolist() == list(shape)
 
     figure_path = tmp_path / "retained_forward_states.png"
-    retained_renderer.render(path, figure_path)
+    with mock.patch.object(
+        generic,
+        "make_hard_v2_forward",
+        side_effect=AssertionError("offline rendering must not run a forward"),
+    ):
+        retained_renderer.render(path, figure_path)
     assert figure_path.stat().st_size > 0
