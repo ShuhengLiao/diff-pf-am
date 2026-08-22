@@ -48,7 +48,6 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
     MEAN_UNDERCOOLING_K,
     POC_N_STEPS,
     Q_OCC_MAX,
-    SOLID_PHI_MIN,
     STD_UNDERCOOLING_K,
     _backward_result_valid,
     _eta_xz,
@@ -1555,14 +1554,13 @@ def _save_cross_init_morphology_figure(
 
 
 def _cross_init_morphology_fields(problem, result, colors):
-    """Color the melted ROI and keep its exterior fully phase-neutral."""
+    """Color the melted ROI and outline every full-domain argmax region."""
     shape = tuple(int(value) for value in problem["shape_zyx"])
     eta = np.asarray(result["eta"])
     eta_grid = eta.reshape((*shape, eta.shape[-1]))
     y_index = int(problem["xz_index"])
     eta_xz = eta_grid[:, y_index, :, :]
     dominant_xz = np.argmax(eta_xz, axis=-1)
-    solid_xz = np.sum(eta_xz, axis=-1) >= SOLID_PHI_MIN
     liquidus = float(problem["config"].nucleation.liquidus_temperature)
     melted_xz = (
         np.asarray(result["maximum_temperature"]).reshape(shape)[:, y_index, :]
@@ -1573,8 +1571,9 @@ def _cross_init_morphology_fields(problem, result, colors):
     orientation_rgb[melted_xz] = np.asarray(colors, dtype=np.float32)[
         dominant_xz[melted_xz]
     ]
-    boundary_eligible_xz = (~melted_xz) | solid_xz
-    boundary = hard_orientation_boundary(dominant_xz, boundary_eligible_xz)
+    boundary = hard_orientation_boundary(
+        dominant_xz, np.ones_like(dominant_xz, dtype=bool)
+    )
     return {
         "orientation_rgb": orientation_rgb,
         "boundary_rgba": _boundary_rgba(boundary),

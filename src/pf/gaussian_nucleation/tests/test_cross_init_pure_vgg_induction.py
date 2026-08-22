@@ -295,7 +295,7 @@ def test_cross_init_exports_exactly_three_clear_pngs(tmp_path):
     assert all(path.stat().st_size > 0 for path in tmp_path.glob("*.png"))
 
 
-def test_cross_init_morphology_is_phase_neutral_outside_melted_roi():
+def test_cross_init_morphology_uses_all_argmax_boundaries():
     shape = (1, 1, 4)
     eta = np.asarray(
         (
@@ -333,7 +333,7 @@ def test_cross_init_morphology_is_phase_neutral_outside_melted_roi():
     expected_boundary = generic._boundary_rgba(
         generic.hard_orientation_boundary(
             np.asarray(((0, 0, 1, 0),)),
-            np.asarray(((False, True, True, True),)),
+            np.asarray(((True, True, True, True),)),
         )
     )
     assert np.array_equal(fields["boundary_rgba"], expected_boundary)
