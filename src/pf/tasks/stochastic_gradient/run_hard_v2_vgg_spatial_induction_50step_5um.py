@@ -86,6 +86,8 @@ INITIAL_IMAGE_ATOL = 1.0e-6
 GRADIENT_RELEVANCE_TOLERANCE = 1.0e-12
 CHECKPOINT_SCHEMA_VERSION = 1
 MELT_MASK_TAU_K = 2.0
+DEFAULT_MORPHOLOGY_WEIGHTS = (0.5, 0.5, 1.0)
+VGG_ONLY_MORPHOLOGY_WEIGHTS = (1.0, 1.0, 0.0)
 
 CSV_FIELDS = (
     "update",
@@ -134,10 +136,41 @@ SCHEDULE_CSV_FIELDS = CSV_FIELDS + (
     "weighted_mask_loss",
     "L_opt",
     "image_gradient_norm",
+    "vgg_loss",
+    "vgg_gradient_norm",
     "mask_gradient_norm",
     "weighted_mask_gradient_norm",
     "scientific_best_image",
 )
+
+
+def validate_morphology_weights(weights):
+    """Return one of the two frozen morphology objectives."""
+    values = tuple(float(value) for value in weights)
+    if values not in (
+        DEFAULT_MORPHOLOGY_WEIGHTS,
+        VGG_ONLY_MORPHOLOGY_WEIGHTS,
+    ):
+        raise ValueError(
+            "morphology weights must be (0.5, 0.5, 1.0) or (1.0, 1.0, 0.0)"
+        )
+    return values
+
+
+def morphology_formula(weights):
+    values = validate_morphology_weights(weights)
+    if values == DEFAULT_MORPHOLOGY_WEIGHTS:
+        return "0.5*style/S0 + 0.5*content/C0 + boundary/B0"
+    return "style/S0 + content/C0"
+
+
+def compose_morphology_loss(weighted_vgg, boundary_mse, boundary_scale, weight):
+    """Add boundary loss only when it belongs to the frozen objective."""
+    if float(weight) == 0.0:
+        return weighted_vgg
+    return weighted_vgg + jnp.asarray(weight, dtype=jnp.asarray(weighted_vgg).dtype) * (
+        boundary_mse / boundary_scale
+    )
 
 
 def linear_hold_mask_weight(update, start=50, full=80, maximum=0.5):
@@ -186,6 +219,31 @@ def compose_scheduled_gradient(image, mask, guard, lambda_mask):
     )
 
 
+def validate_schedule_configuration(
+    mask_schedule,
+    *,
+    n_updates,
+    resume_from,
+    prefix_history_path,
+    stitched_history_filename,
+):
+    """Validate fresh and update-50-resumed schedule entry contracts."""
+    if mask_schedule is None:
+        if prefix_history_path is not None or stitched_history_filename is not None:
+            raise ValueError("prefix and stitched histories require a mask schedule")
+        return False
+    if tuple(mask_schedule) != (50, 80, 0.5):
+        raise ValueError("the supported mask schedule is fixed at (50, 80, 0.5)")
+    prefix_schedule = prefix_history_path is not None
+    if prefix_schedule != (stitched_history_filename is not None):
+        raise ValueError("prefix and stitched histories must be provided together")
+    if prefix_schedule and resume_from is None:
+        raise ValueError("a prefixed schedule requires an update-50 checkpoint")
+    if n_updates != 100:
+        raise ValueError("the late-mask schedule terminates at update 100")
+    return prefix_schedule
+
+
 def update_scalar_best(best, record, update, *, key):
     """Track a strict guard-zero scalar diagnostic, retaining the earliest tie."""
     if key not in ("L_opt", "mask_hat"):
@@ -215,21 +273,28 @@ def process_from_q(q):
     return jnp.asarray(INITIAL_PROCESS, dtype=values.dtype) * jnp.exp(values)
 
 
-def normalized_image_components(style, content, boundary, normalizers):
+def normalized_image_components(
+    style,
+    content,
+    boundary,
+    normalizers,
+    morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
+):
     values = np.asarray((style, content, boundary), dtype=np.float64)
     scales = np.asarray(normalizers, dtype=np.float64)
     if values.shape != (3,) or not np.all(np.isfinite(values)):
         raise ValueError("image components must be three finite scalars")
     if scales.shape != (3,) or not np.all(np.isfinite(scales)) or np.any(scales <= 0):
         raise ValueError("normalizers must be three positive finite scalars")
+    weights = np.asarray(
+        validate_morphology_weights(morphology_weights), dtype=np.float64
+    )
     normalized = values / scales
     return {
         "normalized_style": float(normalized[0]),
         "normalized_content": float(normalized[1]),
         "normalized_boundary": float(normalized[2]),
-        "image_loss": float(
-            0.5 * normalized[0] + 0.5 * normalized[1] + normalized[2]
-        ),
+        "image_loss": float(np.dot(weights, normalized)),
     }
 
 
@@ -390,6 +455,7 @@ def scheduled_history_row(
     segment_start=50,
     boundary_beta=10.0,
     normalizers=(1.0, 1.0, 1.0),
+    morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
 ):
     row = history_row(
         update,
@@ -410,6 +476,16 @@ def scheduled_history_row(
             "image_gradient_norm": (
                 ""
                 if record["image_gradient"] is None
+                else float(np.linalg.norm(record["image_gradient"]))
+            ),
+            "vgg_loss": float(
+                record["normalized_style"] + record["normalized_content"]
+            ),
+            "vgg_gradient_norm": (
+                ""
+                if record["image_gradient"] is None
+                or validate_morphology_weights(morphology_weights)
+                != VGG_ONLY_MORPHOLOGY_WEIGHTS
                 else float(np.linalg.norm(record["image_gradient"]))
             ),
             "mask_gradient_norm": (
@@ -493,9 +569,15 @@ def _jsonable(value):
 
 
 def adam_checkpoint_configuration(
-    *, n_steps, learning_rate, boundary_beta, normalizers
+    *,
+    n_steps,
+    learning_rate,
+    boundary_beta,
+    normalizers,
+    morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
 ):
-    return {
+    weights = validate_morphology_weights(morphology_weights)
+    configuration = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "initial_process": INITIAL_PROCESS,
         "target_process": TARGET_PROCESS,
@@ -507,7 +589,7 @@ def adam_checkpoint_configuration(
         "bank_sha256": EXPECTED_BANK_SHA256,
         "boundary_beta": float(boundary_beta),
         "normalizers": np.asarray(normalizers, dtype=np.float64).tolist(),
-        "image_loss": "0.5*style/S0 + 0.5*content/C0 + boundary/B0",
+        "image_loss": morphology_formula(weights),
         "pf_integrator": "custom_vjp",
         "backward_kind": "time_only",
         "remat_mode": "two_level",
@@ -520,6 +602,9 @@ def adam_checkpoint_configuration(
             "dtype": "float32",
         },
     }
+    if weights != DEFAULT_MORPHOLOGY_WEIGHTS:
+        configuration["morphology_weights"] = list(weights)
+    return configuration
 
 
 def save_adam_checkpoint(
@@ -791,7 +876,14 @@ def _software_valid(auxiliary, gradient):
     )
 
 
-def _record_from_gradient(q, value, elapsed, normalizers, spacing_um):
+def _record_from_gradient(
+    q,
+    value,
+    elapsed,
+    normalizers,
+    spacing_um,
+    morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
+):
     (total_loss, auxiliary), gradient = value
     gradient_host = np.asarray(gradient, dtype=np.float64)
     components = normalized_image_components(
@@ -799,6 +891,7 @@ def _record_from_gradient(q, value, elapsed, normalizers, spacing_um):
         auxiliary["content_loss"],
         auxiliary["boundary_mse"],
         normalizers,
+        morphology_weights,
     )
     record = {
         "q": np.asarray(q, dtype=np.float64),
@@ -862,6 +955,7 @@ def _hard_record(
     spacing_um,
     boundary_mask,
     boundary_beta,
+    morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
 ):
     boundary = _boundary_image(
         result["eta"],
@@ -873,7 +967,11 @@ def _hard_record(
     components = vgg_bridge.components_np(boundary[None, ...])
     boundary_mse = _boundary_mse(boundary, target_boundary)
     normalized = normalized_image_components(
-        components["style"], components["content"], boundary_mse, normalizers
+        components["style"],
+        components["content"],
+        boundary_mse,
+        normalizers,
+        morphology_weights,
     )
     maximum_xz = _hard_maximum_xz(result, shape)
     guard = float(melt_guard_from_xz_maximum(maximum_xz, boundary_mask))
@@ -1136,7 +1234,7 @@ def _save_loss_figure(path, rows, *, n_updates=N_UPDATES, segment_start=0):
     plt.close(figure)
 
 
-def _save_schedule_loss_figure(path, rows):
+def _save_schedule_loss_figure(path, rows, *, morphology_label="Image"):
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
     image = np.asarray([row["image_loss"] for row in rows], dtype=np.float64)
     best = np.asarray(
@@ -1145,8 +1243,12 @@ def _save_schedule_loss_figure(path, rows):
     mask = np.asarray([row["mask_hat"] for row in rows], dtype=np.float64)
     weight = np.asarray([row["lambda_mask"] for row in rows], dtype=np.float64)
     figure, axis = plt.subplots(figsize=(150.0 / 25.4, 82.0 / 25.4))
+    loss_label = r"$L_{VGG}$" if morphology_label == "VGG" else r"$L_{image}$"
+    best_label = (
+        r"Best $L_{VGG}$" if morphology_label == "VGG" else r"Best $L_{image}$"
+    )
     image_line = axis.plot(
-        updates, image, color="#202124", linewidth=1.55, label=r"$L_{image}$"
+        updates, image, color="#202124", linewidth=1.55, label=loss_label
     )[0]
     best_line = axis.plot(
         updates,
@@ -1154,7 +1256,7 @@ def _save_schedule_loss_figure(path, rows):
         color="#B23A48",
         linewidth=1.35,
         linestyle="--",
-        label=r"Best $L_{image}$",
+        label=best_label,
     )[0]
     right = axis.twinx()
     mask_line = right.plot(
@@ -1168,7 +1270,7 @@ def _save_schedule_loss_figure(path, rows):
         label=r"$\lambda_{mask}$",
     )[0]
     axis.set_xlabel("Update")
-    axis.set_ylabel("Image loss")
+    axis.set_ylabel("VGG loss" if morphology_label == "VGG" else "Image loss")
     right.set_ylabel("Mask / weight")
     axis.set_xlim(0, 100)
     _style_axis(axis)
@@ -1182,7 +1284,7 @@ def _save_schedule_loss_figure(path, rows):
         spine.set_linewidth(0.88)
     axis.legend(
         (image_line, best_line, mask_line, weight_line),
-        (r"$L_{image}$", r"Best $L_{image}$", r"$\hat{L}_{mask}$", r"$\lambda_{mask}$"),
+        (loss_label, best_label, r"$\hat{L}_{mask}$", r"$\lambda_{mask}$"),
         loc="best",
         ncol=2,
         frameon=False,
@@ -1191,7 +1293,7 @@ def _save_schedule_loss_figure(path, rows):
     plt.close(figure)
 
 
-def _save_schedule_gradient_figure(path, rows):
+def _save_schedule_gradient_figure(path, rows, *, morphology_label="Image"):
     gradient_rows = [row for row in rows if row["gradient_norm"] != ""]
     updates = np.asarray([row["update"] for row in gradient_rows], dtype=np.int32)
     image = np.asarray(
@@ -1208,7 +1310,13 @@ def _save_schedule_gradient_figure(path, rows):
     if not np.all(np.isfinite(image)) or not np.all(np.isfinite(combined)):
         raise RuntimeError("image and combined gradient histories must be finite")
     figure, axis = plt.subplots(figsize=(150.0 / 25.4, 82.0 / 25.4))
-    axis.plot(updates, image, color="#202124", linewidth=1.45, label="Image")
+    axis.plot(
+        updates,
+        image,
+        color="#202124",
+        linewidth=1.45,
+        label="VGG" if morphology_label == "VGG" else "Image",
+    )
     axis.plot(
         updates,
         weighted_mask,
@@ -1248,6 +1356,8 @@ def run(
     prefix_history_path=None,
     stitched_history_filename=None,
     expected_mask_scale=None,
+    morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
+    morphology_label="Image",
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
 
@@ -1267,22 +1377,22 @@ def run(
         not isinstance(artifact_prefix, str) or not artifact_prefix
     ):
         raise ValueError("artifact_prefix must be a nonempty string or None")
+    morphology_weights = validate_morphology_weights(morphology_weights)
+    if morphology_label not in ("Image", "VGG"):
+        raise ValueError("morphology_label must be Image or VGG")
+    if (
+        morphology_label == "VGG"
+        and morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
+    ):
+        raise ValueError("the VGG label requires the VGG-only morphology weights")
     schedule_enabled = mask_schedule is not None
-    if schedule_enabled:
-        if tuple(mask_schedule) != (50, 80, 0.5):
-            raise ValueError("the supported mask schedule is fixed at (50, 80, 0.5)")
-        if (
-            resume_from is None
-            or prefix_history_path is None
-            or stitched_history_filename is None
-        ):
-            raise ValueError(
-                "scheduled runs require resume, prefix, and stitched histories"
-            )
-        if n_updates != 100:
-            raise ValueError("the late-mask schedule terminates at update 100")
-    elif prefix_history_path is not None or stitched_history_filename is not None:
-        raise ValueError("prefix and stitched histories require a mask schedule")
+    validate_schedule_configuration(
+        mask_schedule,
+        n_updates=n_updates,
+        resume_from=resume_from,
+        prefix_history_path=prefix_history_path,
+        stitched_history_filename=stitched_history_filename,
+    )
     snapshot_updates = normalize_snapshot_updates(
         snapshot_updates, n_updates=n_updates
     )
@@ -1332,7 +1442,7 @@ def run(
         )
     checkpoint_path = checkpoints / checkpoint_filename
     prefix_rows = None
-    if schedule_enabled:
+    if prefix_history_path is not None:
         prefix_rows = _read_history(prefix_history_path)
         validate_prefix_history(prefix_rows)
 
@@ -1407,12 +1517,14 @@ def run(
         initial_components["content"],
         boundary0,
         normalizers,
+        morphology_weights,
     )
     target_image = normalized_image_components(
         target_components["style"],
         target_components["content"],
         _boundary_mse(target_boundary, target_boundary),
         normalizers,
+        morphology_weights,
     )
     initial_maximum_xz = _hard_maximum_xz(initial, shape)
     target_maximum_xz = _hard_maximum_xz(target, shape)
@@ -1461,7 +1573,13 @@ def run(
         jnp.asarray(target_boundary, dtype=jnp.float32)
     )
     weights_device = jax.lax.stop_gradient(
-        jnp.asarray((0.5 / normalizers[0], 0.5 / normalizers[1]), jnp.float32)
+        jnp.asarray(
+            (
+                morphology_weights[0] / normalizers[0],
+                morphology_weights[1] / normalizers[1],
+            ),
+            jnp.float32,
+        )
     )
     boundary_scale_device = jax.lax.stop_gradient(
         jnp.asarray(normalizers[2], dtype=jnp.float32)
@@ -1501,7 +1619,12 @@ def run(
             )
         )
         boundary_mse = jnp.mean((rendered - target_boundary_device) ** 2)
-        image_loss = weighted_vgg + boundary_mse / boundary_scale_device
+        image_loss = compose_morphology_loss(
+            weighted_vgg,
+            boundary_mse,
+            boundary_scale_device,
+            morphology_weights[2],
+        )
         auxiliary = {
             "process": process,
             "style_loss": style_loss,
@@ -1557,6 +1680,7 @@ def run(
         learning_rate=learning_rate,
         boundary_beta=boundary_beta,
         normalizers=normalizers,
+        morphology_weights=morphology_weights,
     )
     optimizer = optax.adam(
         learning_rate, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
@@ -1594,7 +1718,7 @@ def run(
             raise RuntimeError("checkpoint segment history is not continuous")
         if start_update >= n_updates:
             raise RuntimeError("checkpoint is already at or beyond requested horizon")
-        if schedule_enabled:
+        if prefix_rows is not None:
             prefix_scales = np.asarray(
                 [
                     float(prefix_rows[-1]["S0"]),
@@ -1715,6 +1839,7 @@ def run(
         spacing_um=spacing_um,
         boundary_mask=boundary_mask,
         boundary_beta=boundary_beta,
+        morphology_weights=morphology_weights,
     )
     normalizers_match_expected = True
     if expected_normalizers is not None:
@@ -1801,9 +1926,17 @@ def run(
                         atol=1.0e-9,
                     )
                 ),
+                "boundary_objective_coefficient": bool(
+                    morphology_weights[2]
+                    == (
+                        0.0
+                        if morphology_weights == VGG_ONLY_MORPHOLOGY_WEIGHTS
+                        else 1.0
+                    )
+                ),
             }
         )
-        if start_update == 50:
+        if start_update == 50 and prefix_rows is not None:
             gate_checks.update(
                 {
                     "lambda50_zero": bool(
@@ -1826,6 +1959,22 @@ def run(
                             rtol=1.0e-6,
                             atol=1.0e-9,
                         )
+                    ),
+                }
+            )
+        if start_update == 0:
+            gate_checks.update(
+                {
+                    "lambda0_zero": bool(
+                        float(start_auxiliary["lambda_mask"]) == 0.0
+                    ),
+                    "fresh_adam_count_zero": bool(
+                        resume_from is None
+                        and int(np.asarray(optimizer_state[0].count)) == 0
+                    ),
+                    "vgg_only_boundary_monitor": bool(
+                        morphology_weights != VGG_ONLY_MORPHOLOGY_WEIGHTS
+                        or morphology_weights[2] == 0.0
                     ),
                 }
             )
@@ -1894,7 +2043,19 @@ def run(
                 "C0": normalizers[1],
                 "B0": normalizers[2],
             },
-            "checkpoint_loaded_without_mutation": True,
+            "adam_count": int(np.asarray(optimizer_state[0].count)),
+            "fresh_adam_state": bool(
+                resume_from is None
+                and start_update == 0
+                and int(np.asarray(optimizer_state[0].count)) == 0
+            ),
+            "checkpoint_loaded_without_mutation": resume_from is not None,
+            "morphology": {
+                "label": morphology_label,
+                "formula": morphology_formula(morphology_weights),
+                "weights": morphology_weights,
+                "boundary_monitor_only": morphology_weights[2] == 0.0,
+            },
             "outputs": {"summary": summary_path},
         }
         if schedule_enabled:
@@ -1941,6 +2102,7 @@ def run(
             elapsed,
             normalizers,
             spacing_um,
+            morphology_weights,
         )
         best_image, image_refreshed = update_best(
             best_image, record, update, key="image_loss"
@@ -1972,6 +2134,11 @@ def run(
             else current_q - previous_q
         )
         row_builder = scheduled_history_row if schedule_enabled else history_row
+        row_options = (
+            {"morphology_weights": morphology_weights}
+            if schedule_enabled
+            else {}
+        )
         history.append(
             row_builder(
                 update,
@@ -1982,6 +2149,7 @@ def run(
                 segment_start=segment_start,
                 boundary_beta=boundary_beta,
                 normalizers=normalizers,
+                **row_options,
             )
         )
         previous_q = current_q
@@ -2045,6 +2213,7 @@ def run(
         spacing_um=spacing_um,
         boundary_mask=boundary_mask,
         boundary_beta=boundary_beta,
+        morphology_weights=morphology_weights,
     )
     if schedule_enabled:
         final_mask_device, _ = _run_compiled(mask_forward_compiled, q_device)
@@ -2094,6 +2263,9 @@ def run(
         )
     final_q = np.asarray(final_record["q"], dtype=np.float64)
     row_builder = scheduled_history_row if schedule_enabled else history_row
+    row_options = (
+        {"morphology_weights": morphology_weights} if schedule_enabled else {}
+    )
     history.append(
         row_builder(
             n_updates,
@@ -2104,6 +2276,7 @@ def run(
             segment_start=segment_start,
             boundary_beta=boundary_beta,
             normalizers=normalizers,
+            **row_options,
         )
     )
     validate_complete_history(
@@ -2143,6 +2316,7 @@ def run(
         spacing_um=spacing_um,
         boundary_mask=boundary_mask,
         boundary_beta=boundary_beta,
+        morphology_weights=morphology_weights,
     )
     if not np.isclose(
         best_record["image_loss"], best_image["image_loss"], rtol=1.0e-5, atol=1.0e-6
@@ -2150,8 +2324,9 @@ def run(
         raise RuntimeError("best hard morphology does not reproduce best image loss")
 
     stitched_history = None
+    analysis_history = history
     prefix_mask_forward_seconds = 0.0
-    if schedule_enabled:
+    if schedule_enabled and prefix_rows is not None:
         prefix_mask_hats = []
         for prefix_row in prefix_rows[:50]:
             prefix_q = jnp.asarray(
@@ -2171,9 +2346,11 @@ def run(
             stitched_history,
             fieldnames=SCHEDULE_CSV_FIELDS,
         )
+        analysis_history = stitched_history
+    if schedule_enabled:
         best_opt = None
         best_mask = None
-        for row in stitched_history:
+        for row in analysis_history:
             diagnostic_record = {
                 "q": np.asarray((row["qP"], row["qv"]), dtype=np.float64),
                 "process": np.asarray(
@@ -2200,9 +2377,15 @@ def run(
                 int(row["update"]),
                 key="mask_hat",
             )
-        _save_schedule_loss_figure(loss_figure_path, stitched_history)
+        _save_schedule_loss_figure(
+            loss_figure_path,
+            analysis_history,
+            morphology_label=morphology_label,
+        )
         _save_schedule_gradient_figure(
-            gradient_figure_path, stitched_history
+            gradient_figure_path,
+            analysis_history,
+            morphology_label=morphology_label,
         )
     else:
         _save_loss_figure(
@@ -2215,24 +2398,55 @@ def run(
         int(problem["config"].num_orientations), seed=1
     ).ipf_z_colors
     if schedule_enabled:
+        anchor_update = segment_start if segment_start > 0 else 50
+        if anchor_update == segment_start:
+            anchor_result = start_hard_result
+            anchor_forward_seconds = 0.0
+            anchor_process = tuple(
+                np.asarray(process_from_q(start_q_host), dtype=np.float64)
+            )
+        else:
+            anchor_row = next(
+                row
+                for row in analysis_history
+                if int(row["update"]) == anchor_update
+            )
+            anchor_q = jnp.asarray(
+                (float(anchor_row["qP"]), float(anchor_row["qv"])),
+                dtype=jnp.float32,
+            )
+            anchor_device, anchor_forward_seconds = _run_compiled(
+                hard_compiled, process_from_q(anchor_q)
+            )
+            anchor_result = jax.device_get(anchor_device)
+            if not _hard_result_valid(anchor_result):
+                raise RuntimeError("schedule anchor hard forward failed software gates")
+            anchor_process = (
+                float(anchor_row["power_W"]),
+                float(anchor_row["velocity_mm_per_s"]),
+            )
         morphology_panels = (
             ("Initial", INITIAL_PROCESS, initial),
             (
-                f"Update {segment_start}",
-                tuple(np.asarray(process_from_q(start_q_host), dtype=np.float64)),
-                start_hard_result,
+                f"Update {anchor_update}",
+                anchor_process,
+                anchor_result,
             ),
             ("Best", tuple(best_image["process"]), best_result),
             (f"Update {n_updates}", tuple(final_record["process"]), final_result),
             ("Target", TARGET_PROCESS, target),
         )
-    elif segment_start == 0:
+    else:
+        anchor_update = None
+        anchor_result = None
+        anchor_forward_seconds = 0.0
+    if not schedule_enabled and segment_start == 0:
         morphology_panels = (
             ("Initial", INITIAL_PROCESS, initial),
             ("Best", tuple(best_image["process"]), best_result),
             ("Target", TARGET_PROCESS, target),
         )
-    else:
+    elif not schedule_enabled:
         morphology_panels = (
             (
                 f"Update {segment_start}",
@@ -2251,6 +2465,8 @@ def run(
         n_updates: final_result,
         int(best_image["update"]): best_result,
     }
+    if schedule_enabled:
+        cached_results[anchor_update] = anchor_result
     if segment_start == 0:
         cached_results[0] = initial
     snapshot_forward_seconds = {}
@@ -2317,7 +2533,7 @@ def run(
     if schedule_enabled:
         best_history_row = next(
             row
-            for row in stitched_history
+            for row in analysis_history
             if int(row["update"]) == int(best_image["update"])
         )
         best_update = int(best_image["update"])
@@ -2335,7 +2551,7 @@ def run(
             "L_opt": float(best_history_row["L_opt"]),
             "schedule_stage": scientific_best_stage,
         }
-    initial_loss = float(history[0]["image_loss"])
+    initial_loss = float(analysis_history[0]["image_loss"])
     best_loss = float(best_image["image_loss"])
     summary = {
         "task": task_name,
@@ -2354,7 +2570,10 @@ def run(
             "std_undercooling_K": STD_UNDERCOOLING_K,
             "q_occ_max": Q_OCC_MAX,
             "boundary_beta": boundary_beta,
-            "image_loss": "0.5*style/S0 + 0.5*content/C0 + boundary/B0",
+            "image_loss": morphology_formula(morphology_weights),
+            "morphology_label": morphology_label,
+            "morphology_weights": morphology_weights,
+            "boundary_monitor_only": morphology_weights[2] == 0.0,
             "pf_integrator": "custom_vjp",
             "backward_kind": "time_only",
             "snapshot_updates": snapshot_updates,
@@ -2372,7 +2591,7 @@ def run(
             "fraction_of_xz": float(np.mean(fixed_roi)),
             "bounding_box_z0_z1_x0_x1": bounding_box,
         },
-        "initial": history[0],
+        "initial": analysis_history[0],
         "physical_initial_diagnostic": {
             "process": INITIAL_PROCESS,
             **initial_image,
@@ -2399,15 +2618,15 @@ def run(
         "component_change_initial_to_best": {
             "normalized_style": (
                 best_image["normalized_style"]
-                - history[0]["normalized_style"]
+                - analysis_history[0]["normalized_style"]
             ),
             "normalized_content": (
                 best_image["normalized_content"]
-                - history[0]["normalized_content"]
+                - analysis_history[0]["normalized_content"]
             ),
             "normalized_boundary": (
                 best_image["normalized_boundary"]
-                - history[0]["normalized_boundary"]
+                - analysis_history[0]["normalized_boundary"]
             ),
         },
         "initial_to_best_image_improvement_fraction": (initial_loss - best_loss) / initial_loss,
@@ -2425,6 +2644,7 @@ def run(
             "segment_start_forward_seconds": start_forward_seconds,
             "final_forward_seconds": final_forward_seconds,
             "best_forward_seconds": best_forward_seconds,
+            "schedule_anchor_forward_seconds": anchor_forward_seconds,
             "snapshot_forward_seconds": snapshot_forward_seconds,
             "gradient": _gradient_timing(
                 history, n_updates=n_updates, segment_start=segment_start
@@ -2463,43 +2683,88 @@ def run(
             },
             "guard_separate": True,
         }
-        summary["initial"] = stitched_history[0]
+        summary["initial"] = analysis_history[0]
         summary["segment_initial"] = history[0]
         summary["segment_initial_to_best_image_improvement_fraction"] = (
             float(history[0]["image_loss"]) - float(best_image["image_loss"])
         ) / float(history[0]["image_loss"])
         summary["initial_to_best_image_improvement_fraction"] = (
-            float(stitched_history[0]["image_loss"])
+            float(analysis_history[0]["image_loss"])
             - float(best_image["image_loss"])
-        ) / float(stitched_history[0]["image_loss"])
+        ) / float(analysis_history[0]["image_loss"])
         summary["best_image"] = best_image
         summary["best_L_opt"] = best_opt
         summary["best_mask_hat"] = best_mask
         summary["scientific_best_schedule_stage"] = scientific_best_stage
-        summary["quantitative_image_gate"] = {
-            "morphology_only_best": 1.102672,
-            "finite_radius_candidate": 0.994969,
-            "beta100_reference": 0.735580,
-            "breaks_morphology_only_platform": bool(
-                float(best_image["image_loss"]) < 1.102672
-            ),
-            "beats_finite_radius_candidate": bool(
-                float(best_image["image_loss"]) < 0.994969
-            ),
+        if morphology_weights == DEFAULT_MORPHOLOGY_WEIGHTS:
+            summary["quantitative_image_gate"] = {
+                "morphology_only_best": 1.102672,
+                "finite_radius_candidate": 0.994969,
+                "beta100_reference": 0.735580,
+                "breaks_morphology_only_platform": bool(
+                    float(best_image["image_loss"]) < 1.102672
+                ),
+                "beats_finite_radius_candidate": bool(
+                    float(best_image["image_loss"]) < 0.994969
+                ),
+            }
+        else:
+            initial_vgg = float(analysis_history[0]["image_loss"])
+            initial_boundary_hat = float(
+                analysis_history[0]["normalized_boundary"]
+            )
+            loss_improved = bool(
+                float(best_image["image_loss"]) < initial_vgg
+                and not np.isclose(
+                    float(best_image["image_loss"]),
+                    initial_vgg,
+                    rtol=1.0e-6,
+                    atol=1.0e-6,
+                )
+            )
+            boundary_improved = bool(
+                float(best_image["normalized_boundary"])
+                < initial_boundary_hat
+                and not np.isclose(
+                    float(best_image["normalized_boundary"]),
+                    initial_boundary_hat,
+                    rtol=1.0e-6,
+                    atol=1.0e-6,
+                )
+            )
+            summary["best_vgg"] = best_image
+            summary["quantitative_scientific_gate"] = {
+                "initial_vgg_loss": initial_vgg,
+                "initial_boundary_hat": initial_boundary_hat,
+                "best_vgg_loss_below_initial": loss_improved,
+                "boundary_hat_at_best_below_initial": boundary_improved,
+                "quantitative_prerequisites_passed": bool(
+                    loss_improved and boundary_improved
+                ),
+                "hard_morphology_review_required": True,
+            }
+        analysis_by_update = {
+            int(row["update"]): row for row in analysis_history
         }
-        summary["history_row_count"] = len(stitched_history)
+        summary["milestones"] = {
+            str(update): analysis_by_update[update]
+            for update in (0, 20, 50, 80, 100)
+        }
+        summary["milestones"]["scientific_best"] = best_image
+        summary["history_row_count"] = len(analysis_history)
         summary["segment_history_row_count"] = len(history)
         summary["timing"]["prefix_mask_forward_seconds"] = (
             prefix_mask_forward_seconds
         )
-        summary["outputs"].update(
-            {
-                "segment_history": history_path,
-                "stitched_history": stitched_history_path,
-                "gradient_figure": gradient_figure_path,
-                "snapshot_figure": None,
-            }
-        )
+        summary["outputs"]["gradient_figure"] = gradient_figure_path
+        summary["outputs"]["snapshot_figure"] = None
+        if stitched_history is not None:
+            summary["outputs"].update(
+                {
+                    "segment_history": history_path,
+                    "stitched_history": stitched_history_path,
+                }
+            )
     _write_json(summary_path, summary)
     print(json.dumps({"event": "complete", **_jsonable(summary)}), flush=True)
     return summary
