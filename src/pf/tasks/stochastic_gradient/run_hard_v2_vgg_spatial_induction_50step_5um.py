@@ -58,11 +58,12 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     REMAT_CHUNK_STEPS,
     _hard_counts,
-    _morphology_fields,
     _save_morphology_figure,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
+    _boundary_rgba,
     _configure_style,
+    hard_orientation_boundary,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_real_target_vgg_induction_20step_5um import (
     EXPECTED_BANK_SHA256,
@@ -1532,6 +1533,16 @@ def _save_cross_init_morphology_figure(
     colors,
     bounding_box,
 ):
+    labels = tuple(str(panel[0]) for panel in panels)
+    if (
+        len(labels) != 3
+        or labels[0] != "Initial A"
+        or not labels[1].startswith("Best")
+        or labels[2] != "Target B"
+    ):
+        raise ValueError(
+            "cross-init morphology plate must be Initial A, Best, Target B"
+        )
     z0, z1, x0, x1 = (int(value) for value in bounding_box)
     if z1 <= z0 or x1 <= x0:
         raise ValueError("cross-init morphology crop must be nonempty")
@@ -1539,24 +1550,26 @@ def _save_cross_init_morphology_figure(
     hx, _, hz = spacing_um
     extent = (x0 * hx, x1 * hx, z0 * hz, z1 * hz)
     figure, axes = plt.subplots(
-        1,
         len(panels),
+        1,
         squeeze=False,
-        figsize=(250.0 / 25.4, 48.0 / 25.4),
-        gridspec_kw={"wspace": 0.16},
+        figsize=(183.0 / 25.4, 105.0 / 25.4),
+        gridspec_kw={"hspace": 0.48},
     )
-    axes = axes[0]
+    axes = axes[:, 0]
     for index, (label, _, result) in enumerate(panels):
-        fields = _morphology_fields(problem, result, colors)
+        orientation_rgb, boundary_rgba = _argmax_morphology_fields(
+            problem, result, colors
+        )
         axes[index].imshow(
-            fields["orientation_rgb"][z0:z1, x0:x1],
+            orientation_rgb[z0:z1, x0:x1],
             origin="lower",
             interpolation="nearest",
             extent=extent,
             aspect="equal",
         )
         axes[index].imshow(
-            fields["boundary_rgba"][z0:z1, x0:x1],
+            boundary_rgba[z0:z1, x0:x1],
             origin="lower",
             interpolation="nearest",
             extent=extent,
@@ -1566,9 +1579,12 @@ def _save_cross_init_morphology_figure(
         axes[index].set_ylim(extent[2], extent[3])
         axes[index].set_xticks((extent[0], 0.5 * (extent[0] + extent[1]), extent[1]))
         axes[index].set_yticks((extent[2], extent[3]))
-        axes[index].set_xlabel("x (µm)")
-        axes[index].set_ylabel("z (µm)" if index == 0 else "")
-        axes[index].tick_params(labelleft=index == 0)
+        axes[index].set_xlabel("x (µm)" if index == len(panels) - 1 else "")
+        axes[index].set_ylabel("z (µm)" if index == len(panels) // 2 else "")
+        axes[index].tick_params(
+            labelbottom=index == len(panels) - 1,
+            labelleft=True,
+        )
         axes[index].text(
             0.5,
             1.06,
@@ -1582,6 +1598,19 @@ def _save_cross_init_morphology_figure(
         _style_axis(axes[index])
     figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
     plt.close(figure)
+
+
+def _argmax_morphology_fields(problem, result, colors):
+    """Render every cell by argmax orientation, independent of phase state."""
+    shape = tuple(int(value) for value in problem["shape_zyx"])
+    eta = np.asarray(result["eta"])
+    eta_grid = eta.reshape((*shape, eta.shape[-1]))
+    y_index = int(problem["xz_index"])
+    orientation_ids = np.argmax(eta_grid[:, y_index, :, :], axis=-1)
+    boundary = hard_orientation_boundary(
+        orientation_ids, np.ones_like(orientation_ids, dtype=bool)
+    )
+    return np.asarray(colors)[orientation_ids], _boundary_rgba(boundary)
 
 
 def _save_schedule_gradient_figure(path, rows, *, morphology_label="Image"):
@@ -3012,31 +3041,16 @@ def run(
         int(problem["config"].num_orientations), seed=1
     ).ipf_z_colors
     if cross_init_outputs:
-        anchor_update = morphology_anchor_update
-        anchor_row = next(
-            row
-            for row in analysis_history
-            if int(row["update"]) == anchor_update
-        )
-        anchor_q = jnp.asarray(
-            (float(anchor_row["qP"]), float(anchor_row["qv"])),
-            dtype=jnp.float32,
-        )
-        anchor_device, anchor_forward_seconds = _run_compiled(
-            hard_compiled, process_from_q(anchor_q)
-        )
-        anchor_result = jax.device_get(anchor_device)
-        if not _hard_result_valid(anchor_result):
-            raise RuntimeError("cross-init anchor hard forward failed software gates")
+        anchor_update = None
+        anchor_result = None
+        anchor_forward_seconds = 0.0
         morphology_panels = (
             ("Initial A", INITIAL_PROCESS, initial),
-            (f"u{anchor_update}", tuple(process_from_q(anchor_q)), anchor_result),
             (
                 f"Best u{int(best_image['update'])}",
                 tuple(best_image["process"]),
                 best_result,
             ),
-            (f"u{n_updates}", tuple(final_record["process"]), final_result),
             ("Target B", TARGET_PROCESS, target),
         )
     elif mask_enabled:
@@ -3122,7 +3136,7 @@ def run(
         n_updates: final_result,
         int(best_image["update"]): best_result,
     }
-    if mask_enabled or cross_init_outputs:
+    if mask_enabled:
         cached_results[anchor_update] = anchor_result
     if segment_start == 0:
         cached_results[0] = initial

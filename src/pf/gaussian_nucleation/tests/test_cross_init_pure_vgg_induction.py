@@ -272,13 +272,21 @@ def test_cross_init_exports_exactly_three_clear_pngs(tmp_path):
         ),
     }
     panels = tuple((label, (0.0, 0.0), result) for label in (
-        "Initial A", "u25", "Best u25", "u50", "Target B"
+        "Initial A", "Best u25", "Target B"
     ))
+    colors = np.asarray(((0.2, 0.4, 0.8), (0.8, 0.4, 0.2)))
+    orientation_rgb, _ = generic._argmax_morphology_fields(
+        problem, result, colors
+    )
+    assert np.array_equal(orientation_rgb[0, 0], colors[0])
+    assert np.array_equal(orientation_rgb[0, 2], colors[1])
+    assert not np.any(np.all(orientation_rgb == 1.0, axis=-1))
+
     generic._save_cross_init_morphology_figure(
         morphology_path,
         problem,
         panels,
-        np.asarray(((0.2, 0.4, 0.8), (0.8, 0.4, 0.2))),
+        colors,
         (0, 2, 0, 3),
     )
     assert sorted(path.name for path in tmp_path.glob("*.png")) == [
