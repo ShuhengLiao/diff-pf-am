@@ -275,7 +275,9 @@ def test_cross_init_exports_exactly_three_clear_pngs(tmp_path):
     panels = tuple((label, (0.0, 0.0), result) for label in (
         "Initial A", "Best u25", "Target B"
     ))
-    colors = np.asarray(((0.2, 0.4, 0.8), (0.8, 0.4, 0.2)))
+    colors = np.asarray(
+        ((0.2, 0.4, 0.8), (0.8, 0.4, 0.2)), dtype=np.float32
+    )
     generic._save_cross_init_morphology_figure(
         morphology_path,
         problem,
@@ -290,17 +292,45 @@ def test_cross_init_exports_exactly_three_clear_pngs(tmp_path):
     assert all(path.stat().st_size > 0 for path in tmp_path.glob("*.png"))
 
 
-def test_cross_init_morphology_reuses_reference_renderer(tmp_path):
-    path = tmp_path / "morphology.png"
-    problem = object()
-    panels = (
-        ("Initial A", (190.0, 700.0), object()),
-        ("Best u17", (210.0, 650.0), object()),
-        ("Target B", (310.0, 300.0), object()),
+def test_cross_init_morphology_is_phase_neutral_outside_melted_roi():
+    shape = (1, 1, 4)
+    eta = np.asarray(
+        (
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (0.0, 0.0),
+        ),
+        dtype=np.float32,
     )
-    colors = object()
-    with mock.patch.object(generic, "_save_morphology_figure") as save:
-        generic._save_cross_init_morphology_figure(
-            path, problem, panels, colors
+    result = {
+        "eta": eta,
+        "maximum_temperature": np.asarray(
+            (1800.0, 1600.0, 1600.0, 1600.0), dtype=np.float32
+        ),
+    }
+    problem = {
+        "shape_zyx": shape,
+        "xz_index": 0,
+        "config": SimpleNamespace(
+            nucleation=SimpleNamespace(liquidus_temperature=1700.0)
+        ),
+    }
+    colors = np.asarray(
+        ((0.2, 0.4, 0.8), (0.8, 0.4, 0.2)), dtype=np.float32
+    )
+    fields = generic._cross_init_morphology_fields(
+        problem, result, colors
+    )
+
+    assert np.array_equal(fields["orientation_rgb"][0, 0], colors[0])
+    assert np.array_equal(
+        fields["orientation_rgb"][0, 1:], np.ones((3, 3))
+    )
+    expected_boundary = generic._boundary_rgba(
+        generic.hard_orientation_boundary(
+            np.asarray(((0, 0, 1, 0),)),
+            np.asarray(((False, True, True, False),)),
         )
-    save.assert_called_once_with(path, problem, panels, colors, dpi=400)
+    )
+    assert np.array_equal(fields["boundary_rgba"], expected_boundary)

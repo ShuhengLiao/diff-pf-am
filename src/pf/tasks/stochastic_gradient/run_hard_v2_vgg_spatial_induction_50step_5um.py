@@ -48,6 +48,7 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
     MEAN_UNDERCOOLING_K,
     POC_N_STEPS,
     Q_OCC_MAX,
+    SOLID_PHI_MIN,
     STD_UNDERCOOLING_K,
     _backward_result_valid,
     _eta_xz,
@@ -58,10 +59,12 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     REMAT_CHUNK_STEPS,
     _hard_counts,
-    _save_morphology_figure,
+    _save_morphology_fields_figure,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
+    _boundary_rgba,
     _configure_style,
+    hard_orientation_boundary,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_real_target_vgg_induction_20step_5um import (
     EXPECTED_BANK_SHA256,
@@ -1540,7 +1543,42 @@ def _save_cross_init_morphology_figure(
         raise ValueError(
             "cross-init morphology plate must be Initial A, Best, Target B"
         )
-    _save_morphology_figure(path, problem, panels, colors, dpi=400)
+    field_panels = tuple(
+        (
+            label,
+            process,
+            _cross_init_morphology_fields(problem, result, colors),
+        )
+        for label, process, result in panels
+    )
+    _save_morphology_fields_figure(path, field_panels, dpi=400)
+
+
+def _cross_init_morphology_fields(problem, result, colors):
+    """Color the melted ROI by argmax and keep its exterior phase-neutral."""
+    shape = tuple(int(value) for value in problem["shape_zyx"])
+    eta = np.asarray(result["eta"])
+    eta_grid = eta.reshape((*shape, eta.shape[-1]))
+    y_index = int(problem["xz_index"])
+    eta_xz = eta_grid[:, y_index, :, :]
+    dominant_xz = np.argmax(eta_xz, axis=-1)
+    solid_xz = np.sum(eta_xz, axis=-1) >= SOLID_PHI_MIN
+    liquidus = float(problem["config"].nucleation.liquidus_temperature)
+    melted_xz = (
+        np.asarray(result["maximum_temperature"]).reshape(shape)[:, y_index, :]
+        >= liquidus
+    )
+
+    orientation_rgb = np.ones((*dominant_xz.shape, 3), dtype=np.float32)
+    orientation_rgb[melted_xz] = np.asarray(colors, dtype=np.float32)[
+        dominant_xz[melted_xz]
+    ]
+    boundary = hard_orientation_boundary(dominant_xz, solid_xz)
+    return {
+        "orientation_rgb": orientation_rgb,
+        "boundary_rgba": _boundary_rgba(boundary),
+        "melted_xz": melted_xz,
+    }
 
 
 def _save_schedule_gradient_figure(path, rows, *, morphology_label="Image"):
