@@ -222,6 +222,22 @@ def build_poc_problem(tesr_path):
     """Construct the 520 x 200 x 100 um problem on a direct 5 um raster."""
     tesr_path = _validate_poc_launch_contract(tesr_path)
     grains, orientations = _direct_neper_fields(tesr_path)
+    return build_poc_problem_from_fields(grains, orientations)
+
+
+def build_poc_problem_from_fields(grains, orientations):
+    """Construct the frozen 5 um problem from validated raster fields."""
+    grains = np.asarray(grains)
+    orientations = np.asarray(orientations)
+    if grains.size != int(np.prod(SHAPE_ZYX)) or orientations.size != int(
+        np.prod(SHAPE_ZYX)
+    ):
+        raise ValueError(
+            f"expected grain/orientation fields with size {np.prod(SHAPE_ZYX)}, got "
+            f"{grains.shape} and {orientations.shape}"
+        )
+    grains = grains.reshape(-1).astype(np.int32)
+    orientations = orientations.reshape(-1).astype(np.int32)
     fine = build_x_problem(520)
     fine_shape = tuple(int(value) for value in fine["shape_zyx"])
     if fine_shape != (50, 100, 260):

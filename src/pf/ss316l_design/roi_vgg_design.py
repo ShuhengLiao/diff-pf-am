@@ -299,9 +299,12 @@ def edge_centered_crop_slices(bounding_box):
 
 def _orientation_probabilities(eta_xz, beta=BOUNDARY_BETA):
     values = jnp.asarray(eta_xz)
-    norms = jnp.maximum(
-        jnp.linalg.norm(values, axis=-1, keepdims=True),
-        jnp.asarray(vgg_config.BOUNDARY_EPSILON, dtype=values.dtype),
+    epsilon = jnp.asarray(vgg_config.BOUNDARY_EPSILON, dtype=values.dtype)
+    norms = jnp.sqrt(
+        jnp.maximum(
+            jnp.sum(values * values, axis=-1, keepdims=True),
+            epsilon * epsilon,
+        )
     )
     return jax.nn.softmax(jnp.asarray(beta, dtype=values.dtype) * values / norms, axis=-1)
 
