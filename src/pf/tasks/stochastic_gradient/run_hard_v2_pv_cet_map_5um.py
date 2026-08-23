@@ -178,13 +178,13 @@ def _configure_style():
 
 
 def _style_morphology_axis(axis, *, show_x, show_z):
+    del show_x, show_z
     axis.set_xlim(0.0, 520.0)
     axis.set_ylim(0.0, 100.0)
-    axis.set_xticks((0.0, 260.0, 520.0))
-    axis.set_yticks((0.0, 50.0, 100.0))
-    axis.set_xlabel("x (µm)" if show_x else "")
-    axis.set_ylabel("z (µm)" if show_z else "")
-    axis.tick_params(width=0.88, length=3.0, top=False, right=False)
+    axis.set_xticks(())
+    axis.set_yticks(())
+    axis.set_xlabel("")
+    axis.set_ylabel("")
     for spine in axis.spines.values():
         spine.set_visible(True)
         spine.set_color(EDGE_COLOR)

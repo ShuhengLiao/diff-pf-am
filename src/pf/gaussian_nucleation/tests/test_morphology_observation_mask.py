@@ -2,11 +2,15 @@
 
 from types import SimpleNamespace
 
+import matplotlib.pyplot as plt
 import numpy as np
 
 from src.pf.ss316l_design.roi_vgg_design import roi_bounding_box
 from src.pf.tasks.stochastic_gradient import (
     run_hard_v2_morphology_observation_5step as short_runner,
+)
+from src.pf.tasks.stochastic_gradient import (
+    run_hard_v2_morphology_observation_30step_2um as thirty_step_runner,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     _morphology_fields,
@@ -18,6 +22,9 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_morphology_observation_5step i
     LEARNING_RATE,
     N_STEPS,
     TWO_UM_UPDATES,
+)
+from src.pf.tasks.stochastic_gradient.run_hard_v2_pv_cet_map_5um import (
+    _style_morphology_axis,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5um import (
     pure_vgg_milestone_update,
@@ -83,6 +90,19 @@ def test_padding_and_five_step_contract_remain_frozen():
     assert pure_vgg_milestone_update(50) == 25
 
 
+def test_morphology_axis_has_frame_without_ticks_or_labels():
+    figure, axis = plt.subplots()
+    try:
+        _style_morphology_axis(axis, show_x=True, show_z=True)
+        assert axis.get_xticks().size == 0
+        assert axis.get_yticks().size == 0
+        assert axis.get_xlabel() == ""
+        assert axis.get_ylabel() == ""
+        assert all(spine.get_visible() for spine in axis.spines.values())
+    finally:
+        plt.close(figure)
+
+
 def test_short_runner_freezes_resolution_specific_update_limits(monkeypatch):
     calls = []
 
@@ -119,3 +139,36 @@ def test_short_runner_freezes_resolution_specific_update_limits(monkeypatch):
         assert settings["morphology_weights"] == (0.5, 1.5, 0.0)
         assert settings["monitor_mask_only"] is True
         assert settings["resume_from"] is None
+
+
+def test_thirty_step_runner_freezes_requested_2um_settings(monkeypatch):
+    calls = []
+
+    def fake_run(output_dir, tesr_path, n_steps, **settings):
+        calls.append((output_dir, tesr_path, n_steps, settings))
+        return {"complete": True}
+
+    module = (
+        "src.pf.tasks.stochastic_gradient."
+        "run_hard_v2_vgg_spatial_induction_50step_5um"
+    )
+    monkeypatch.setattr(thirty_step_runner, "_build_problem", lambda: {})
+    monkeypatch.setattr(f"{module}.run", fake_run)
+
+    assert thirty_step_runner.run("thirty") == {"complete": True}
+    _, tesr_path, n_steps, settings = calls[0]
+    assert tesr_path is None
+    assert n_steps == 14167
+    assert settings["n_updates"] == 30
+    assert settings["snapshot_updates"] == (0, 1, 30)
+    assert settings["learning_rate"] == 0.1
+    assert settings["boundary_beta"] == 10.0
+    assert settings["morphology_weights"] == (0.5, 1.5, 0.0)
+    assert settings["monitor_mask_only"] is True
+    assert settings["resume_from"] is None
+    assert settings["resolution"] == "2um"
+    assert settings["expected_shape"] == (50, 100, 260)
+    assert settings["expected_spacing_um"] == 2.0
+    assert settings["remat_mode"] == "three_level"
+    assert settings["remat_inner_steps"] == 32
+    assert settings["remat_chunks_per_block"] == 64
