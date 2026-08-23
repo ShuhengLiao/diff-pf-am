@@ -207,13 +207,52 @@ def _morphology_fields(problem, result, colors):
     shape = tuple(int(value) for value in problem["shape_zyx"])
     eta = np.asarray(result["eta"])
     eta_grid = eta.reshape((*shape, eta.shape[-1]))
-    liquidus = float(problem["config"].nucleation.liquidus_temperature)
     y_index = int(problem["xz_index"])
-    return _morphology_fields_from_xz(
-        eta_grid[:, y_index, :, :],
+    eta_xz = eta_grid[:, y_index, :, :]
+    melted_xz, morphology_xz = _morphology_observation_masks(problem, result)
+    dominant_xz = np.argmax(eta_xz, axis=-1)
+    boundary = hard_orientation_boundary(dominant_xz, morphology_xz)
+    return {
+        "orientation_rgb": _orientation_rgb(
+            dominant_xz, morphology_xz, melted_xz, colors
+        ),
+        "boundary_rgba": _boundary_rgba(boundary),
+        "melted_xz": melted_xz,
+    }
+
+
+def _morphology_observation_masks(problem, result):
+    """Return native-XZ melt history and final non-liquid morphology masks."""
+    shape = tuple(int(value) for value in problem["shape_zyx"])
+    y_index = int(problem["xz_index"])
+    eta = np.asarray(result["eta"])
+    eta_xz = eta.reshape((*shape, eta.shape[-1]))[:, y_index, :, :]
+    return _morphology_observation_masks_from_xz(
+        eta_xz,
+        np.asarray(result["temperature"]).reshape(shape)[:, y_index, :],
         np.asarray(result["maximum_temperature"]).reshape(shape)[:, y_index, :],
-        liquidus,
-        colors,
+        float(problem["config"].nucleation.liquidus_temperature),
+    )
+
+
+def _morphology_observation_masks_from_xz(
+    eta_xz,
+    final_temperature_xz,
+    maximum_temperature_xz,
+    liquidus,
+):
+    """Return melt history and final non-liquid morphology support."""
+    eta_values = np.asarray(eta_xz)
+    final_temperature = np.asarray(final_temperature_xz)
+    maximum_temperature = np.asarray(maximum_temperature_xz)
+    expected_shape = eta_values.shape[:-1]
+    if final_temperature.shape != expected_shape:
+        raise ValueError("final temperature and eta XZ shapes differ")
+    if maximum_temperature.shape != expected_shape:
+        raise ValueError("maximum temperature and eta XZ shapes differ")
+    return (
+        maximum_temperature >= float(liquidus),
+        final_temperature < float(liquidus),
     )
 
 

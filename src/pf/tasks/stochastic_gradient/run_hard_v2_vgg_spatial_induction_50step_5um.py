@@ -38,7 +38,6 @@ from src.pf.ss316l_design.roi_vgg_design import (
 )
 from src.pf.tasks.stochastic_gradient.hard_v2_real_target_vgg_induction_long import (
     _hard_maximum_xz,
-    _track_xz,
     center_xz_artificial_boundary_mask,
     make_center_xz_thermal_monitor,
     melt_guard_from_xz_maximum,
@@ -58,6 +57,7 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import
 from src.pf.tasks.stochastic_gradient.run_hard_v2_event_time_poc_5um import (
     REMAT_CHUNK_STEPS,
     _hard_counts,
+    _morphology_observation_masks,
     _save_morphology_figure,
     _save_morphology_fields_figure,
 )
@@ -1187,6 +1187,15 @@ def normalize_snapshot_updates(snapshot_updates, *, n_updates):
     return tuple(sorted(set(values)))
 
 
+def pure_vgg_milestone_update(n_updates):
+    """Keep the 50-step midpoint while supporting focused short runs."""
+    if not isinstance(n_updates, int) or isinstance(n_updates, bool):
+        raise TypeError("n_updates must be an integer")
+    if n_updates < 1:
+        raise ValueError("n_updates must be positive")
+    return 25 if n_updates >= 25 else 1
+
+
 def missing_snapshot_updates(snapshot_updates, cached_updates):
     cached = set(cached_updates)
     return tuple(update for update in snapshot_updates if update not in cached)
@@ -2002,8 +2011,12 @@ def run(
     if not _hard_result_valid(initial) or not _hard_result_valid(target):
         raise RuntimeError("Initial or Target hard forward failed software gates")
 
-    initial_melted, initial_solid = _track_xz(initial, shape, liquidus)
-    target_melted, target_solid = _track_xz(target, shape, liquidus)
+    initial_melted, initial_solid = _morphology_observation_masks(
+        problem, initial
+    )
+    target_melted, target_solid = _morphology_observation_masks(
+        target_problem, target
+    )
     fixed_roi = common_fixed_roi(
         initial_melted, initial_solid, target_melted, target_solid
     )
@@ -3616,6 +3629,7 @@ def run(
         analysis_by_update = {
             int(row["update"]): row for row in analysis_history
         }
+        milestone_update = pure_vgg_milestone_update(n_updates)
         target_state = {
             "update": "Target",
             "P_W": float(TARGET_PROCESS[0]),
@@ -3640,7 +3654,9 @@ def run(
         best_state = dict(analysis_by_update[int(best_image["update"])])
         summary["configuration"].update(
             {
-                "objective_identity": "2um_pure_vgg_content_heavy_1_to_3",
+                "objective_identity": (
+                    f"{resolution}_pure_vgg_content_heavy_1_to_3"
+                ),
                 "same_initial_grains": target_problem is problem,
                 "mask_monitor": {
                     "loss": "MSE(current,target)/MSE(initial,target)",
@@ -3652,9 +3668,9 @@ def run(
         )
         summary["milestones"] = {
             "Initial": analysis_by_update[0],
-            "u25": analysis_by_update[25],
+            f"u{milestone_update}": analysis_by_update[milestone_update],
             "Best": best_state,
-            "u50": analysis_by_update[n_updates],
+            f"u{n_updates}": analysis_by_update[n_updates],
             "Target": target_state,
         }
         summary["best"] = {
@@ -3709,7 +3725,9 @@ def run(
         summary["outputs"].update(
             {
                 "monitor_figure": boundary_monitor_figure_path,
-                "snapshot_figure": None,
+                "snapshot_figure": (
+                    snapshot_figure_path if snapshot_panels else None
+                ),
                 "gradient_figure": None,
             }
         )
