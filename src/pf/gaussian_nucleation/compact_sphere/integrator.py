@@ -239,30 +239,9 @@ def make_fractional_subcycled_ac_custom_vjp_integrator(
         start = jnp.asarray(fraction_start, dtype=eta.dtype)
         end = jnp.asarray(fraction_end, dtype=eta.dtype)
 
-        states = [eta]
+        pullbacks = []
         current = eta
         for index in range(substeps):
-            current = _fractional_allen_cahn_substep(
-                index,
-                current,
-                temperature_previous_flat,
-                temperature_next_flat,
-                fixed_parameters,
-                start,
-                end,
-                rhs=rhs,
-                substeps=substeps,
-                dt=dt,
-            )
-            states.append(current)
-
-        eta_cotangent = output_cotangent
-        previous_cotangent = jnp.zeros_like(temperature_previous_flat)
-        next_cotangent = jnp.zeros_like(temperature_next_flat)
-        start_cotangent = jnp.zeros_like(start)
-        end_cotangent = jnp.zeros_like(end)
-        for index in range(substeps - 1, -1, -1):
-
             def one_substep(
                 current_eta,
                 current_previous,
@@ -283,14 +262,22 @@ def make_fractional_subcycled_ac_custom_vjp_integrator(
                     dt=dt,
                 )
 
-            _, pullback = jax.vjp(
+            current, pullback = jax.vjp(
                 one_substep,
-                states[index],
+                current,
                 temperature_previous_flat,
                 temperature_next_flat,
                 start,
                 end,
             )
+            pullbacks.append(pullback)
+
+        eta_cotangent = output_cotangent
+        previous_cotangent = jnp.zeros_like(temperature_previous_flat)
+        next_cotangent = jnp.zeros_like(temperature_next_flat)
+        start_cotangent = jnp.zeros_like(start)
+        end_cotangent = jnp.zeros_like(end)
+        for pullback in reversed(pullbacks):
             (
                 eta_cotangent,
                 previous_add,
