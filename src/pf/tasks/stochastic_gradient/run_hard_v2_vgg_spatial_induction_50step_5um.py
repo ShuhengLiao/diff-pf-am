@@ -92,6 +92,7 @@ MELT_MASK_TAU_K = 2.0
 DEFAULT_MORPHOLOGY_WEIGHTS = (0.5, 0.5, 1.0)
 VGG_ONLY_MORPHOLOGY_WEIGHTS = (1.0, 1.0, 0.0)
 CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS = (0.5, 1.5, 0.0)
+CONTENT_ONLY_VGG_MORPHOLOGY_WEIGHTS = (0.0, 1.0, 0.0)
 
 CSV_FIELDS = (
     "update",
@@ -164,6 +165,22 @@ CROSS_INIT_CSV_FIELDS = CSV_FIELDS + (
     "best_L_VGG_so_far",
 )
 
+CONTENT_ONLY_CSV_FIELDS = CSV_FIELDS + (
+    "mask_hat",
+    "L_opt",
+    "P_W",
+    "v_mm_per_s",
+    "style_hat",
+    "content_hat",
+    "L_content",
+    "boundary_hat",
+    "L_guard",
+    "fired",
+    "blocked",
+    "software_valid",
+    "best_content_so_far",
+)
+
 
 def validate_morphology_weights(weights):
     """Return one of the frozen morphology objectives."""
@@ -172,10 +189,11 @@ def validate_morphology_weights(weights):
         DEFAULT_MORPHOLOGY_WEIGHTS,
         VGG_ONLY_MORPHOLOGY_WEIGHTS,
         CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS,
+        CONTENT_ONLY_VGG_MORPHOLOGY_WEIGHTS,
     ):
         raise ValueError(
             "morphology weights must be (0.5, 0.5, 1.0), "
-            "(1.0, 1.0, 0.0), or (0.5, 1.5, 0.0)"
+            "(1.0, 1.0, 0.0), (0.5, 1.5, 0.0), or (0.0, 1.0, 0.0)"
         )
     return values
 
@@ -186,7 +204,9 @@ def morphology_formula(weights):
         return "0.5*style/S0 + 0.5*content/C0 + boundary/B0"
     if values == VGG_ONLY_MORPHOLOGY_WEIGHTS:
         return "style/S0 + content/C0"
-    return "0.5*style/S0 + 1.5*content/C0"
+    if values == CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS:
+        return "0.5*style/S0 + 1.5*content/C0"
+    return "content/C0"
 
 
 def compose_morphology_loss(weighted_vgg, boundary_mse, boundary_scale, weight):
@@ -388,18 +408,28 @@ def normalized_image_components(
 
 
 def endpoint_image_gate(
-    initial_image_loss, target_image_loss, normalizers, initial_guard
+    initial_image_loss,
+    target_image_loss,
+    normalizers,
+    initial_guard,
+    *,
+    expected_initial=2.0,
 ):
     """Validate image normalization and q0 guard without gating Target melt."""
     scales = np.asarray(normalizers, dtype=np.float64)
+    initial_key = (
+        "initial_image_two"
+        if float(expected_initial) == 2.0
+        else "initial_image_expected"
+    )
     return {
         "target_image_zero": bool(
             abs(float(target_image_loss)) <= TARGET_IMAGE_TOLERANCE
         ),
-        "initial_image_two": bool(
+        initial_key: bool(
             np.isclose(
                 float(initial_image_loss),
-                2.0,
+                float(expected_initial),
                 rtol=INITIAL_IMAGE_RTOL,
                 atol=INITIAL_IMAGE_ATOL,
             )
@@ -642,6 +672,48 @@ def cross_init_history_row(
             "blocked": int(record["blocked_count"]),
             "software_valid": bool(record["software_valid"]),
             "best_L_VGG_so_far": float(best_image["image_loss"]),
+        }
+    )
+    return row
+
+
+def content_only_history_row(
+    update,
+    record,
+    best_image,
+    best_boundary,
+    delta_q=(0.0, 0.0),
+    *,
+    segment_start=0,
+    boundary_beta=10.0,
+    normalizers=(1.0, 1.0, 1.0),
+):
+    """Return the pure-Content trajectory with detached monitors."""
+    row = history_row(
+        update,
+        record,
+        best_image,
+        best_boundary,
+        delta_q=delta_q,
+        segment_start=segment_start,
+        boundary_beta=boundary_beta,
+        normalizers=normalizers,
+    )
+    row.update(
+        {
+            "mask_hat": float(record["mask_hat"]),
+            "L_opt": float(record.get("L_opt", record["total_loss"])),
+            "P_W": float(record["process"][0]),
+            "v_mm_per_s": float(record["process"][1]),
+            "style_hat": float(record["normalized_style"]),
+            "content_hat": float(record["normalized_content"]),
+            "L_content": float(record["image_loss"]),
+            "boundary_hat": float(record["normalized_boundary"]),
+            "L_guard": float(record["melt_guard"]),
+            "fired": int(record["fired_count"]),
+            "blocked": int(record["blocked_count"]),
+            "software_valid": bool(record["software_valid"]),
+            "best_content_so_far": float(best_image["image_loss"]),
         }
     )
     return row
@@ -1569,6 +1641,37 @@ def _save_pure_vgg_loss_figure(path, rows):
     plt.close(figure)
 
 
+def _save_content_only_loss_figure(path, rows):
+    """Plot Content against its Style monitor and as the sole objective."""
+    updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
+    content = np.asarray([row["content_hat"] for row in rows], dtype=np.float64)
+    style = np.asarray([row["style_hat"] for row in rows], dtype=np.float64)
+    if not np.all(np.isfinite(content)) or not np.all(np.isfinite(style)):
+        raise RuntimeError("Content and Style histories must be finite")
+    figure, axes = plt.subplots(
+        1,
+        2,
+        figsize=(180.0 / 25.4, 72.0 / 25.4),
+        gridspec_kw={"wspace": 0.34},
+    )
+    axes[0].plot(
+        updates, content, color="#7B6BA8", linewidth=1.55, label="Content"
+    )
+    axes[0].plot(
+        updates, style, color="#2166AC", linewidth=1.55, label="Style monitor"
+    )
+    axes[0].set_ylabel("Normalized value")
+    axes[0].legend(loc="best", frameon=False)
+    axes[1].plot(updates, content, color="#202124", linewidth=1.7)
+    axes[1].set_ylabel("Content loss")
+    for axis in axes:
+        axis.set_xlim(int(updates.min()), int(updates.max()))
+        axis.set_xlabel("Update")
+        _style_axis(axis)
+    figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
+    plt.close(figure)
+
+
 def _save_pure_vgg_monitor_figure(path, rows):
     """Plot detached spatial monitors and the usable gradient history."""
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
@@ -1628,14 +1731,22 @@ def _save_cross_init_morphology_figure(
     colors,
 ):
     labels = tuple(str(panel[0]) for panel in panels)
-    if (
-        len(labels) != 3
-        or labels[0] != "Initial A"
-        or not labels[1].startswith("Best")
-        or labels[2] != "Target B"
-    ):
+    cross_init_plate = (
+        len(labels) == 3
+        and labels[0] == "Initial A"
+        and labels[1].startswith("Best")
+        and labels[2] == "Target B"
+    )
+    content_only_plate = (
+        len(labels) == 4
+        and labels[0].startswith("Initial")
+        and labels[1].startswith("Scientific Best")
+        and labels[2].startswith("Final")
+        and labels[3] == "Target"
+    )
+    if not cross_init_plate and not content_only_plate:
         raise ValueError(
-            "cross-init morphology plate must be Initial A, Best, Target B"
+            "morphology plate must be a canonical three- or four-state selection"
         )
     field_panels = tuple(
         (
@@ -1676,18 +1787,31 @@ def _cross_init_morphology_fields(problem, result, colors):
     }
 
 
-def _save_cross_init_forward_states(path, problem, panels, colors):
+def _save_cross_init_forward_states(
+    path, problem, panels, colors, *, state_roles=None
+):
     """Persist complete morphology-bearing hard-forward arrays for replotting."""
     labels = tuple(str(panel[0]) for panel in panels)
-    if (
-        len(labels) != 3
-        or labels[0] != "Initial A"
-        or not labels[1].startswith("Best")
-        or labels[2] != "Target B"
-    ):
-        raise ValueError(
-            "cross-init forward states must be Initial A, Best, Target B"
-        )
+    if state_roles is None:
+        if (
+            len(labels) != 3
+            or labels[0] != "Initial A"
+            or not labels[1].startswith("Best")
+            or labels[2] != "Target B"
+        ):
+            raise ValueError(
+                "cross-init forward states must be Initial A, Best, Target B"
+            )
+        schema_version = 1
+    else:
+        state_roles = tuple(str(role) for role in state_roles)
+        if len(state_roles) != len(labels):
+            raise ValueError("state roles must match retained forward states")
+        if sorted(state_roles) != ["best", "final", "initial", "target"]:
+            raise ValueError(
+                "retained states must contain Initial, Best, Final, and Target"
+            )
+        schema_version = 3
     eta = np.stack(
         tuple(np.asarray(panel[2]["eta"]) for panel in panels), axis=0
     )
@@ -1706,8 +1830,13 @@ def _save_cross_init_forward_states(path, problem, panels, colors):
     with temporary.open("wb") as stream:
         np.savez_compressed(
             stream,
-            schema_version=np.asarray(1, dtype=np.int32),
+            schema_version=np.asarray(schema_version, dtype=np.int32),
             labels=np.asarray(labels),
+            **(
+                {"state_roles": np.asarray(state_roles)}
+                if state_roles is not None
+                else {}
+            ),
             processes=processes,
             eta=eta,
             maximum_temperature=maximum_temperature,
@@ -1838,10 +1967,17 @@ def run(
     ):
         raise ValueError("artifact_prefix must be a nonempty string or None")
     morphology_weights = validate_morphology_weights(morphology_weights)
-    if morphology_label not in ("Image", "VGG"):
-        raise ValueError("morphology_label must be Image or VGG")
-    if morphology_label == "VGG" and morphology_weights[2] != 0.0:
-        raise ValueError("the VGG label requires a boundary-zero morphology objective")
+    if morphology_label not in ("Image", "VGG", "Content"):
+        raise ValueError("morphology_label must be Image, VGG, or Content")
+    if morphology_label in ("VGG", "Content") and morphology_weights[2] != 0.0:
+        raise ValueError(
+            "the VGG and Content labels require a boundary-zero objective"
+        )
+    if (
+        morphology_label == "Content"
+        and morphology_weights != CONTENT_ONLY_VGG_MORPHOLOGY_WEIGHTS
+    ):
+        raise ValueError("the Content label requires the content-only objective")
     mask_policy_kind = validate_mask_configuration(
         mask_schedule=mask_schedule,
         fixed_mask_weight=fixed_mask_weight,
@@ -2490,6 +2626,7 @@ def run(
             target_image["image_loss"],
             normalizers,
             initial_guard,
+            expected_initial=sum(morphology_weights),
         ),
         "start_primal_parity": bool(
             np.isclose(start_image, reference_image, rtol=1.0e-5, atol=1.0e-6)
@@ -2880,6 +3017,8 @@ def run(
         row_builder = (
             scheduled_history_row
             if mask_enabled
+            else content_only_history_row
+            if monitor_mask_only and morphology_label == "Content"
             else cross_init_history_row
             if monitor_mask_only
             else history_row
@@ -2909,6 +3048,8 @@ def run(
             fieldnames=(
                 SCHEDULE_CSV_FIELDS
                 if mask_enabled
+                else CONTENT_ONLY_CSV_FIELDS
+                if monitor_mask_only and morphology_label == "Content"
                 else CROSS_INIT_CSV_FIELDS
                 if monitor_mask_only
                 else CSV_FIELDS
@@ -3031,6 +3172,8 @@ def run(
     row_builder = (
         scheduled_history_row
         if mask_enabled
+        else content_only_history_row
+        if monitor_mask_only and morphology_label == "Content"
         else cross_init_history_row
         if monitor_mask_only
         else history_row
@@ -3060,6 +3203,8 @@ def run(
         fieldnames=(
             SCHEDULE_CSV_FIELDS
             if mask_enabled
+            else CONTENT_ONLY_CSV_FIELDS
+            if monitor_mask_only and morphology_label == "Content"
             else CROSS_INIT_CSV_FIELDS
             if monitor_mask_only
             else CSV_FIELDS
@@ -3126,10 +3271,13 @@ def run(
         )
         analysis_history = stitched_history
     if pure_vgg_outputs:
-        _save_pure_vgg_loss_figure(loss_figure_path, analysis_history)
-        _save_pure_vgg_monitor_figure(
-            boundary_monitor_figure_path, analysis_history
-        )
+        if morphology_label == "Content":
+            _save_content_only_loss_figure(loss_figure_path, analysis_history)
+        else:
+            _save_pure_vgg_loss_figure(loss_figure_path, analysis_history)
+            _save_pure_vgg_monitor_figure(
+                boundary_monitor_figure_path, analysis_history
+            )
     elif cross_init_outputs:
         _save_cross_init_loss_figure(loss_figure_path, analysis_history)
         _save_cross_init_monitor_figure(
@@ -3254,11 +3402,27 @@ def run(
         anchor_result = None
         anchor_forward_seconds = 0.0
     if not mask_enabled and not cross_init_outputs and segment_start == 0:
-        morphology_panels = (
-            ("Initial", INITIAL_PROCESS, initial),
-            ("Best", tuple(best_image["process"]), best_result),
-            ("Target", TARGET_PROCESS, target),
-        )
+        if pure_vgg_outputs and morphology_label == "Content":
+            morphology_panels = (
+                ("Initial u0", INITIAL_PROCESS, initial),
+                (
+                    f"Scientific Best u{int(best_image['update'])}",
+                    tuple(best_image["process"]),
+                    best_result,
+                ),
+                (
+                    f"Final u{n_updates}",
+                    tuple(final_record["process"]),
+                    final_result,
+                ),
+                ("Target", TARGET_PROCESS, target),
+            )
+        else:
+            morphology_panels = (
+                ("Initial", INITIAL_PROCESS, initial),
+                ("Best", tuple(best_image["process"]), best_result),
+                ("Target", TARGET_PROCESS, target),
+            )
     elif not mask_enabled and not cross_init_outputs:
         morphology_panels = (
             (
@@ -3271,7 +3435,27 @@ def run(
             ("Target", TARGET_PROCESS, target),
         )
     forward_states_path = None
-    if cross_init_outputs:
+    if pure_vgg_outputs and morphology_label == "Content":
+        forward_states_path = (
+            output / "numpy" / f"{artifact_prefix}_forward_states.npz"
+        )
+        _save_cross_init_forward_states(
+            forward_states_path,
+            problem,
+            morphology_panels,
+            colors,
+            state_roles=("initial", "best", "final", "target"),
+        )
+        from src.pf.tasks.stochastic_gradient.render_cross_init_morphology_forward_states import (
+            render as render_retained_morphology,
+        )
+
+        render_retained_morphology(
+            forward_states_path,
+            morphology_figure_path,
+            panels=("initial", "best", "final", "target"),
+        )
+    elif cross_init_outputs:
         _save_cross_init_morphology_figure(
             morphology_figure_path,
             problem,
@@ -3629,6 +3813,8 @@ def run(
         analysis_by_update = {
             int(row["update"]): row for row in analysis_history
         }
+        content_only = morphology_label == "Content"
+        loss_field = "L_content" if content_only else "L_VGG"
         milestone_update = pure_vgg_milestone_update(n_updates)
         target_state = {
             "update": "Target",
@@ -3640,7 +3826,7 @@ def run(
             "content_loss_raw": float(target_components["content"]),
             "style_hat": float(target_image["normalized_style"]),
             "content_hat": float(target_image["normalized_content"]),
-            "L_VGG": float(target_image["image_loss"]),
+            loss_field: float(target_image["image_loss"]),
             "boundary_hat": float(target_image["normalized_boundary"]),
             "mask_hat": float(target_mask_hat),
             "L_guard": float(target_guard),
@@ -3655,7 +3841,9 @@ def run(
         summary["configuration"].update(
             {
                 "objective_identity": (
-                    f"{resolution}_pure_vgg_content_heavy_1_to_3"
+                    f"{resolution}_pure_content"
+                    if content_only
+                    else f"{resolution}_pure_vgg_content_heavy_1_to_3"
                 ),
                 "same_initial_grains": target_problem is problem,
                 "mask_monitor": {
@@ -3666,18 +3854,29 @@ def run(
                 },
             }
         )
-        summary["milestones"] = {
-            "Initial": analysis_by_update[0],
-            f"u{milestone_update}": analysis_by_update[milestone_update],
-            "Best": best_state,
-            f"u{n_updates}": analysis_by_update[n_updates],
-            "Target": target_state,
-        }
+        summary["milestones"] = (
+            {
+                "Initial": analysis_by_update[0],
+                "u4": analysis_by_update[4],
+                "u10": analysis_by_update[10],
+                "Best": best_state,
+                f"u{n_updates}": analysis_by_update[n_updates],
+                "Target": target_state,
+            }
+            if content_only
+            else {
+                "Initial": analysis_by_update[0],
+                f"u{milestone_update}": analysis_by_update[milestone_update],
+                "Best": best_state,
+                f"u{n_updates}": analysis_by_update[n_updates],
+                "Target": target_state,
+            }
+        )
         summary["best"] = {
             "update": int(best_image["update"]),
             "P_W": float(best_state["P_W"]),
             "v_mm_per_s": float(best_state["v_mm_per_s"]),
-            "L_VGG": float(best_state["L_VGG"]),
+            loss_field: float(best_state[loss_field]),
             "style_hat": float(best_state["style_hat"]),
             "content_hat": float(best_state["content_hat"]),
             "boundary_hat": float(best_state["boundary_hat"]),
@@ -3719,16 +3918,27 @@ def run(
                 morphology_weights[2] == 0.0 and not mask_enabled
             ),
         }
+        if content_only:
+            summary["endpoint_gates"]["style_backward_excluded"] = bool(
+                morphology_weights[0] == 0.0
+            )
         summary["endpoint_gates"]["passed"] = bool(
             all(summary["endpoint_gates"].values())
         )
         summary["outputs"].update(
             {
-                "monitor_figure": boundary_monitor_figure_path,
+                "monitor_figure": (
+                    None if content_only else boundary_monitor_figure_path
+                ),
                 "snapshot_figure": (
                     snapshot_figure_path if snapshot_panels else None
                 ),
                 "gradient_figure": None,
+                **(
+                    {"forward_states": forward_states_path}
+                    if content_only
+                    else {}
+                ),
             }
         )
     if mask_enabled:
