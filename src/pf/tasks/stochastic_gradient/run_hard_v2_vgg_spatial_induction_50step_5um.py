@@ -879,6 +879,22 @@ def save_adam_checkpoint(
     os.replace(temporary, path)
 
 
+def retain_update_checkpoint(latest_path, next_update):
+    """Hard-link one immutable update checkpoint beside the rolling latest file."""
+    latest_path = Path(latest_path)
+    if not isinstance(next_update, int) or isinstance(next_update, bool):
+        raise TypeError("next checkpoint update must be an integer")
+    if next_update <= 0:
+        raise ValueError("next checkpoint update must be positive")
+    stem = latest_path.stem
+    base = stem.removesuffix("_latest")
+    retained = latest_path.with_name(
+        f"{base}_u{next_update:04d}{latest_path.suffix}"
+    )
+    os.link(latest_path, retained)
+    return retained
+
+
 def load_adam_checkpoint(path, configuration):
     with np.load(Path(path), allow_pickle=False) as archive:
         stored_configuration = json.loads(
@@ -1933,6 +1949,7 @@ def run(
     remat_inner_steps=32,
     remat_chunks_per_block=16,
     experiment_metadata=None,
+    retain_update_checkpoints=False,
 ):
     from src.pf.tasks.run_ss316l_roi_vgg_poc_5um import build_poc_problem
 
@@ -1954,6 +1971,8 @@ def run(
         raise ValueError("cross_init_outputs must be a boolean")
     if not isinstance(pure_vgg_outputs, bool):
         raise ValueError("pure_vgg_outputs must be a boolean")
+    if not isinstance(retain_update_checkpoints, bool):
+        raise ValueError("retain_update_checkpoints must be a boolean")
     if resolution not in ("5um", "2um"):
         raise ValueError("resolution must be 5um or 2um")
     if not np.isfinite(expected_spacing_um) or expected_spacing_um <= 0.0:
@@ -3092,6 +3111,20 @@ def run(
             resume_count=resume_count,
             resume_reference=None,
         )
+        if retain_update_checkpoints:
+            retained_checkpoint = retain_update_checkpoint(
+                checkpoint_path, update + 1
+            )
+            print(
+                json.dumps(
+                    {
+                        "event": "checkpoint_retained",
+                        "update": update + 1,
+                        "path": str(retained_checkpoint),
+                    }
+                ),
+                flush=True,
+            )
 
     final_device, final_forward_seconds = _run_compiled(
         hard_compiled, process_from_q(q_device)

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from src.pf.tasks.stochastic_gradient import (
     render_cross_init_morphology_forward_states as retained_renderer,
@@ -20,6 +21,7 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5
     compose_morphology_loss,
     endpoint_image_gate,
     normalized_image_components,
+    retain_update_checkpoint,
 )
 
 
@@ -98,6 +100,17 @@ def test_runner_freezes_fresh_2um_30step_contract(monkeypatch):
     assert settings["remat_mode"] == "three_level"
     assert settings["remat_inner_steps"] == 32
     assert settings["remat_chunks_per_block"] == 64
+    assert settings["retain_update_checkpoints"] is True
+
+
+def test_update_checkpoints_are_numbered_and_never_overwritten(tmp_path):
+    latest = tmp_path / "content_only_beta10_2um_30step_latest.npz"
+    latest.write_bytes(b"update-one")
+    retained = retain_update_checkpoint(latest, 1)
+    assert retained.name == "content_only_beta10_2um_30step_u0001.npz"
+    assert retained.read_bytes() == b"update-one"
+    with pytest.raises(FileExistsError):
+        retain_update_checkpoint(latest, 1)
 
 
 def test_content_loss_and_four_state_morphology_render_from_archive(tmp_path):

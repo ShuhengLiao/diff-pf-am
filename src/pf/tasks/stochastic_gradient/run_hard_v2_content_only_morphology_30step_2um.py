@@ -62,6 +62,7 @@ def run(output_dir, *, sanity_only=False):
         remat_mode="three_level",
         remat_inner_steps=REMAT_INNER_STEPS,
         remat_chunks_per_block=REMAT_CHUNKS_PER_BLOCK,
+        retain_update_checkpoints=True,
         experiment_metadata={
             "fresh_only": True,
             "morphology_observation_fix": True,
@@ -70,6 +71,7 @@ def run(output_dir, *, sanity_only=False):
             "boundary_monitor_only": True,
             "mask_monitor_only": True,
             "melt_guard_unchanged": True,
+            "checkpoint_policy": "rolling_latest_plus_immutable_per_update",
         },
         history_filename="content_only_beta10_2um_30step_trajectory_0000_0030.csv",
         checkpoint_filename="content_only_beta10_2um_30step_latest.npz",
