@@ -114,7 +114,7 @@ def test_strict_best_and_500_update_history_contract():
         validate_complete_history(rows)
 
 
-def test_three_level_remat_matches_two_level_with_remainder_and_gradient():
+def test_remat_levels_match_with_remainder_and_gradient():
     def evaluate(initial, mode):
         def step(value, step_id):
             return 0.97 * value + jnp.sin(0.1 * step_id + value)
@@ -127,18 +127,32 @@ def test_three_level_remat_matches_two_level_with_remainder_and_gradient():
                 inner_steps=4,
                 chunks_per_block=3,
             )
-        return _rematerialized_scan(step, initial, 37, 7)
+        return _rematerialized_scan(
+            step,
+            initial,
+            37,
+            7,
+            checkpoint_step=(mode == "two"),
+        )
 
     initial = jnp.asarray(0.2)
-    left = evaluate(initial, "three")
-    right = evaluate(initial, "two")
-    np.testing.assert_allclose(left, right, rtol=1.0e-6, atol=1.0e-7)
-    np.testing.assert_allclose(
-        jax.grad(lambda value: evaluate(value, "three"))(initial),
-        jax.grad(lambda value: evaluate(value, "two"))(initial),
-        rtol=1.0e-6,
-        atol=1.0e-7,
-    )
+    reference = evaluate(initial, "three")
+    reference_gradient = jax.grad(
+        lambda value: evaluate(value, "three")
+    )(initial)
+    for mode in ("two", "one"):
+        np.testing.assert_allclose(
+            reference,
+            evaluate(initial, mode),
+            rtol=1.0e-6,
+            atol=1.0e-7,
+        )
+        np.testing.assert_allclose(
+            reference_gradient,
+            jax.grad(lambda value: evaluate(value, mode))(initial),
+            rtol=1.0e-6,
+            atol=1.0e-7,
+        )
 
 
 def test_checkpoint_restores_exact_adam_state_and_contiguous_history(tmp_path):

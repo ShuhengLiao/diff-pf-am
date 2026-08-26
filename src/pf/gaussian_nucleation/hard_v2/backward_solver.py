@@ -35,8 +35,15 @@ from src.pf.gaussian_nucleation.hard_v2.state import (
 )
 
 
-def _rematerialized_scan(step, initial, n_steps, chunk_steps):
-    """Run the existing two-level nested checkpoint layout."""
+def _rematerialized_scan(
+    step,
+    initial,
+    n_steps,
+    chunk_steps,
+    *,
+    checkpoint_step=True,
+):
+    """Run a chunk checkpoint with optional nested step checkpoints."""
     total_steps = int(n_steps)
     chunk_size = int(chunk_steps)
     if total_steps <= 0 or chunk_size <= 0:
@@ -46,7 +53,8 @@ def _rematerialized_scan(step, initial, n_steps, chunk_steps):
     def one(carry, step_id):
         return step(carry, step_id), None
 
-    one = jax.checkpoint(one, prevent_cse=True)
+    if checkpoint_step:
+        one = jax.checkpoint(one, prevent_cse=True)
 
     @jax.checkpoint
     def chunk(carry, first_step):
@@ -194,8 +202,10 @@ def make_hard_v2_backward_forward(
         raise ValueError("capacity must lie in [1, accepted candidates]")
     if pf_integrator not in ("baseline", "custom_vjp"):
         raise ValueError("pf_integrator must be 'baseline' or 'custom_vjp'")
-    if remat_mode not in ("two_level", "three_level"):
-        raise ValueError("remat_mode must be 'two_level' or 'three_level'")
+    if remat_mode not in ("one_level", "two_level", "three_level"):
+        raise ValueError(
+            "remat_mode must be 'one_level', 'two_level', or 'three_level'"
+        )
     if int(remat_inner_steps) <= 0 or int(remat_chunks_per_block) <= 0:
         raise ValueError("three-level rematerialization sizes must be positive")
     if pf_integrator == "custom_vjp" and fixed_pf_parameters is None:
@@ -515,6 +525,7 @@ def make_hard_v2_backward_forward(
                 carry,
                 n_steps,
                 remat_chunk_steps,
+                checkpoint_step=(remat_mode == "two_level"),
             )
         (
             final_eta,

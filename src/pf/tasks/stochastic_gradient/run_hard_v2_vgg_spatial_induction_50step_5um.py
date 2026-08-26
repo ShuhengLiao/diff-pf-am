@@ -1977,8 +1977,10 @@ def run(
         raise ValueError("resolution must be 5um or 2um")
     if not np.isfinite(expected_spacing_um) or expected_spacing_um <= 0.0:
         raise ValueError("expected spacing must be positive and finite")
-    if remat_mode not in ("two_level", "three_level"):
-        raise ValueError("remat mode must be two_level or three_level")
+    if remat_mode not in ("one_level", "two_level", "three_level"):
+        raise ValueError(
+            "remat mode must be one_level, two_level, or three_level"
+        )
     if remat_inner_steps <= 0 or remat_chunks_per_block <= 0:
         raise ValueError("remat sizes must be positive")
     if artifact_prefix is not None and (
