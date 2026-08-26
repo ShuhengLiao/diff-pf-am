@@ -2299,24 +2299,25 @@ def run(
     def image_objective(q):
         process = process_from_q(q)
         result = time_forward(process, parameters)
-        rendered = roi_soft_boundary(
-            _eta_xz(result["eta"], shape),
-            fixed_roi_device,
-            bounding_box,
-            beta=boundary_beta,
-        )
-        weighted_vgg, (style_loss, content_loss) = (
-            vgg_bridge.weighted_vgg_loss_with_aux(
-                rendered[None, ...], weights_device
+        with jax.named_scope("terminal_morphology_vgg"):
+            rendered = roi_soft_boundary(
+                _eta_xz(result["eta"], shape),
+                fixed_roi_device,
+                bounding_box,
+                beta=boundary_beta,
             )
-        )
-        boundary_mse = jnp.mean((rendered - target_boundary_device) ** 2)
-        image_loss = compose_morphology_loss(
-            weighted_vgg,
-            boundary_mse,
-            boundary_scale_device,
-            morphology_weights[2],
-        )
+            weighted_vgg, (style_loss, content_loss) = (
+                vgg_bridge.weighted_vgg_loss_with_aux(
+                    rendered[None, ...], weights_device
+                )
+            )
+            boundary_mse = jnp.mean((rendered - target_boundary_device) ** 2)
+            image_loss = compose_morphology_loss(
+                weighted_vgg,
+                boundary_mse,
+                boundary_scale_device,
+                morphology_weights[2],
+            )
         auxiliary = {
             "process": process,
             "style_loss": style_loss,

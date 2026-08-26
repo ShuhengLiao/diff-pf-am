@@ -511,22 +511,23 @@ def make_hard_v2_backward_forward(
                 jnp.maximum(maximum_opportunities, count),
             )
 
-        if remat_mode == "three_level":
-            final = _three_level_rematerialized_scan(
-                one_step,
-                carry,
-                n_steps,
-                inner_steps=remat_inner_steps,
-                chunks_per_block=remat_chunks_per_block,
-            )
-        else:
-            final = _rematerialized_scan(
-                one_step,
-                carry,
-                n_steps,
-                remat_chunk_steps,
-                checkpoint_step=(remat_mode == "two_level"),
-            )
+        with jax.named_scope("pf_checkpoint_scan"):
+            if remat_mode == "three_level":
+                final = _three_level_rematerialized_scan(
+                    one_step,
+                    carry,
+                    n_steps,
+                    inner_steps=remat_inner_steps,
+                    chunks_per_block=remat_chunks_per_block,
+                )
+            else:
+                final = _rematerialized_scan(
+                    one_step,
+                    carry,
+                    n_steps,
+                    remat_chunk_steps,
+                    checkpoint_step=(remat_mode == "two_level"),
+                )
         (
             final_eta,
             final_temperature,

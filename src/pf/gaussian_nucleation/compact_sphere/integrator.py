@@ -87,7 +87,8 @@ def _fractional_subcycled_ac_baseline(
             dt=dt,
         )
 
-    return jax.lax.fori_loop(0, substeps, one_substep, eta)
+    with jax.named_scope("pf_primal"):
+        return jax.lax.fori_loop(0, substeps, one_substep, eta)
 
 
 def make_subcycled_ac_integrator(model_config, sphere_config):
@@ -239,56 +240,58 @@ def make_fractional_subcycled_ac_custom_vjp_integrator(
         start = jnp.asarray(fraction_start, dtype=eta.dtype)
         end = jnp.asarray(fraction_end, dtype=eta.dtype)
 
-        pullbacks = []
-        current = eta
-        for index in range(substeps):
-            def one_substep(
-                current_eta,
-                current_previous,
-                current_next,
-                current_start,
-                current_end,
-            ):
-                return _fractional_allen_cahn_substep(
-                    index,
+        with jax.named_scope("pf_primal_rebuild"):
+            pullbacks = []
+            current = eta
+            for index in range(substeps):
+                def one_substep(
                     current_eta,
                     current_previous,
                     current_next,
-                    fixed_parameters,
                     current_start,
                     current_end,
-                    rhs=rhs,
-                    substeps=substeps,
-                    dt=dt,
+                ):
+                    return _fractional_allen_cahn_substep(
+                        index,
+                        current_eta,
+                        current_previous,
+                        current_next,
+                        fixed_parameters,
+                        current_start,
+                        current_end,
+                        rhs=rhs,
+                        substeps=substeps,
+                        dt=dt,
+                    )
+
+                current, pullback = jax.vjp(
+                    one_substep,
+                    current,
+                    temperature_previous_flat,
+                    temperature_next_flat,
+                    start,
+                    end,
                 )
+                pullbacks.append(pullback)
 
-            current, pullback = jax.vjp(
-                one_substep,
-                current,
-                temperature_previous_flat,
-                temperature_next_flat,
-                start,
-                end,
-            )
-            pullbacks.append(pullback)
-
-        eta_cotangent = output_cotangent
-        previous_cotangent = jnp.zeros_like(temperature_previous_flat)
-        next_cotangent = jnp.zeros_like(temperature_next_flat)
-        start_cotangent = jnp.zeros_like(start)
-        end_cotangent = jnp.zeros_like(end)
-        for pullback in reversed(pullbacks):
-            (
-                eta_cotangent,
-                previous_add,
-                next_add,
-                start_add,
-                end_add,
-            ) = pullback(eta_cotangent)
-            previous_cotangent = previous_cotangent + previous_add
-            next_cotangent = next_cotangent + next_add
-            start_cotangent = start_cotangent + start_add
-            end_cotangent = end_cotangent + end_add
+        with jax.named_scope("pf_reverse"):
+            eta_cotangent = output_cotangent
+            previous_cotangent = jnp.zeros_like(temperature_previous_flat)
+            next_cotangent = jnp.zeros_like(temperature_next_flat)
+            start_cotangent = jnp.zeros_like(start)
+            end_cotangent = jnp.zeros_like(end)
+            for pullback in reversed(pullbacks):
+                (
+                    eta_cotangent,
+                    previous_add,
+                    next_add,
+                    start_add,
+                    end_add,
+                ) = pullback(eta_cotangent)
+                previous_cotangent = previous_cotangent + previous_add
+                next_cotangent = next_cotangent + next_add
+                start_cotangent = start_cotangent + start_add
+                end_cotangent = end_cotangent + end_add
 
         return (
             eta_cotangent,
