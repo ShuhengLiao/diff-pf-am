@@ -218,11 +218,16 @@ def compose_morphology_loss(weighted_vgg, boundary_mse, boundary_scale, weight):
     )
 
 
-def compose_monitor_only_loss(image_loss, melt_guard, mask_hat):
-    """Return pure image-plus-guard loss while exposing a detached mask monitor."""
+def compose_monitor_only_loss(
+    image_loss, melt_guard, mask_hat, *, melt_guard_in_objective=True
+):
+    """Return the configured image objective with detached thermal monitors."""
     image_loss = jnp.asarray(image_loss)
     melt_guard = jnp.asarray(melt_guard, dtype=image_loss.dtype)
-    return image_loss + melt_guard, jax.lax.stop_gradient(
+    total_loss = (
+        image_loss + melt_guard if melt_guard_in_objective else image_loss
+    )
+    return total_loss, jax.lax.stop_gradient(
         jnp.asarray(mask_hat, dtype=image_loss.dtype)
     )
 
@@ -382,6 +387,36 @@ def process_from_q(q):
     return jnp.asarray(INITIAL_PROCESS, dtype=values.dtype) * jnp.exp(values)
 
 
+def fixed_rectangle_observation(shape_zyx, bounding_box, spacing_um):
+    """Return one full rectangular XZ support and its physical cell-edge range."""
+    shape = tuple(int(value) for value in shape_zyx)
+    if len(shape) != 3 or any(value <= 0 for value in shape):
+        raise ValueError("shape_zyx must contain three positive dimensions")
+    if bounding_box is None or len(tuple(bounding_box)) != 4:
+        raise ValueError("fixed observation bbox must contain z0,z1,x0,x1")
+    z0, z1, x0, x1 = (int(value) for value in bounding_box)
+    if not (0 <= z0 < z1 <= shape[0] and 0 <= x0 < x1 <= shape[2]):
+        raise ValueError("fixed observation bbox lies outside the native XZ grid")
+    spacing = np.asarray(spacing_um, dtype=np.float64)
+    if spacing.ndim == 0:
+        z_spacing = x_spacing = float(spacing)
+    elif spacing.shape == (3,):
+        z_spacing = float(spacing[0])
+        x_spacing = float(spacing[2])
+    else:
+        raise ValueError("spacing must be a scalar or a z,y,x triple")
+    if not np.all(np.isfinite((z_spacing, x_spacing))) or min(
+        z_spacing, x_spacing
+    ) <= 0.0:
+        raise ValueError("spacing must be positive and finite")
+    support = np.zeros((shape[0], shape[2]), dtype=bool)
+    support[z0:z1, x0:x1] = True
+    return support, (z0, z1, x0, x1), {
+        "x_um": (x_spacing * x0, x_spacing * x1),
+        "z_um": (z_spacing * z0, z_spacing * z1),
+    }
+
+
 def normalized_image_components(
     style,
     content,
@@ -414,6 +449,7 @@ def endpoint_image_gate(
     initial_guard,
     *,
     expected_initial=2.0,
+    melt_guard_in_objective=True,
 ):
     """Validate image normalization and q0 guard without gating Target melt."""
     scales = np.asarray(normalizers, dtype=np.float64)
@@ -422,7 +458,7 @@ def endpoint_image_gate(
         if float(expected_initial) == 2.0
         else "initial_image_expected"
     )
-    return {
+    checks = {
         "target_image_zero": bool(
             abs(float(target_image_loss)) <= TARGET_IMAGE_TOLERANCE
         ),
@@ -439,25 +475,31 @@ def endpoint_image_gate(
             and np.all(np.isfinite(scales))
             and np.all(scales > 0.0)
         ),
-        "initial_guard_zero": bool(
-            float(initial_guard) <= MELT_GUARD_ZERO_TOLERANCE
-        ),
     }
+    if melt_guard_in_objective:
+        checks["initial_guard_zero"] = bool(
+            float(initial_guard) <= MELT_GUARD_ZERO_TOLERANCE
+        )
+    return checks
 
 
-def _eligible(record):
-    return bool(
+def _eligible(record, *, require_guard_zero=True):
+    eligible = bool(
         record["software_valid"]
         and np.isfinite(float(record["image_loss"]))
         and np.isfinite(float(record["melt_guard"]))
-        and float(record["melt_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
     )
+    if require_guard_zero:
+        eligible = eligible and bool(
+            float(record["melt_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
+        )
+    return eligible
 
 
-def update_best(best, record, update, *, key):
+def update_best(best, record, update, *, key, require_guard_zero=True):
     if key not in ("image_loss", "normalized_boundary"):
         raise ValueError("best key must be image_loss or normalized_boundary")
-    if not _eligible(record):
+    if not _eligible(record, require_guard_zero=require_guard_zero):
         return best, False
     value = float(record[key])
     if best is not None and value >= float(best[key]):
@@ -1197,6 +1239,7 @@ def _hard_record(
     boundary_mask,
     boundary_beta,
     morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
+    melt_guard_in_objective=True,
 ):
     boundary = _boundary_image(
         result["eta"],
@@ -1219,7 +1262,10 @@ def _hard_record(
     return {
         "q": np.asarray(q, dtype=np.float64),
         "process": np.asarray(process_from_q(q), dtype=np.float64),
-        "total_loss": float(normalized["image_loss"] + guard),
+        "total_loss": float(
+            normalized["image_loss"]
+            + (guard if melt_guard_in_objective else 0.0)
+        ),
         "style_loss_raw": float(components["style"]),
         "content_loss_raw": float(components["content"]),
         "boundary_mse_raw": float(boundary_mse),
@@ -1659,6 +1705,66 @@ def _save_pure_vgg_loss_figure(path, rows):
     plt.close(figure)
 
 
+def _save_fixed_rectangle_trajectory_figure(path, rows):
+    """Plot the pure-VGG objective and normalized P/v trajectory."""
+    updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
+    series = (
+        ("normalized_style", "Style", "#2166AC", "-"),
+        ("normalized_content", "Content", "#7B6BA8", "-"),
+        ("image_loss", r"$L_{VGG}$", "#202124", "-"),
+        ("best_image_loss_so_far", "Best so far", "#B23A48", "--"),
+    )
+    figure, axes = plt.subplots(
+        2,
+        1,
+        figsize=(128.0 / 25.4, 105.0 / 25.4),
+        sharex=True,
+        gridspec_kw={"height_ratios": (1.15, 1.0), "hspace": 0.10},
+    )
+    for field, label, color, linestyle in series:
+        values = np.asarray([row[field] for row in rows], dtype=np.float64)
+        if not np.all(np.isfinite(values)):
+            raise RuntimeError(f"fixed-rectangle {field} history must be finite")
+        axes[0].plot(
+            updates,
+            values,
+            color=color,
+            linewidth=1.55,
+            linestyle=linestyle,
+            label=label,
+        )
+    power = np.asarray([row["power_W"] for row in rows], dtype=np.float64)
+    velocity = np.asarray(
+        [row["velocity_mm_per_s"] for row in rows], dtype=np.float64
+    )
+    if not np.all(np.isfinite(power)) or not np.all(np.isfinite(velocity)):
+        raise RuntimeError("fixed-rectangle process trajectory must be finite")
+    axes[1].plot(
+        updates,
+        power / float(INITIAL_PROCESS[0]),
+        color="#2166AC",
+        linewidth=1.55,
+        label=r"$P/P_0$",
+    )
+    axes[1].plot(
+        updates,
+        velocity / float(INITIAL_PROCESS[1]),
+        color="#7B6BA8",
+        linewidth=1.55,
+        label=r"$v/v_0$",
+    )
+    axes[0].set_ylabel("Normalized loss")
+    axes[0].legend(loc="best", ncol=2, frameon=False)
+    axes[1].set_xlabel("Update")
+    axes[1].set_ylabel("Process / initial")
+    axes[1].legend(loc="best", ncol=2, frameon=False)
+    for axis in axes:
+        axis.set_xlim(int(updates.min()), int(updates.max()))
+        _style_axis(axis)
+    figure.savefig(path, dpi=600, bbox_inches="tight", facecolor="white")
+    plt.close(figure)
+
+
 def _save_content_only_loss_figure(path, rows):
     """Plot Content against its Style monitor and as the sole objective."""
     updates = np.asarray([row["update"] for row in rows], dtype=np.int32)
@@ -1952,6 +2058,8 @@ def run(
     remat_inner_steps=32,
     remat_chunks_per_block=16,
     vgg_vertical_flip=False,
+    fixed_observation_bbox=None,
+    melt_guard_in_objective=True,
     experiment_metadata=None,
     retain_update_checkpoints=False,
 ):
@@ -1979,6 +2087,12 @@ def run(
         raise ValueError("retain_update_checkpoints must be a boolean")
     if not isinstance(vgg_vertical_flip, bool):
         raise ValueError("vgg_vertical_flip must be a boolean")
+    if not isinstance(melt_guard_in_objective, bool):
+        raise ValueError("melt_guard_in_objective must be a boolean")
+    if fixed_observation_bbox is not None:
+        fixed_observation_bbox = tuple(fixed_observation_bbox)
+        if len(fixed_observation_bbox) != 4:
+            raise ValueError("fixed observation bbox must contain four indices")
     if resolution not in ("5um", "2um"):
         raise ValueError("resolution must be 5um or 2um")
     if not np.isfinite(expected_spacing_um) or expected_spacing_um <= 0.0:
@@ -2029,6 +2143,8 @@ def run(
         raise ValueError("pure-VGG and cross-init outputs are mutually exclusive")
     if pure_vgg_outputs and resume_from is not None:
         raise ValueError("pure-VGG induction must start from a fresh state")
+    if not melt_guard_in_objective and not monitor_mask_only:
+        raise ValueError("guard-free optimization requires monitor-only masks")
     mask_monitor_enabled = mask_enabled or monitor_mask_only
     if not isinstance(boundary_monitor_figure, bool):
         raise ValueError("boundary_monitor_figure must be a boolean")
@@ -2176,16 +2292,28 @@ def run(
     if not _hard_result_valid(initial) or not _hard_result_valid(target):
         raise RuntimeError("Initial or Target hard forward failed software gates")
 
-    initial_melted, initial_solid = _morphology_observation_masks(
-        problem, initial
-    )
-    target_melted, target_solid = _morphology_observation_masks(
-        target_problem, target
-    )
-    fixed_roi = common_fixed_roi(
-        initial_melted, initial_solid, target_melted, target_solid
-    )
-    bounding_box = roi_bounding_box(fixed_roi, padding=1)
+    if fixed_observation_bbox is None:
+        initial_melted, initial_solid = _morphology_observation_masks(
+            problem, initial
+        )
+        target_melted, target_solid = _morphology_observation_masks(
+            target_problem, target
+        )
+        fixed_roi = common_fixed_roi(
+            initial_melted, initial_solid, target_melted, target_solid
+        )
+        bounding_box = roi_bounding_box(fixed_roi, padding=1)
+        z0, z1, x0, x1 = bounding_box
+        physical_range_um = {
+            "x_um": (spacing_um * x0, spacing_um * x1),
+            "z_um": (spacing_um * z0, spacing_um * z1),
+        }
+        observation_definition = "initial_target_intersection"
+    else:
+        fixed_roi, bounding_box, physical_range_um = fixed_rectangle_observation(
+            shape, fixed_observation_bbox, spacing_um
+        )
+        observation_definition = "fixed_full_rectangle"
     initial_boundary = _boundary_image(
         initial["eta"],
         shape,
@@ -2199,6 +2327,19 @@ def run(
         fixed_roi,
         bounding_box,
         boundary_beta=boundary_beta,
+    )
+    print(
+        json.dumps(
+            {
+                "event": "observation_window",
+                "definition": observation_definition,
+                "bbox_z0_z1_x0_x1": bounding_box,
+                "physical_range_um": physical_range_um,
+                "cell_count": int(np.count_nonzero(fixed_roi)),
+                "native_crop_shape": target_boundary.shape,
+            }
+        ),
+        flush=True,
     )
     configure_vgg_target(
         target_boundary,
@@ -2214,6 +2355,18 @@ def run(
     )
     if not np.all(np.isfinite(normalizers)) or np.any(normalizers <= 0.0):
         raise RuntimeError("S0, C0, and B0 must be positive finite values")
+    print(
+        json.dumps(
+            {
+                "event": "startup_normalizers",
+                "S0": normalizers[0],
+                "C0": normalizers[1],
+                "B0": normalizers[2],
+                "initial_process": INITIAL_PROCESS,
+            }
+        ),
+        flush=True,
+    )
     initial_image = normalized_image_components(
         initial_components["style"],
         initial_components["content"],
@@ -2383,7 +2536,10 @@ def run(
         }
         if monitor_mask_only:
             total_loss, detached_mask_hat = compose_monitor_only_loss(
-                image_loss, melt_guard, mask_hat
+                image_loss,
+                melt_guard,
+                mask_hat,
+                melt_guard_in_objective=melt_guard_in_objective,
             )
             auxiliary.update(
                 {
@@ -2416,6 +2572,17 @@ def run(
             if mask_policy_kind == "fixed"
             else None
         ),
+    )
+    checkpoint_configuration.update(
+        {
+            "fixed_observation_bbox": (
+                list(bounding_box)
+                if fixed_observation_bbox is not None
+                else None
+            ),
+            "melt_guard_in_objective": melt_guard_in_objective,
+            "vgg_vertical_flip": vgg_vertical_flip,
+        }
     )
     optimizer = optax.adam(
         learning_rate, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
@@ -2503,9 +2670,10 @@ def run(
         image_gradient_compiled = jax.jit(
             jax.value_and_grad(image_objective, has_aux=True)
         ).lower(q_device).compile()
-        guard_gradient_compiled = jax.jit(jax.value_and_grad(guard_objective)).lower(
-            q_device
-        ).compile()
+        if melt_guard_in_objective:
+            guard_gradient_compiled = jax.jit(
+                jax.value_and_grad(guard_objective)
+            ).lower(q_device).compile()
         mask_forward_compiled = jax.jit(mask_objective).lower(q_device).compile()
     else:
         gradient_compiled = jax.jit(
@@ -2562,21 +2730,35 @@ def run(
 
     def run_monitor_only_gradients(q):
         image_result, image_elapsed = _run_compiled(image_gradient_compiled, q)
-        guard_result, guard_elapsed = _run_compiled(guard_gradient_compiled, q)
         mask_result, mask_elapsed = _run_compiled(mask_forward_compiled, q)
         (image_value, image_gradient) = image_result
         image_loss, image_auxiliary = image_value
-        guard_value, guard_gradient = guard_result
         mask_hat, mask_auxiliary = mask_result
-        if not np.isclose(
-            float(mask_auxiliary["melt_guard"]),
-            float(guard_value),
-            rtol=1.0e-6,
-            atol=1.0e-8,
-        ):
-            raise RuntimeError("monitor mask and guard primals disagree")
-        optimizer_gradient = image_gradient + guard_gradient
-        L_opt = image_loss + guard_value
+        guard_value = mask_auxiliary["melt_guard"]
+        guard_gradient = None
+        guard_elapsed = 0.0
+        if melt_guard_in_objective:
+            guard_result, guard_elapsed = _run_compiled(
+                guard_gradient_compiled, q
+            )
+            guard_value, guard_gradient = guard_result
+            if not np.isclose(
+                float(mask_auxiliary["melt_guard"]),
+                float(guard_value),
+                rtol=1.0e-6,
+                atol=1.0e-8,
+            ):
+                raise RuntimeError("monitor mask and guard primals disagree")
+        optimizer_gradient = (
+            image_gradient + guard_gradient
+            if melt_guard_in_objective
+            else image_gradient
+        )
+        L_opt = (
+            image_loss + guard_value
+            if melt_guard_in_objective
+            else image_loss
+        )
         auxiliary = {
             **image_auxiliary,
             **mask_auxiliary,
@@ -2589,11 +2771,16 @@ def run(
             ),
             "L_opt": L_opt,
             "image_gradient_diagnostic": image_gradient,
-            "guard_gradient_diagnostic": guard_gradient,
             "image_gradient_runtime_seconds": image_elapsed,
-            "guard_gradient_runtime_seconds": guard_elapsed,
             "mask_forward_runtime_seconds": mask_elapsed,
         }
+        if melt_guard_in_objective:
+            auxiliary.update(
+                {
+                    "guard_gradient_diagnostic": guard_gradient,
+                    "guard_gradient_runtime_seconds": guard_elapsed,
+                }
+            )
         return (
             (L_opt, auxiliary),
             optimizer_gradient,
@@ -2628,6 +2815,7 @@ def run(
         boundary_mask=boundary_mask,
         boundary_beta=boundary_beta,
         morphology_weights=morphology_weights,
+        melt_guard_in_objective=melt_guard_in_objective,
     )
     normalizers_match_expected = True
     if expected_normalizers is not None:
@@ -2663,6 +2851,7 @@ def run(
             normalizers,
             initial_guard,
             expected_initial=sum(morphology_weights),
+            melt_guard_in_objective=melt_guard_in_objective,
         ),
         "start_primal_parity": bool(
             np.isclose(start_image, reference_image, rtol=1.0e-5, atol=1.0e-6)
@@ -2780,7 +2969,11 @@ def run(
                     np.isclose(
                         float(start_auxiliary["L_opt"]),
                         float(start_auxiliary["image_loss"])
-                        + float(start_auxiliary["melt_guard"]),
+                        + (
+                            float(start_auxiliary["melt_guard"])
+                            if melt_guard_in_objective
+                            else 0.0
+                        ),
                         rtol=1.0e-6,
                         atol=1.0e-8,
                     )
@@ -2810,17 +3003,35 @@ def run(
                     )
                     > 0.0
                 ),
-                "guard_gradient_finite": bool(
-                    np.all(
-                        np.isfinite(
-                            np.asarray(
-                                start_auxiliary["guard_gradient_diagnostic"]
-                            )
-                        )
-                    )
-                ),
             }
         )
+        if melt_guard_in_objective:
+            gate_checks["guard_gradient_finite"] = bool(
+                np.all(
+                    np.isfinite(
+                        np.asarray(
+                            start_auxiliary["guard_gradient_diagnostic"]
+                        )
+                    )
+                )
+            )
+        else:
+            gate_checks.update(
+                {
+                    "optimizer_gradient_is_pure_vgg": bool(
+                        np.array_equal(
+                            start_gradient_host,
+                            np.asarray(
+                                start_auxiliary["image_gradient_diagnostic"],
+                                dtype=np.float64,
+                            ),
+                        )
+                    ),
+                    "melt_guard_monitor_finite": bool(
+                        np.isfinite(float(start_auxiliary["melt_guard"]))
+                    ),
+                }
+            )
     if start_update == 0 and mask_monitor_enabled:
         gate_checks.update(
             {
@@ -2880,11 +3091,19 @@ def run(
         "target_through_thickness_diagnostic_only": target_melt["touches_bottom"],
         "start_update": start_update,
         "start_gradient": start_gradient_host,
+        "start_gradient_physical": (
+            start_gradient_host
+            / np.asarray(process_from_q(start_q_host), dtype=np.float64)
+        ),
         "start_gradient_norm": float(np.linalg.norm(start_gradient_host)),
         "start_gradient_runtime_seconds": pending_elapsed,
         "roi_cell_count": int(np.count_nonzero(fixed_roi)),
         "roi_fraction_of_xz": float(np.mean(fixed_roi)),
         "roi_bounding_box_z0_z1_x0_x1": bounding_box,
+        "roi_definition": observation_definition,
+        "roi_physical_range_um": physical_range_um,
+        "native_boundary_crop_shape": target_boundary.shape,
+        "melt_guard_in_objective": melt_guard_in_objective,
         "vgg": vgg_bridge.metadata(),
     }
     if mask_enabled:
@@ -2917,19 +3136,24 @@ def run(
             "start_image_gradient": np.asarray(
                 start_auxiliary["image_gradient_diagnostic"]
             ),
-            "start_guard_gradient": np.asarray(
-                start_auxiliary["guard_gradient_diagnostic"]
-            ),
             "start_image_gradient_runtime_seconds": float(
                 start_auxiliary["image_gradient_runtime_seconds"]
-            ),
-            "start_guard_gradient_runtime_seconds": float(
-                start_auxiliary["guard_gradient_runtime_seconds"]
             ),
             "start_mask_forward_runtime_seconds": float(
                 start_auxiliary["mask_forward_runtime_seconds"]
             ),
         }
+        if melt_guard_in_objective:
+            gate_report["mask_monitor"].update(
+                {
+                    "start_guard_gradient": np.asarray(
+                        start_auxiliary["guard_gradient_diagnostic"]
+                    ),
+                    "start_guard_gradient_runtime_seconds": float(
+                        start_auxiliary["guard_gradient_runtime_seconds"]
+                    ),
+                }
+            )
     if start_update == 0:
         gate_report.update(
             {
@@ -3022,10 +3246,18 @@ def run(
             morphology_weights,
         )
         best_image, image_refreshed = update_best(
-            best_image, record, update, key="image_loss"
+            best_image,
+            record,
+            update,
+            key="image_loss",
+            require_guard_zero=melt_guard_in_objective,
         )
         best_boundary, boundary_refreshed = update_best(
-            best_boundary, record, update, key="normalized_boundary"
+            best_boundary,
+            record,
+            update,
+            key="normalized_boundary",
+            require_guard_zero=melt_guard_in_objective,
         )
         if mask_enabled:
             best_opt, _ = update_scalar_best(
@@ -3035,7 +3267,7 @@ def run(
                 best_mask, record, update, key="mask_hat"
             )
         if best_image is None or best_boundary is None:
-            raise RuntimeError("segment start did not establish guard-zero best records")
+            raise RuntimeError("segment start did not establish valid best records")
         if image_refreshed:
             image_refreshes.append(
                 {"update": update, "image_loss": record["image_loss"]}
@@ -3161,6 +3393,7 @@ def run(
         boundary_mask=boundary_mask,
         boundary_beta=boundary_beta,
         morphology_weights=morphology_weights,
+        melt_guard_in_objective=melt_guard_in_objective,
     )
     if mask_monitor_enabled:
         final_mask_device, _ = _run_compiled(mask_forward_compiled, q_device)
@@ -3184,12 +3417,20 @@ def run(
                 "L_opt": float(
                     final_record["image_loss"]
                     + final_lambda * final_mask_hat
-                    + final_record["melt_guard"]
+                    + (
+                        final_record["melt_guard"]
+                        if melt_guard_in_objective
+                        else 0.0
+                    )
                 ),
                 "total_loss": float(
                     final_record["image_loss"]
                     + final_lambda * final_mask_hat
-                    + final_record["melt_guard"]
+                    + (
+                        final_record["melt_guard"]
+                        if melt_guard_in_objective
+                        else 0.0
+                    )
                 ),
                 "image_gradient": None,
                 "mask_gradient": None,
@@ -3197,10 +3438,18 @@ def run(
             }
         )
     best_image, image_refreshed = update_best(
-        best_image, final_record, n_updates, key="image_loss"
+        best_image,
+        final_record,
+        n_updates,
+        key="image_loss",
+        require_guard_zero=melt_guard_in_objective,
     )
     best_boundary, boundary_refreshed = update_best(
-        best_boundary, final_record, n_updates, key="normalized_boundary"
+        best_boundary,
+        final_record,
+        n_updates,
+        key="normalized_boundary",
+        require_guard_zero=melt_guard_in_objective,
     )
     if mask_enabled:
         best_opt, _ = update_scalar_best(best_opt, final_record, n_updates, key="L_opt")
@@ -3290,6 +3539,7 @@ def run(
         boundary_mask=boundary_mask,
         boundary_beta=boundary_beta,
         morphology_weights=morphology_weights,
+        melt_guard_in_objective=melt_guard_in_objective,
     )
     if not np.isclose(
         best_record["image_loss"], best_image["image_loss"], rtol=1.0e-5, atol=1.0e-6
@@ -3321,7 +3571,11 @@ def run(
         )
         analysis_history = stitched_history
     if pure_vgg_outputs:
-        if morphology_label == "Content":
+        if fixed_observation_bbox is not None:
+            _save_fixed_rectangle_trajectory_figure(
+                loss_figure_path, analysis_history
+            )
+        elif morphology_label == "Content":
             _save_content_only_loss_figure(loss_figure_path, analysis_history)
         else:
             _save_pure_vgg_loss_figure(loss_figure_path, analysis_history)
@@ -3452,7 +3706,9 @@ def run(
         anchor_result = None
         anchor_forward_seconds = 0.0
     if not mask_enabled and not cross_init_outputs and segment_start == 0:
-        if pure_vgg_outputs and morphology_label == "Content":
+        if pure_vgg_outputs and (
+            morphology_label == "Content" or fixed_observation_bbox is not None
+        ):
             morphology_panels = (
                 ("Initial u0", INITIAL_PROCESS, initial),
                 (
@@ -3485,7 +3741,9 @@ def run(
             ("Target", TARGET_PROCESS, target),
         )
     forward_states_path = None
-    if pure_vgg_outputs and morphology_label == "Content":
+    if pure_vgg_outputs and (
+        morphology_label == "Content" or fixed_observation_bbox is not None
+    ):
         forward_states_path = (
             output / "numpy" / f"{artifact_prefix}_forward_states.npz"
         )
@@ -3650,6 +3908,7 @@ def run(
             "morphology_label": morphology_label,
             "morphology_weights": morphology_weights,
             "boundary_monitor_only": morphology_weights[2] == 0.0,
+            "melt_guard_in_objective": melt_guard_in_objective,
             "resolution": resolution,
             "shape_zyx": shape,
             "spacing_um": spacing_um,
@@ -3673,9 +3932,12 @@ def run(
         "pipeline_gate": gate_report,
         "normalizers": {"S0": normalizers[0], "C0": normalizers[1], "B0": normalizers[2]},
         "roi": {
+            "definition": observation_definition,
             "cell_count": int(np.count_nonzero(fixed_roi)),
             "fraction_of_xz": float(np.mean(fixed_roi)),
             "bounding_box_z0_z1_x0_x1": bounding_box,
+            "physical_range_um": physical_range_um,
+            "native_boundary_crop_shape": target_boundary.shape,
         },
         "initial": analysis_history[0],
         "physical_initial_diagnostic": {
@@ -3716,7 +3978,12 @@ def run(
             ),
         },
         "initial_to_best_image_improvement_fraction": (initial_loss - best_loss) / initial_loss,
-        "all_scientific_best_guards_zero": best_image["melt_guard"] <= MELT_GUARD_ZERO_TOLERANCE,
+        "melt_guard_enters_best_selection": melt_guard_in_objective,
+        "all_scientific_best_guards_zero": (
+            best_image["melt_guard"] <= MELT_GUARD_ZERO_TOLERANCE
+            if melt_guard_in_objective
+            else None
+        ),
         "maximum_observed_opportunities": max(row["maximum_opportunities"] for row in history),
         "history_row_count": len(history),
         "gradient_call_count": n_updates - segment_start,
@@ -3776,7 +4043,10 @@ def run(
             "boundary_hat": float(target_image["normalized_boundary"]),
             "mask_hat": float(target_mask_hat),
             "L_guard": float(target_guard),
-            "L_opt": float(target_image["image_loss"] + target_guard),
+            "L_opt": float(
+                target_image["image_loss"]
+                + (target_guard if melt_guard_in_objective else 0.0)
+            ),
             "fired": int(_hard_counts(target)["fired_count"]),
             "blocked": int(_hard_counts(target)["blocked_count"]),
             "software_valid": True,
@@ -3881,7 +4151,10 @@ def run(
             "boundary_hat": float(target_image["normalized_boundary"]),
             "mask_hat": float(target_mask_hat),
             "L_guard": float(target_guard),
-            "L_opt": float(target_image["image_loss"] + target_guard),
+            "L_opt": float(
+                target_image["image_loss"]
+                + (target_guard if melt_guard_in_objective else 0.0)
+            ),
             "fired": int(_hard_counts(target)["fired_count"]),
             "blocked": int(_hard_counts(target)["blocked_count"]),
             "melt_x_extent_um": float(target_melt["melt_x_extent_um"]),
@@ -3917,6 +4190,15 @@ def run(
             if content_only
             else {
                 "Initial": analysis_by_update[0],
+                "u4": analysis_by_update[4],
+                "u10": analysis_by_update[10],
+                "Best": best_state,
+                f"u{n_updates}": analysis_by_update[n_updates],
+                "Target": target_state,
+            }
+            if fixed_observation_bbox is not None
+            else {
+                "Initial": analysis_by_update[0],
                 f"u{milestone_update}": analysis_by_update[milestone_update],
                 "Best": best_state,
                 f"u{n_updates}": analysis_by_update[n_updates],
@@ -3934,6 +4216,15 @@ def run(
             "mask_hat": float(best_state["mask_hat"]),
             "L_guard": float(best_state["L_guard"]),
         }
+        eligible_minimum_rows = [
+            row
+            for row in analysis_history
+            if bool(row["software_valid"])
+            and (
+                not melt_guard_in_objective
+                or float(row["melt_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
+            )
+        ]
         summary["endpoint_gates"] = {
             "expected_state_count": len(history) == n_updates + 1,
             "expected_gradient_count": sum(
@@ -3953,22 +4244,26 @@ def run(
                     "gradient_runtime_seconds",
                 )
             ),
-            "scientific_best_guard_zero": bool(
-                float(best_state["L_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
-            ),
             "scientific_best_software_valid": bool(best_state["software_valid"]),
             "earliest_minimum": int(best_image["update"])
             == min(
                 int(row["update"])
-                for row in analysis_history
-                if bool(row["software_valid"])
-                and float(row["melt_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
-                and float(row["image_loss"]) == float(best_image["image_loss"])
+                for row in eligible_minimum_rows
+                if float(row["image_loss"]) == float(best_image["image_loss"])
             ),
             "monitor_terms_excluded": bool(
-                morphology_weights[2] == 0.0 and not mask_enabled
+                morphology_weights[2] == 0.0
+                and not mask_enabled
             ),
         }
+        if melt_guard_in_objective:
+            summary["endpoint_gates"]["scientific_best_guard_zero"] = bool(
+                float(best_state["L_guard"]) <= MELT_GUARD_ZERO_TOLERANCE
+            )
+        else:
+            summary["endpoint_gates"][
+                "melt_guard_excluded_from_best_selection"
+            ] = True
         if content_only:
             summary["endpoint_gates"]["style_backward_excluded"] = bool(
                 morphology_weights[0] == 0.0
@@ -3979,7 +4274,9 @@ def run(
         summary["outputs"].update(
             {
                 "monitor_figure": (
-                    None if content_only else boundary_monitor_figure_path
+                    None
+                    if content_only or fixed_observation_bbox is not None
+                    else boundary_monitor_figure_path
                 ),
                 "snapshot_figure": (
                     snapshot_figure_path if snapshot_panels else None
@@ -3987,7 +4284,7 @@ def run(
                 "gradient_figure": None,
                 **(
                     {"forward_states": forward_states_path}
-                    if content_only
+                    if content_only or fixed_observation_bbox is not None
                     else {}
                 ),
             }
