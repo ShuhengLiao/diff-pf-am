@@ -750,7 +750,7 @@ def frozen_normalization_scales(vgg_losses, mask_losses):
     }
 
 
-def configure_vgg_target(target_boundary, device="cpu"):
+def configure_vgg_target(target_boundary, device="cpu", *, vertical_flip=False):
     """Configure the existing fixed-target VGG bridge for one XZ section."""
     target = np.asarray(target_boundary, dtype=np.float32)
     if target.ndim != 2:
@@ -760,6 +760,7 @@ def configure_vgg_target(target_boundary, device="cpu"):
         device=device,
         input_shape=vgg_config.VGG_INPUT_SHAPE,
         microbatch=1,
+        vertical_flip=vertical_flip,
     )
 
 

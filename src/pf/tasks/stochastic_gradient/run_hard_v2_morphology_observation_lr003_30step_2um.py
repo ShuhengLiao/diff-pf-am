@@ -79,6 +79,7 @@ def run(output_dir, *, sanity_only=False):
         remat_chunk_steps=PRODUCTION_REMAT_CHUNK_STEPS,
         remat_inner_steps=REMAT_INNER_STEPS,
         remat_chunks_per_block=REMAT_CHUNKS_PER_BLOCK,
+        vgg_vertical_flip=True,
         retain_update_checkpoints=True,
         experiment_metadata={
             "fresh_only": True,
@@ -90,6 +91,7 @@ def run(output_dir, *, sanity_only=False):
             "melt_guard_unchanged": True,
             "precision": "global_fp32",
             "remat": "two_level/320",
+            "vgg_vertical_flip": True,
             "checkpoint_policy": "rolling_latest_plus_immutable_per_update",
         },
         history_filename=(

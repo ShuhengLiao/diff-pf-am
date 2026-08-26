@@ -50,9 +50,11 @@ def test_runner_uses_fp32_two_level_320_and_retains_update_checkpoints(
     assert settings["remat_chunk_steps"] == 320
     assert settings["remat_inner_steps"] == 32
     assert settings["remat_chunks_per_block"] == 64
+    assert settings["vgg_vertical_flip"] is True
     assert settings["retain_update_checkpoints"] is True
     assert settings["experiment_metadata"]["precision"] == "global_fp32"
     assert settings["experiment_metadata"]["remat"] == "two_level/320"
+    assert settings["experiment_metadata"]["vgg_vertical_flip"] is True
     assert capsys.readouterr().out.splitlines() == [
         "precision: global FP32",
         "remat: two_level/320",

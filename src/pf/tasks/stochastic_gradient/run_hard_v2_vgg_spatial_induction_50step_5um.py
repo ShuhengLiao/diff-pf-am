@@ -1951,6 +1951,7 @@ def run(
     remat_chunk_steps=REMAT_CHUNK_STEPS,
     remat_inner_steps=32,
     remat_chunks_per_block=16,
+    vgg_vertical_flip=False,
     experiment_metadata=None,
     retain_update_checkpoints=False,
 ):
@@ -1976,6 +1977,8 @@ def run(
         raise ValueError("pure_vgg_outputs must be a boolean")
     if not isinstance(retain_update_checkpoints, bool):
         raise ValueError("retain_update_checkpoints must be a boolean")
+    if not isinstance(vgg_vertical_flip, bool):
+        raise ValueError("vgg_vertical_flip must be a boolean")
     if resolution not in ("5um", "2um"):
         raise ValueError("resolution must be 5um or 2um")
     if not np.isfinite(expected_spacing_um) or expected_spacing_um <= 0.0:
@@ -2197,7 +2200,11 @@ def run(
         bounding_box,
         boundary_beta=boundary_beta,
     )
-    configure_vgg_target(target_boundary, device="cpu")
+    configure_vgg_target(
+        target_boundary,
+        device="cpu",
+        vertical_flip=vgg_vertical_flip,
+    )
     initial_components = vgg_bridge.components_np(initial_boundary[None, ...])
     target_components = vgg_bridge.components_np(target_boundary[None, ...])
     boundary0 = _boundary_mse(initial_boundary, target_boundary)

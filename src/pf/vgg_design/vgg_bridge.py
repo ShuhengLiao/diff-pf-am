@@ -42,6 +42,7 @@ def configure(
     device="cuda",
     input_shape=config.VGG_INPUT_SHAPE,
     microbatch=config.DEFAULT_MICROBATCH,
+    vertical_flip=False,
 ):
     """Set the fixed target and clear all cached Torch features."""
     global _SETTINGS
@@ -56,12 +57,14 @@ def configure(
     microbatch = int(microbatch)
     if microbatch < 1:
         raise ValueError("microbatch must be positive")
+    vertical_flip = bool(vertical_flip)
     clear_runtime_cache()
     _SETTINGS = {
         "target": onp.array(target, copy=True),
         "device": str(device),
         "input_shape": input_shape,
         "microbatch": microbatch,
+        "vertical_flip": vertical_flip,
     }
 
 
@@ -111,8 +114,16 @@ def _load_torchvision_model():
     return torch, model, device, str(VGG19_Weights.DEFAULT)
 
 
-def _prepare_images(torch, boundaries, input_shape, device):
+def _prepare_images(
+    torch,
+    boundaries,
+    input_shape,
+    device,
+    vertical_flip=False,
+):
     values = boundaries.clamp(0.0, 1.0)[:, None]
+    if vertical_flip:
+        values = torch.flip(values, dims=(2,))
     values = torch.nn.functional.interpolate(
         values,
         size=input_shape,
@@ -234,6 +245,7 @@ def _ensure_cache():
                 target[start:stop],
                 settings["input_shape"],
                 device,
+                settings["vertical_flip"],
             )
             features = _extract_features(model, images)
             for name in config.STYLE_LAYERS:
@@ -310,6 +322,7 @@ def _torch_components_and_grad(
                 batch,
                 settings["input_shape"],
                 cache["device"],
+                settings["vertical_flip"],
             )
             candidate_features = _extract_features(cache["model"], images)
             target_style_grams = {
@@ -435,6 +448,7 @@ def layer_components_np(boundaries, *, reference_boundaries=None):
                 ),
                 settings["input_shape"],
                 cache["device"],
+                settings["vertical_flip"],
             )
             candidate_features = _extract_features(
                 cache["model"], candidate_images
@@ -462,6 +476,7 @@ def layer_components_np(boundaries, *, reference_boundaries=None):
                     ),
                     settings["input_shape"],
                     cache["device"],
+                    settings["vertical_flip"],
                 )
                 reference_features = _extract_features(
                     cache["model"], reference_images
@@ -646,6 +661,7 @@ def metadata():
         "target_shape": list(settings["target"].shape),
         "input_shape": list(settings["input_shape"]),
         "microbatch": settings["microbatch"],
+        "vertical_flip": settings["vertical_flip"],
         "feature_shapes": cache["feature_shapes"],
         "target_cache": "style_grams_and_content_features",
         "feature_mask": False,
