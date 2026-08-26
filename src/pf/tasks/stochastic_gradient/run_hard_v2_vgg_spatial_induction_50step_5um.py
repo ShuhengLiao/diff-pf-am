@@ -788,6 +788,8 @@ def adam_checkpoint_configuration(
     normalizers,
     morphology_weights=DEFAULT_MORPHOLOGY_WEIGHTS,
     mask_policy=None,
+    remat_mode="two_level",
+    remat_chunk_steps=REMAT_CHUNK_STEPS,
 ):
     weights = validate_morphology_weights(morphology_weights)
     configuration = {
@@ -805,8 +807,8 @@ def adam_checkpoint_configuration(
         "image_loss": morphology_formula(weights),
         "pf_integrator": "custom_vjp",
         "backward_kind": "time_only",
-        "remat_mode": "two_level",
-        "remat_chunk_steps": REMAT_CHUNK_STEPS,
+        "remat_mode": str(remat_mode),
+        "remat_chunk_steps": int(remat_chunk_steps),
         "adam": {
             "learning_rate": float(learning_rate),
             "beta1": BETA1,
@@ -1946,6 +1948,7 @@ def run(
     expected_shape=None,
     expected_spacing_um=5.0,
     remat_mode="two_level",
+    remat_chunk_steps=REMAT_CHUNK_STEPS,
     remat_inner_steps=32,
     remat_chunks_per_block=16,
     experiment_metadata=None,
@@ -1981,6 +1984,8 @@ def run(
         raise ValueError(
             "remat mode must be one_level, two_level, or three_level"
         )
+    if not isinstance(remat_chunk_steps, int) or remat_chunk_steps <= 0:
+        raise ValueError("remat chunk steps must be a positive integer")
     if remat_inner_steps <= 0 or remat_chunks_per_block <= 0:
         raise ValueError("remat sizes must be positive")
     if artifact_prefix is not None and (
@@ -2287,7 +2292,7 @@ def run(
         capacity=CAPACITY,
         backward_kind="time_only",
         q_occ_max=Q_OCC_MAX,
-        remat_chunk_steps=REMAT_CHUNK_STEPS,
+        remat_chunk_steps=remat_chunk_steps,
         remat_mode=remat_mode,
         remat_inner_steps=remat_inner_steps,
         remat_chunks_per_block=remat_chunks_per_block,
@@ -2392,6 +2397,8 @@ def run(
         boundary_beta=boundary_beta,
         normalizers=normalizers,
         morphology_weights=morphology_weights,
+        remat_mode=remat_mode,
+        remat_chunk_steps=remat_chunk_steps,
         mask_policy=(
             {
                 "kind": "fixed",
@@ -3643,6 +3650,7 @@ def run(
             "backward_kind": "time_only",
             "rematerialization": {
                 "mode": remat_mode,
+                "chunk_steps": int(remat_chunk_steps),
                 "inner_steps": int(remat_inner_steps),
                 "chunks_per_block": int(remat_chunks_per_block),
             },

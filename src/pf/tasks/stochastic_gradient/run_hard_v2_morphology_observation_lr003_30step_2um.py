@@ -12,12 +12,22 @@ LEARNING_RATE = 0.03
 BOUNDARY_BETA = 10.0
 SHAPE_ZYX = (50, 100, 260)
 SPACING_UM = 2.0
+PRODUCTION_REMAT_MODE = "two_level"
+PRODUCTION_REMAT_CHUNK_STEPS = 320
 REMAT_INNER_STEPS = 32
 REMAT_CHUNKS_PER_BLOCK = 64
 EXPECTED_BANK_SHA256 = (
     "c78312d2931b8413ef0369c31fac1b44659e23dda80f64a1db2b992d33f7e20e"
 )
 ARTIFACT_PREFIX = "morphology_observation_beta10_lr003_2um_30step"
+
+
+def _configure_global_fp32():
+    import jax
+
+    jax.config.update("jax_enable_x64", False)
+    if jax.config.jax_enable_x64:
+        raise RuntimeError("2 um production requires global FP32")
 
 
 def _build_problem():
@@ -30,11 +40,17 @@ def _build_problem():
 
 def run(output_dir, *, sanity_only=False):
     """Run the frozen fresh-only lr=0.03 trajectory without a resume path."""
+    _configure_global_fp32()
     from src.pf.tasks.stochastic_gradient.run_hard_v2_vgg_spatial_induction_50step_5um import (
         CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS,
         run as run_spatial_induction,
     )
 
+    print("precision: global FP32", flush=True)
+    print(
+        f"remat: {PRODUCTION_REMAT_MODE}/{PRODUCTION_REMAT_CHUNK_STEPS}",
+        flush=True,
+    )
     return run_spatial_induction(
         output_dir,
         None,
@@ -59,7 +75,8 @@ def run(output_dir, *, sanity_only=False):
         resolution="2um",
         expected_shape=SHAPE_ZYX,
         expected_spacing_um=SPACING_UM,
-        remat_mode="three_level",
+        remat_mode=PRODUCTION_REMAT_MODE,
+        remat_chunk_steps=PRODUCTION_REMAT_CHUNK_STEPS,
         remat_inner_steps=REMAT_INNER_STEPS,
         remat_chunks_per_block=REMAT_CHUNKS_PER_BLOCK,
         retain_update_checkpoints=True,
@@ -71,6 +88,8 @@ def run(output_dir, *, sanity_only=False):
             "boundary_monitor_only": True,
             "mask_monitor_only": True,
             "melt_guard_unchanged": True,
+            "precision": "global_fp32",
+            "remat": "two_level/320",
             "checkpoint_policy": "rolling_latest_plus_immutable_per_update",
         },
         history_filename=(
