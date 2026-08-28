@@ -338,7 +338,7 @@ def _build_experiment(
     configure_vgg_target(target_boundary, device="cpu", vertical_flip=True)
     initial_components = vgg_bridge.components_np(initial_boundary[None, ...])
     target_components = vgg_bridge.components_np(target_boundary[None, ...])
-    normalizers = np.asarray(
+    observed_normalizers = np.asarray(
         (
             initial_components["style"],
             initial_components["content"],
@@ -347,11 +347,19 @@ def _build_experiment(
         dtype=np.float64,
     )
     if not np.allclose(
-        normalizers, EXPECTED_NORMALIZERS, rtol=1.0e-6, atol=1.0e-7
+        observed_normalizers,
+        EXPECTED_NORMALIZERS,
+        rtol=5.0e-6,
+        atol=2.0e-7,
     ):
         raise RuntimeError(
-            f"startup normalizers changed: {normalizers.tolist()}"
+            "startup initial components changed: "
+            f"{observed_normalizers.tolist()}"
         )
+    # S0/C0/B0 are part of the frozen scientific objective.  The raw CPU VGG
+    # reductions can differ by a few FP32 ulps across hosts, but those small
+    # observation differences must not define two slightly different losses.
+    normalizers = EXPECTED_NORMALIZERS.copy()
     morphology_weights = CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS
     initial_image = normalized_image_components(
         initial_components["style"],
@@ -516,6 +524,7 @@ def _build_experiment(
         "initial": initial,
         "target": target,
         "normalizers": normalizers,
+        "observed_normalizers": observed_normalizers,
         "initial_image": initial_image,
         "target_image": target_image,
         "fixed_roi": fixed_roi,
@@ -630,6 +639,11 @@ def _run_startup(output, paths, experiment, configuration):
             "S0": experiment["normalizers"][0],
             "C0": experiment["normalizers"][1],
             "B0": experiment["normalizers"][2],
+        },
+        "observed_initial_components": {
+            "style": experiment["observed_normalizers"][0],
+            "content": experiment["observed_normalizers"][1],
+            "boundary_mse": experiment["observed_normalizers"][2],
         },
         "u0_loss": float(startup["L_VGG"]),
         "fired": counts["fired"],
