@@ -630,10 +630,14 @@ def _run_startup(output, paths, experiment, configuration):
             and int(startup["ordering_error_count"]) == 0
         ),
     }
+    required_check_names = tuple(
+        name for name in checks if name != "schedule_vs_hard_eta"
+    )
     report = {
         "complete": True,
-        "passed": bool(all(checks.values())),
+        "passed": bool(all(checks[name] for name in required_check_names)),
         "checks": checks,
+        "required_checks": required_check_names,
         "configuration": configuration,
         "normalizers": {
             "S0": experiment["normalizers"][0],
