@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 
 import jax
@@ -26,6 +27,9 @@ from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
     time_features,
 )
 from src.pf.tasks.stochastic_gradient.run_hard_v2_mlp_time_control_50step_2um import (
+    CSV_FIELDS,
+    _atomic_csv,
+    _melt_metrics,
     compare_startup_artifacts,
 )
 
@@ -181,6 +185,24 @@ def test_latest_checkpoint_resumes_the_next_adam_update(tmp_path):
     next_b = optax.apply_updates(restored["parameters"], updates_b)
     _tree_allclose(next_a, next_b)
     _tree_allclose(state_a, state_b)
+
+
+def test_trajectory_csv_accepts_every_melt_metric(tmp_path):
+    row = {name: "" for name in CSV_FIELDS}
+    row.update(
+        _melt_metrics(
+            np.asarray(((1800.0, 1700.0), (1900.0, 2000.0))),
+            (2.0, 2.0, 2.0),
+            1723.0,
+        )
+    )
+    path = tmp_path / "trajectory.csv"
+    _atomic_csv(path, [row])
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        saved = next(reader)
+        assert reader.fieldnames == list(CSV_FIELDS)
+    assert saved["melt_cell_count_xz"] == "3"
 
 
 def test_startup_comparison_requires_exact_discrete_parity(tmp_path):

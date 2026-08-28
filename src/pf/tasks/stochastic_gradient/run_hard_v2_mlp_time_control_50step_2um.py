@@ -59,6 +59,7 @@ CSV_FIELDS = (
     "gradient_runtime_seconds",
     "melt_x_extent_um",
     "melt_depth_um",
+    "melt_cell_count_xz",
     "touches_x_boundary",
     "touches_bottom",
     "software_valid",
