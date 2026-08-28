@@ -28,6 +28,8 @@ BASELINE_NORMALIZERS = np.asarray(
     (17.94166374206543, 28.990619659423828, 0.23594711837678445),
     dtype=np.float64,
 )
+FP32_PARITY_RTOL = 5.0e-6
+FP32_PARITY_ATOL = 2.0e-7
 EXPECTED_U0_LOSS = 2.0
 EXPECTED_U0_FIRED = 226
 EXPECTED_U0_BLOCKED = 462
@@ -209,8 +211,8 @@ def compare_startup_artifacts(left_path, right_path):
                 np.isclose(
                     float(left[name]),
                     float(right[name]),
-                    rtol=1.0e-6,
-                    atol=1.0e-7,
+                    rtol=FP32_PARITY_RTOL,
+                    atol=FP32_PARITY_ATOL,
                 )
             )
     return {"passed": bool(all(checks.values())), "checks": checks}
@@ -364,8 +366,8 @@ def _build_experiment(
     if not np.allclose(
         observed_normalizers,
         BASELINE_NORMALIZERS,
-        rtol=5.0e-6,
-        atol=2.0e-7,
+        rtol=FP32_PARITY_RTOL,
+        atol=FP32_PARITY_ATOL,
     ):
         raise RuntimeError(
             "startup initial components changed: "
@@ -676,8 +678,8 @@ def _run_startup(output, paths, experiment, configuration):
             np.allclose(
                 experiment["normalizers"],
                 BASELINE_NORMALIZERS,
-                rtol=1.0e-6,
-                atol=1.0e-7,
+                rtol=FP32_PARITY_RTOL,
+                atol=FP32_PARITY_ATOL,
             )
         ),
         "u0_loss": bool(

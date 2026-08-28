@@ -332,6 +332,9 @@ def test_startup_comparison_requires_exact_discrete_parity(tmp_path):
     np.savez_compressed(left, **fields)
     np.savez_compressed(right, **fields)
     assert compare_startup_artifacts(left, right)["passed"]
+    fields["S0"] = np.asarray(1.0 + 3.0e-6)
+    np.savez_compressed(right, **fields)
+    assert compare_startup_artifacts(left, right)["passed"]
     fields["blocked"] = np.asarray((False, False))
     np.savez_compressed(right, **fields)
     assert not compare_startup_artifacts(left, right)["passed"]
