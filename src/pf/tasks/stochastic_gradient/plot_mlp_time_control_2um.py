@@ -124,6 +124,8 @@ def render_controls(control_path, output_path, best_update):
     axes[1].set_ylabel(r"$v$ (mm s$^{-1}$)")
     axes[1].set_xlabel(r"Normalized time $\tau$")
     axes[0].legend(loc="best", frameon=False, ncol=3)
+    axes[0].set_ylim(50.0, 500.0)
+    axes[1].set_ylim(100.0, 2000.0)
     for axis in axes:
         axis.set_xlim(0.0, 1.0)
         _style_axis(axis)
@@ -207,7 +209,7 @@ def render_all(output_dir, *, best_update):
     morphology_path = output / "figures" / "morphology.png"
     render_loss(output / "reports" / "trajectory.csv", loss_path, best_update)
     render_controls(
-        output / "numpy" / "control_curves_history.npz",
+        output / "numpy" / "control_curves.npz",
         controls_path,
         best_update,
     )

@@ -9,6 +9,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from src.pf.ss316l_design.grid_config import TRACK_LENGTH_MM
+
 
 MLP_ARCHITECTURE = (3, 16, 16, 1)
 MLP_INITIALIZATION_SEED = 1
@@ -16,6 +18,10 @@ ACTIVE_GRID_SIZE = 134
 VISUAL_GRID_SIZE = 257
 BASE_POWER_W = 190.0
 BASE_VELOCITY_MM_PER_S = 700.0
+POWER_MIN_W = 50.0
+POWER_MAX_W = 500.0
+VELOCITY_MIN_MM_PER_S = 100.0
+VELOCITY_MAX_MM_PER_S = 2000.0
 NETWORK_NAMES = ("P", "v")
 PARAMETER_NAMES = ("W1", "b1", "W2", "b2", "W3", "b3")
 PARAMETER_SHAPES = {
@@ -42,10 +48,18 @@ def normalized_time_grid(size, *, midpoint):
 
 
 def initialize_mlp_parameters(seed=MLP_INITIALIZATION_SEED):
-    """Initialize independent P/v networks with exact zero outputs."""
+    """Initialize independent P/v networks with exact 190/700 controls."""
     rng = np.random.RandomState(int(seed))
 
-    def one_network():
+    def initial_bias(target, lower, upper):
+        target = np.float32(target)
+        lower = np.float32(lower)
+        span = np.float32(np.float32(upper) - lower)
+        fraction = np.float32((target - lower) / span)
+        centered = np.float32(np.float32(2.0) * fraction - np.float32(1.0))
+        return np.asarray((np.arctanh(centered),), dtype=np.float32)
+
+    def one_network(output_bias):
         W1 = (
             rng.standard_normal(PARAMETER_SHAPES["W1"])
             * (0.1 / np.sqrt(3.0))
@@ -60,11 +74,53 @@ def initialize_mlp_parameters(seed=MLP_INITIALIZATION_SEED):
             "W2": jnp.asarray(W2),
             "b2": jnp.zeros(PARAMETER_SHAPES["b2"], dtype=jnp.float32),
             "W3": jnp.zeros(PARAMETER_SHAPES["W3"], dtype=jnp.float32),
-            "b3": jnp.zeros(PARAMETER_SHAPES["b3"], dtype=jnp.float32),
+            "b3": jnp.asarray(output_bias, dtype=jnp.float32),
         }
 
-    parameters = {name: one_network() for name in NETWORK_NAMES}
+    parameters = {
+        "P": one_network(
+            initial_bias(BASE_POWER_W, POWER_MIN_W, POWER_MAX_W)
+        ),
+        "v": one_network(
+            initial_bias(
+                BASE_VELOCITY_MM_PER_S,
+                VELOCITY_MIN_MM_PER_S,
+                VELOCITY_MAX_MM_PER_S,
+            )
+        ),
+    }
     validate_mlp_parameters(parameters)
+    tau_active = normalized_time_grid(ACTIVE_GRID_SIZE, midpoint=True)
+    tau_visual = normalized_time_grid(VISUAL_GRID_SIZE, midpoint=False)
+    curves = control_curves(parameters, tau_active, tau_visual)
+    exact_controls = (
+        np.array_equal(
+            np.asarray(curves["P_active"]),
+            np.full(ACTIVE_GRID_SIZE, BASE_POWER_W, dtype=np.float32),
+        ),
+        np.array_equal(
+            np.asarray(curves["v_active"]),
+            np.full(
+                ACTIVE_GRID_SIZE,
+                BASE_VELOCITY_MM_PER_S,
+                dtype=np.float32,
+            ),
+        ),
+        np.array_equal(
+            np.asarray(curves["P_query"]),
+            np.full(VISUAL_GRID_SIZE, BASE_POWER_W, dtype=np.float32),
+        ),
+        np.array_equal(
+            np.asarray(curves["v_query"]),
+            np.full(
+                VISUAL_GRID_SIZE,
+                BASE_VELOCITY_MM_PER_S,
+                dtype=np.float32,
+            ),
+        ),
+    )
+    if not all(exact_controls):
+        raise RuntimeError("bounded MLP biases must recover exact 190/700 controls")
     return parameters
 
 
@@ -101,33 +157,48 @@ def apply_mlp(network, tau):
     return jnp.squeeze(hidden2 @ network["W3"] + network["b3"], axis=-1)
 
 
+def bounded_control(raw_output, lower, upper):
+    """Map one finite MLP output into a fixed closed process range."""
+    values = jnp.asarray(raw_output)
+    lower = jnp.asarray(lower, dtype=values.dtype)
+    span = jnp.asarray(upper - lower, dtype=values.dtype)
+    unit = (jnp.tanh(values) + jnp.asarray(1.0, dtype=values.dtype)) / jnp.asarray(
+        2.0, dtype=values.dtype
+    )
+    return lower + span * unit
+
+
 def control_curves(parameters, tau_active, tau_query):
-    """Evaluate active and query controls using one active-grid speed gauge."""
+    """Evaluate bounded active/query controls and the physical scan time."""
     active = jnp.asarray(tau_active, dtype=jnp.float32)
     query = jnp.asarray(tau_query, dtype=jnp.float32)
-    qP_active = apply_mlp(parameters["P"], active)
-    qv_active = apply_mlp(parameters["v"], active)
-    velocity_normalizer = jnp.mean(jnp.exp(qv_active))
-    P_active = jnp.asarray(BASE_POWER_W, dtype=jnp.float32) * jnp.exp(qP_active)
-    v_active = (
-        jnp.asarray(BASE_VELOCITY_MM_PER_S, dtype=jnp.float32)
-        * jnp.exp(qv_active)
-        / velocity_normalizer
+    P_active = bounded_control(
+        apply_mlp(parameters["P"], active), POWER_MIN_W, POWER_MAX_W
     )
-    P_query = jnp.asarray(BASE_POWER_W, dtype=jnp.float32) * jnp.exp(
-        apply_mlp(parameters["P"], query)
+    v_active = bounded_control(
+        apply_mlp(parameters["v"], active),
+        VELOCITY_MIN_MM_PER_S,
+        VELOCITY_MAX_MM_PER_S,
     )
-    v_query = (
-        jnp.asarray(BASE_VELOCITY_MM_PER_S, dtype=jnp.float32)
-        * jnp.exp(apply_mlp(parameters["v"], query))
-        / velocity_normalizer
+    P_query = bounded_control(
+        apply_mlp(parameters["P"], query), POWER_MIN_W, POWER_MAX_W
     )
+    v_query = bounded_control(
+        apply_mlp(parameters["v"], query),
+        VELOCITY_MIN_MM_PER_S,
+        VELOCITY_MAX_MM_PER_S,
+    )
+    P_mean = jnp.mean(P_active)
+    v_mean = jnp.mean(v_active)
+    T_scan = jnp.asarray(TRACK_LENGTH_MM, dtype=jnp.float32) / v_mean
     return {
         "P_active": P_active,
         "v_active": v_active,
         "P_query": P_query,
         "v_query": v_query,
-        "velocity_normalizer": velocity_normalizer,
+        "P_mean": P_mean,
+        "v_mean": v_mean,
+        "T_scan": T_scan,
     }
 
 
@@ -202,6 +273,9 @@ def save_control_history(
     v_history,
     P_active_history,
     v_active_history,
+    T_scan_history,
+    P_mean_history,
+    v_mean_history,
 ):
     """Save expanded controls for every available u-state."""
     state_count = len(P_history)
@@ -211,6 +285,9 @@ def save_control_history(
             v_history,
             P_active_history,
             v_active_history,
+            T_scan_history,
+            P_mean_history,
+            v_mean_history,
         )
     ):
         raise ValueError("control histories must be nonempty and aligned")
@@ -223,6 +300,9 @@ def save_control_history(
         v_history=np.stack(v_history).astype(np.float32),
         P_active_history=np.stack(P_active_history).astype(np.float32),
         v_active_history=np.stack(v_active_history).astype(np.float32),
+        T_scan_history=np.asarray(T_scan_history, dtype=np.float32),
+        P_mean_history=np.asarray(P_mean_history, dtype=np.float32),
+        v_mean_history=np.asarray(v_mean_history, dtype=np.float32),
     )
 
 

@@ -24,11 +24,11 @@ FIXED_OBSERVATION_BBOX = (0, 50, 4, 253)
 INITIAL_PROCESS = (190.0, 700.0)
 TARGET_PROCESS = (310.0, 300.0)
 TRIANGULAR_DELTA = 0.015
-EXPECTED_NORMALIZERS = np.asarray(
+BASELINE_NORMALIZERS = np.asarray(
     (17.94166374206543, 28.990619659423828, 0.23594711837678445),
     dtype=np.float64,
 )
-EXPECTED_U0_LOSS = 2.0000006149887
+EXPECTED_U0_LOSS = 2.0
 EXPECTED_U0_FIRED = 226
 EXPECTED_U0_BLOCKED = 462
 CSV_FIELDS = (
@@ -54,6 +54,7 @@ CSV_FIELDS = (
     "v_min",
     "v_max",
     "v_mean",
+    "T_scan",
     "grad_P_mlp_norm",
     "grad_v_mlp_norm",
     "gradient_runtime_seconds",
@@ -183,13 +184,26 @@ def compare_startup_artifacts(left_path, right_path):
         "fired",
         "blocked",
     )
-    scalar_fields = ("S0", "C0", "B0", "u0_loss")
+    close_array_fields = ("source_x",)
+    scalar_fields = (
+        "T_scan",
+        "emission_dt",
+        "laser_endpoint",
+        "S0",
+        "C0",
+        "B0",
+        "u0_loss",
+    )
     checks = {}
     with np.load(Path(left_path), allow_pickle=False) as left, np.load(
         Path(right_path), allow_pickle=False
     ) as right:
         for name in exact_fields:
             checks[name] = bool(np.array_equal(left[name], right[name]))
+        for name in close_array_fields:
+            checks[name] = bool(
+                np.allclose(left[name], right[name], rtol=1.0e-6, atol=1.0e-8)
+            )
         for name in scalar_fields:
             checks[name] = bool(
                 np.isclose(
@@ -349,7 +363,7 @@ def _build_experiment(
     )
     if not np.allclose(
         observed_normalizers,
-        EXPECTED_NORMALIZERS,
+        BASELINE_NORMALIZERS,
         rtol=5.0e-6,
         atol=2.0e-7,
     ):
@@ -357,10 +371,9 @@ def _build_experiment(
             "startup initial components changed: "
             f"{observed_normalizers.tolist()}"
         )
-    # S0/C0/B0 are part of the frozen scientific objective.  The raw CPU VGG
-    # reductions can differ by a few FP32 ulps across hosts, but those small
-    # observation differences must not define two slightly different losses.
-    normalizers = EXPECTED_NORMALIZERS.copy()
+    # Each run freezes the raw startup values produced by its own CPU VGG.
+    # Cross-host comparison accepts only normal FP32 reduction differences.
+    normalizers = observed_normalizers.copy()
     morphology_weights = CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS
     initial_image = normalized_image_components(
         initial_components["style"],
@@ -552,6 +565,12 @@ def _build_experiment(
 def _run_startup(output, paths, experiment, configuration):
     import jax
 
+    from src.pf.ss316l_design.grid_config import TRACK_LENGTH_MM
+    from src.pf.ss316l_design.parameters import LASER_START_X_MM
+    from src.pf.ss316l_design.roi_vgg_design import (
+        emission_schedule_from_process,
+    )
+
     parameters = experiment["initial_parameters"]
     startup_device, startup_seconds = _run_compiled(
         experiment["startup_compiled"], parameters
@@ -567,6 +586,19 @@ def _run_startup(output, paths, experiment, configuration):
             experiment["tau_active"],
             experiment["tau_visual"],
         )
+    )
+    schedule_geometry = jax.device_get(
+        emission_schedule_from_process(experiment["initial_schedule"], 134)
+    )
+    scalar_geometry = jax.device_get(
+        emission_schedule_from_process(np.asarray(INITIAL_PROCESS), 134)
+    )
+    _, emission, source_x, emission_dt = schedule_geometry
+    P_active = np.asarray(curves["P_active"], dtype=np.float32)
+    v_active = np.asarray(curves["v_active"], dtype=np.float32)
+    T_scan = float(curves["T_scan"])
+    laser_endpoint = float(
+        source_x[-1] + 0.5 * v_active[-1] * float(emission_dt)
     )
     scalar_initial = experiment["initial"]
     counts = {
@@ -585,14 +617,46 @@ def _run_startup(output, paths, experiment, configuration):
     checks = {
         "P_constant_190": bool(
             np.array_equal(
-                np.asarray(curves["P_active"]),
+                P_active,
                 np.full(134, 190.0, dtype=np.float32),
             )
         ),
         "v_constant_700": bool(
             np.array_equal(
-                np.asarray(curves["v_active"]),
+                v_active,
                 np.full(134, 700.0, dtype=np.float32),
+            )
+        ),
+        "constant_scan_time": bool(
+            np.isclose(
+                T_scan,
+                TRACK_LENGTH_MM / INITIAL_PROCESS[1],
+                rtol=1.0e-6,
+                atol=1.0e-9,
+            )
+        ),
+        "schedule_vs_scalar_emission": bool(
+            np.allclose(
+                np.asarray(emission),
+                np.asarray(scalar_geometry[1]),
+                rtol=1.0e-6,
+                atol=1.0e-9,
+            )
+        ),
+        "schedule_vs_scalar_positions": bool(
+            np.allclose(
+                np.asarray(source_x),
+                np.asarray(scalar_geometry[2]),
+                rtol=1.0e-6,
+                atol=1.0e-8,
+            )
+        ),
+        "scan_endpoint": bool(
+            np.isclose(
+                laser_endpoint,
+                LASER_START_X_MM + TRACK_LENGTH_MM,
+                rtol=1.0e-6,
+                atol=1.0e-8,
             )
         ),
         "schedule_vs_scalar_morphology": bool(
@@ -611,7 +675,7 @@ def _run_startup(output, paths, experiment, configuration):
         "normalizers": bool(
             np.allclose(
                 experiment["normalizers"],
-                EXPECTED_NORMALIZERS,
+                BASELINE_NORMALIZERS,
                 rtol=1.0e-6,
                 atol=1.0e-7,
             )
@@ -664,8 +728,12 @@ def _run_startup(output, paths, experiment, configuration):
         artifact_path,
         {
             "tau_active": experiment["tau_active_host"],
-            "P_active": np.asarray(curves["P_active"], dtype=np.float32),
-            "v_active": np.asarray(curves["v_active"], dtype=np.float32),
+            "P_active": P_active,
+            "v_active": v_active,
+            "T_scan": np.asarray(T_scan, dtype=np.float32),
+            "emission_dt": np.asarray(emission_dt, dtype=np.float32),
+            "source_x": np.asarray(source_x, dtype=np.float32),
+            "laser_endpoint": np.asarray(laser_endpoint, dtype=np.float32),
             "morphology_ids": _morphology_ids(startup),
             "melted": (maximum >= liquidus),
             "fired": np.asarray(startup["fired"], dtype=bool),
@@ -696,7 +764,15 @@ def _control_snapshot(experiment, parameters):
     )
     return {
         name: np.asarray(curves[name], dtype=np.float32).copy()
-        for name in ("P_active", "v_active", "P_query", "v_query")
+        for name in (
+            "P_active",
+            "v_active",
+            "P_query",
+            "v_query",
+            "P_mean",
+            "v_mean",
+            "T_scan",
+        )
     }
 
 
@@ -782,6 +858,7 @@ def _record(
         "v_min": float(np.min(v_active)),
         "v_max": float(np.max(v_active)),
         "v_mean": float(np.mean(v_active)),
+        "T_scan": float(controls["T_scan"]),
         "grad_P_mlp_norm": grad_P,
         "grad_v_mlp_norm": grad_v,
         "gradient_runtime_seconds": gradient_runtime,
@@ -851,13 +928,16 @@ def _run_optimization(output, paths, experiment, configuration):
     v_history = [first_controls["v_query"]]
     P_active_history = [first_controls["P_active"]]
     v_active_history = [first_controls["v_active"]]
+    T_scan_history = [float(first_controls["T_scan"])]
+    P_mean_history = [float(first_controls["P_mean"])]
+    v_mean_history = [float(first_controls["v_mean"])]
     rows = []
     best_loss = np.inf
     best_update = None
     best_parameters = None
     history_path = paths["reports"] / "trajectory.csv"
     params_path = paths["numpy"] / "mlp_params_history.npz"
-    controls_path = paths["numpy"] / "control_curves_history.npz"
+    controls_path = paths["numpy"] / "control_curves.npz"
     latest_path = paths["checkpoints"] / "latest.npz"
     best_path = paths["checkpoints"] / "best.npz"
     summary_path = paths["reports"] / "summary.json"
@@ -870,6 +950,9 @@ def _run_optimization(output, paths, experiment, configuration):
         v_history,
         P_active_history,
         v_active_history,
+        T_scan_history,
+        P_mean_history,
+        v_mean_history,
     )
     liquidus = float(
         experiment["problem"]["config"].nucleation.liquidus_temperature
@@ -892,6 +975,7 @@ def _run_optimization(output, paths, experiment, configuration):
         controls = {
             "P_active": P_active_history[update],
             "v_active": v_active_history[update],
+            "T_scan": T_scan_history[update],
         }
         row = _record(
             update,
@@ -953,6 +1037,9 @@ def _run_optimization(output, paths, experiment, configuration):
         v_history.append(controls["v_query"])
         P_active_history.append(controls["P_active"])
         v_active_history.append(controls["v_active"])
+        T_scan_history.append(float(controls["T_scan"]))
+        P_mean_history.append(float(controls["P_mean"]))
+        v_mean_history.append(float(controls["v_mean"]))
         save_parameter_history(params_path, parameter_history)
         save_control_history(
             controls_path,
@@ -962,6 +1049,9 @@ def _run_optimization(output, paths, experiment, configuration):
             v_history,
             P_active_history,
             v_active_history,
+            T_scan_history,
+            P_mean_history,
+            v_mean_history,
         )
 
     forward_device, forward_seconds = _run_compiled(
@@ -979,6 +1069,7 @@ def _run_optimization(output, paths, experiment, configuration):
         {
             "P_active": P_active_history[-1],
             "v_active": v_active_history[-1],
+            "T_scan": T_scan_history[-1],
         },
         experiment["normalizers"],
         experiment["spacing_um"],
@@ -1007,7 +1098,20 @@ def _run_optimization(output, paths, experiment, configuration):
         loss=float(value),
     )
     print(json.dumps({"event": "state", **_jsonable(final_row)}), flush=True)
-    if len(parameter_history) != 51 or len(rows) != 51:
+    control_history_lengths = (
+        len(P_history),
+        len(v_history),
+        len(P_active_history),
+        len(v_active_history),
+        len(T_scan_history),
+        len(P_mean_history),
+        len(v_mean_history),
+    )
+    if (
+        len(parameter_history) != 51
+        or len(rows) != 51
+        or control_history_lengths != (51,) * len(control_history_lengths)
+    ):
         raise RuntimeError("complete run must contain exactly u0 through u50")
     if best_parameters is None:
         raise RuntimeError("no valid best MLP state was selected")
@@ -1078,7 +1182,7 @@ def _run_optimization(output, paths, experiment, configuration):
         "outputs": {
             "trajectory": history_path,
             "mlp_params_history": params_path,
-            "control_curves_history": controls_path,
+            "control_curves": controls_path,
             "latest_checkpoint": latest_path,
             "best_checkpoint": best_path,
             "forward_states": forward_states_path,
@@ -1110,6 +1214,9 @@ def run(
         "time_features": ["1", "tau_c", "tau_c^2"],
         "tau_c": "tau - 0.5",
         "mlp_initialization_seed": 1,
+        "control_parameterization": "bounded_tanh",
+        "power_bounds_W": [50.0, 500.0],
+        "velocity_bounds_mm_per_s": [100.0, 2000.0],
         "initial_process": list(INITIAL_PROCESS),
         "target_process": list(TARGET_PROCESS),
         "fixed_bbox_z0_z1_x0_x1": list(FIXED_OBSERVATION_BBOX),
@@ -1142,8 +1249,16 @@ def run(
             "size": 257,
             "definition": "linspace(0,1,257)",
         },
-        "mean_velocity_constraint_mm_per_s": 700.0,
-        "laser_position": "midpoint cumulative integral of v(t) dt",
+        "mean_velocity_constraint_mm_per_s": None,
+        "scan_time": "TRACK_LENGTH_MM / mean_active(v)",
+        "laser_position": "midpoint cumulative integral on [0,T_scan]",
+        "thermal_time_grid": {
+            "n_steps": N_STEPS,
+            "dt_s": 2.0e-7,
+            "total_time_s": N_STEPS * 2.0e-7,
+            "T_scan_exceedance": "monitor_only",
+        },
+        "normalizer_source": "host_startup_u0",
         "guard_and_mask": "monitor_only",
         "startup_only": bool(startup_only),
     }
