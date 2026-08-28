@@ -172,6 +172,7 @@ def test_latest_checkpoint_resumes_the_next_adam_update(tmp_path):
     gradient = jax.tree_util.tree_map(jnp.ones_like, parameters)
     updates, state = optimizer.update(gradient, state, parameters)
     parameters = optax.apply_updates(parameters, updates)
+    parameters_to_host(parameters)
     checkpoint = tmp_path / "latest.npz"
     save_optimizer_checkpoint(checkpoint, parameters, state, 1, loss=1.0)
     restored = load_optimizer_checkpoint(checkpoint)
@@ -185,6 +186,62 @@ def test_latest_checkpoint_resumes_the_next_adam_update(tmp_path):
     next_b = optax.apply_updates(restored["parameters"], updates_b)
     _tree_allclose(next_a, next_b)
     _tree_allclose(state_a, state_b)
+
+
+def test_two_adam_updates_persist_parameter_and_control_histories(tmp_path):
+    optimizer = optax.adam(0.1, b1=0.9, b2=0.999, eps=1.0e-8)
+    parameters = initialize_mlp_parameters()
+    optimizer_state = optimizer.init(parameters)
+    tau_active = normalized_time_grid(134, midpoint=True)
+    tau_visual = normalized_time_grid(257, midpoint=False)
+    parameter_history = [parameters_to_host(parameters)]
+    curves = control_curves(parameters, tau_active, tau_visual)
+    P_history = [np.asarray(curves["P_query"])]
+    v_history = [np.asarray(curves["v_query"])]
+    P_active_history = [np.asarray(curves["P_active"])]
+    v_active_history = [np.asarray(curves["v_active"])]
+
+    for scale in (1.0, 2.0):
+        gradient = jax.tree_util.tree_map(
+            lambda value: jnp.full_like(value, scale), parameters
+        )
+        updates, optimizer_state = optimizer.update(
+            gradient, optimizer_state, parameters
+        )
+        parameters = optax.apply_updates(parameters, updates)
+        parameter_history.append(parameters_to_host(parameters))
+        curves = control_curves(parameters, tau_active, tau_visual)
+        P_history.append(np.asarray(curves["P_query"]))
+        v_history.append(np.asarray(curves["v_query"]))
+        P_active_history.append(np.asarray(curves["P_active"]))
+        v_active_history.append(np.asarray(curves["v_active"]))
+
+    params_path = tmp_path / "mlp_params_history.npz"
+    controls_path = tmp_path / "control_curves_history.npz"
+    checkpoint_path = tmp_path / "latest.npz"
+    save_parameter_history(params_path, parameter_history)
+    save_control_history(
+        controls_path,
+        tau_visual,
+        tau_active,
+        P_history,
+        v_history,
+        P_active_history,
+        v_active_history,
+    )
+    save_optimizer_checkpoint(
+        checkpoint_path, parameters, optimizer_state, 2, loss=1.0
+    )
+
+    with np.load(params_path, allow_pickle=False) as archive:
+        assert archive["MLP_P_W1"].shape == (3, 3, 16)
+        assert archive["MLP_v_b3"].shape == (3, 1)
+    with np.load(controls_path, allow_pickle=False) as archive:
+        assert archive["P_history"].shape == (3, 257)
+        assert archive["v_active_history"].shape == (3, 134)
+    restored = load_optimizer_checkpoint(checkpoint_path)
+    assert restored["update"] == 2
+    parameters_to_host(restored["parameters"])
 
 
 def test_trajectory_csv_accepts_every_melt_metric(tmp_path):

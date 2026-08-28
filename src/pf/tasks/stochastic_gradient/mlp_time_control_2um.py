@@ -70,11 +70,11 @@ def initialize_mlp_parameters(seed=MLP_INITIALIZATION_SEED):
 
 def validate_mlp_parameters(parameters):
     """Validate the fixed two-network parameter tree."""
-    if tuple(parameters) != NETWORK_NAMES:
-        raise ValueError("MLP parameter tree must contain ordered P and v networks")
+    if set(parameters) != set(NETWORK_NAMES):
+        raise ValueError("MLP parameter tree must contain P and v networks")
     for network_name in NETWORK_NAMES:
         network = parameters[network_name]
-        if tuple(network) != PARAMETER_NAMES:
+        if set(network) != set(PARAMETER_NAMES):
             raise ValueError(f"MLP_{network_name} parameter names changed")
         for name, expected_shape in PARAMETER_SHAPES.items():
             value = jnp.asarray(network[name])
