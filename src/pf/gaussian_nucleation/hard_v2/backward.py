@@ -31,6 +31,54 @@ def hard_fire_time_only_amplitude(x, already_resolved, q_occ_max):
     )
 
 
+@jax.custom_vjp
+def hard_fire_triangular_amplitude(hard_value, margin, delta, fire_probe):
+    """Return an exact hard value with a triangular margin-only VJP."""
+    return jnp.asarray(hard_value) + jnp.asarray(
+        fire_probe, dtype=jnp.asarray(hard_value).dtype
+    )
+
+
+def _hard_fire_triangular_fwd(hard_value, margin, delta, fire_probe):
+    value = jnp.asarray(hard_value) + jnp.asarray(
+        fire_probe, dtype=jnp.asarray(hard_value).dtype
+    )
+    return value, (margin, delta)
+
+
+def _hard_fire_triangular_bwd(residual, fire_bar):
+    margin, delta = residual
+    margin = jnp.asarray(margin)
+    delta = jnp.asarray(delta, dtype=margin.dtype)
+    psi = jnp.maximum(
+        jnp.asarray(0.0, dtype=margin.dtype),
+        jnp.asarray(1.0, dtype=margin.dtype) - jnp.abs(margin) / delta,
+    )
+    return None, fire_bar * psi, None, fire_bar
+
+
+hard_fire_triangular_amplitude.defvjp(
+    _hard_fire_triangular_fwd,
+    _hard_fire_triangular_bwd,
+)
+
+
+def hard_fire_triangular_joint_amplitude(
+    hard_value, margin, delta, eligible
+):
+    """Apply the local triangular ST only to an eligible hard-fire decision."""
+    hard = jnp.asarray(hard_value)
+    eligibility = jax.lax.stop_gradient(
+        jnp.asarray(eligible, dtype=hard.dtype)
+    )
+    return eligibility * hard_fire_triangular_amplitude(
+        hard,
+        margin,
+        delta,
+        jnp.asarray(0.0, dtype=hard.dtype),
+    )
+
+
 def soft_fire_amplitude(x, already_resolved, q_occ_max):
     """Return the single fixed smooth-min ST backward amplitude."""
     values = jnp.asarray(x)

@@ -131,6 +131,49 @@ def artificial_boundary_indices(shape_zyx=FULL_GRID_SHAPE_ZYX):
     return np.flatnonzero(mask.reshape(-1)).astype(np.int32)
 
 
+def emission_schedule_from_process(
+    process_inputs,
+    integral_steps=THERMAL_INTEGRAL_STEPS,
+    *,
+    dtype=jnp.float32,
+):
+    """Return power, emission time, and source position for one process.
+
+    A two-value input preserves the established constant-process quadrature.
+    A ``(integral_steps, 2)`` input supplies midpoint power and velocity on a
+    uniform time grid.  The variable-velocity source position is the midpoint
+    cumulative integral of velocity, normalized so the scan still spans the
+    fixed track length.
+    """
+    count = int(integral_steps)
+    if count <= 0:
+        raise ValueError("integral_steps must be positive")
+    process = jnp.asarray(process_inputs, dtype=dtype)
+    fractions = (jnp.arange(count, dtype=dtype) + 0.5) / count
+    if process.shape == (2,):
+        power_W = jnp.broadcast_to(process[0], (count,))
+        velocity_mm_per_s = process[1]
+        laser_on_time_s = TRACK_LENGTH_MM / velocity_mm_per_s
+        emission_dt = laser_on_time_s / count
+        emission = fractions * laser_on_time_s
+        source_x = LASER_START_X_MM + fractions * TRACK_LENGTH_MM
+        return power_W, emission, source_x, emission_dt
+    if process.shape != (count, 2):
+        raise ValueError(
+            "process must have shape (2,) or (integral_steps, 2)"
+        )
+    power_W = process[:, 0]
+    velocity = process[:, 1]
+    velocity_sum = jnp.sum(velocity)
+    emission_dt = TRACK_LENGTH_MM / velocity_sum
+    emission = (jnp.arange(count, dtype=dtype) + 0.5) * emission_dt
+    midpoint_distance = (
+        jnp.cumsum(velocity) - jnp.asarray(0.5, dtype=dtype) * velocity
+    ) * emission_dt
+    source_x = LASER_START_X_MM + midpoint_distance
+    return power_W, emission, source_x, emission_dt
+
+
 def make_differentiable_temperature(
     centroids,
     integral_steps=THERMAL_INTEGRAL_STEPS,
@@ -156,8 +199,6 @@ def make_differentiable_temperature(
     x = points[:, 0:1]
     y = points[:, 1:2]
     z = points[:, 2:3]
-    fractions = (jnp.arange(count, dtype=points.dtype) + 0.5) / count
-    source_x = LASER_START_X_MM + fractions * TRACK_LENGTH_MM
     axis_x, axis_y, axis_z = HEAT_AXES_MM
     coefficient = 2.0 / (
         DENSITY_KG_PER_MM3
@@ -177,11 +218,13 @@ def make_differentiable_temperature(
         z_coordinates = structured[:, 0, 0, 2]
 
     def temperature_at_step(step, process_inputs):
-        process = jnp.asarray(process_inputs, dtype=points.dtype)
-        power_W, velocity_mm_per_s = process[0], process[1]
-        laser_on_time_s = TRACK_LENGTH_MM / velocity_mm_per_s
-        emission = fractions * laser_on_time_s
-        emission_dt = laser_on_time_s / count
+        power_W, emission, source_x, emission_dt = (
+            emission_schedule_from_process(
+                process_inputs,
+                count,
+                dtype=points.dtype,
+            )
+        )
         time_s = jnp.asarray(step, dtype=points.dtype) * DT_S
         lag = jnp.maximum(time_s - emission, 0.0)
         active = emission <= time_s
@@ -197,7 +240,7 @@ def make_differentiable_temperature(
             )
             integrand = (
                 ABSORBED_POWER_FRACTION
-                * power_W
+                * power_W[None, :]
                 * active[None, :]
                 * jnp.exp(exponent)
                 / denominator[None, :]

@@ -277,6 +277,7 @@ def _contract_report():
             "fixed_pf_parameters",
             "timing_diagnostic",
             "stop_pf_temperature_gradient",
+            "triangular_delta",
         ),
         "_rematerialized_scan": (
             "step",

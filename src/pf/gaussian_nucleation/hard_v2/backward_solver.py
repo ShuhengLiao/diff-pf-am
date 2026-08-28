@@ -21,6 +21,7 @@ from src.pf.gaussian_nucleation.hard_v2.backward import (
     hard_fire_local_fd_amplitude,
     hard_fire_st_amplitude,
     hard_fire_time_only_amplitude,
+    hard_fire_triangular_joint_amplitude,
 )
 from src.pf.gaussian_nucleation.hard_v2.event import (
     exact_crossing,
@@ -183,6 +184,7 @@ def make_hard_v2_backward_forward(
     fixed_pf_parameters=None,
     timing_diagnostic=False,
     stop_pf_temperature_gradient=False,
+    triangular_delta=None,
 ):
     """Build the exact hard primal with the selected fire sensitivity.
 
@@ -212,6 +214,11 @@ def make_hard_v2_backward_forward(
         raise ValueError("custom_vjp requires fixed_pf_parameters")
     timing_diagnostic = bool(timing_diagnostic)
     stop_pf_temperature_gradient = bool(stop_pf_temperature_gradient)
+    triangular_joint = backward_kind == "triangular_joint"
+    if triangular_joint:
+        if triangular_delta is None or float(triangular_delta) <= 0.0:
+            raise ValueError("triangular_delta must be positive")
+        triangular_delta = float(triangular_delta)
     if backward_kind == "st":
         fire_amplitude = hard_fire_st_amplitude
     elif backward_kind == "local_fd":
@@ -225,9 +232,12 @@ def make_hard_v2_backward_forward(
         )
     elif backward_kind == "time_only":
         fire_amplitude = hard_fire_time_only_amplitude
+    elif triangular_joint:
+        fire_amplitude = hard_fire_time_only_amplitude
     else:
         raise ValueError(
-            "backward_kind must be 'st', 'local_fd', or 'time_only'"
+            "backward_kind must be 'st', 'local_fd', 'time_only', or "
+            "'triangular_joint'"
         )
 
     stencil = build_compact_sphere_stencil(
@@ -435,16 +445,26 @@ def make_hard_v2_backward_forward(
                             q_support,
                         )
                     )
-                    amplitude = fire_amplitude(
-                        local_input, prior_resolved, q_occ
-                    )
-                    fire = amplitude > 0.5
                     resolve = should_resolve_raw(
                         current_state.melt_peak_margin_K[event_id],
                         g0_K[event_id],
                         g1_K[event_id],
                         already_resolved=prior_resolved,
                     )
+                    if triangular_joint:
+                        amplitude = hard_fire_triangular_joint_amplitude(
+                            (q_support < q_occ).astype(initial_eta.dtype),
+                            q_occ - q_support,
+                            jnp.asarray(
+                                triangular_delta, dtype=initial_eta.dtype
+                            ),
+                            resolve,
+                        )
+                    else:
+                        amplitude = fire_amplitude(
+                            local_input, prior_resolved, q_occ
+                        )
+                    fire = amplitude > 0.5
                     hypothetical_eta = implant_nucleus(
                         probe_eta, event_id, stencil
                     )

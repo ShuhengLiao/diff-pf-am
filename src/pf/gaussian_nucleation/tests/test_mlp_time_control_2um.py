@@ -1,0 +1,207 @@
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+from src.pf.ss316l_design.grid_config import TRACK_LENGTH_MM
+from src.pf.ss316l_design.parameters import LASER_START_X_MM
+from src.pf.ss316l_design.roi_vgg_design import (
+    emission_schedule_from_process,
+    make_differentiable_temperature,
+)
+from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
+    PARAMETER_SHAPES,
+    active_process_schedule,
+    apply_mlp,
+    control_curves,
+    initialize_mlp_parameters,
+    load_optimizer_checkpoint,
+    normalized_time_grid,
+    parameters_to_host,
+    save_control_history,
+    save_optimizer_checkpoint,
+    save_parameter_history,
+    time_features,
+)
+from src.pf.tasks.stochastic_gradient.run_hard_v2_mlp_time_control_50step_2um import (
+    compare_startup_artifacts,
+)
+
+
+def _tree_allclose(left, right):
+    for left_leaf, right_leaf in zip(
+        jax.tree_util.tree_leaves(left),
+        jax.tree_util.tree_leaves(right),
+        strict=True,
+    ):
+        np.testing.assert_allclose(np.asarray(left_leaf), np.asarray(right_leaf))
+
+
+def test_mlp_initialization_shapes_independence_and_exact_constant_controls():
+    left = initialize_mlp_parameters(1)
+    right = initialize_mlp_parameters(1)
+    _tree_allclose(left, right)
+    for network in ("P", "v"):
+        for name, shape in PARAMETER_SHAPES.items():
+            assert left[network][name].shape == shape
+            assert left[network][name].dtype == jnp.float32
+    assert not np.array_equal(np.asarray(left["P"]["W1"]), np.asarray(left["v"]["W1"]))
+    tau_active = normalized_time_grid(134, midpoint=True)
+    tau_visual = normalized_time_grid(257, midpoint=False)
+    curves = control_curves(left, tau_active, tau_visual)
+    np.testing.assert_array_equal(np.asarray(curves["P_active"]), np.full(134, 190.0))
+    np.testing.assert_array_equal(np.asarray(curves["v_active"]), np.full(134, 700.0))
+    np.testing.assert_array_equal(np.asarray(curves["P_query"]), np.full(257, 190.0))
+    np.testing.assert_array_equal(np.asarray(curves["v_query"]), np.full(257, 700.0))
+    np.testing.assert_array_equal(
+        np.asarray(apply_mlp(left["P"], tau_visual)), np.zeros(257)
+    )
+
+
+def test_time_features_and_velocity_constraint_are_differentiable():
+    features = np.asarray(time_features(jnp.asarray((0.0, 0.5, 1.0))))
+    np.testing.assert_allclose(
+        features,
+        np.asarray(((1.0, -0.5, 0.25), (1.0, 0.0, 0.0), (1.0, 0.5, 0.25))),
+    )
+    parameters = initialize_mlp_parameters()
+    parameters["v"]["W3"] = jnp.linspace(-0.2, 0.2, 16, dtype=jnp.float32)[:, None]
+    tau = normalized_time_grid(134, midpoint=True)
+    schedule = active_process_schedule(parameters, tau)
+    np.testing.assert_allclose(np.mean(np.asarray(schedule[:, 1])), 700.0, atol=1.0e-4)
+    gradient = jax.grad(
+        lambda W3: jnp.sum(
+            active_process_schedule(
+                {**parameters, "v": {**parameters["v"], "W3": W3}}, tau
+            )[:, 1]
+            * jnp.asarray(tau)
+        )
+    )(parameters["v"]["W3"])
+    assert np.all(np.isfinite(np.asarray(gradient)))
+    assert np.linalg.norm(np.asarray(gradient)) > 0.0
+
+
+def test_variable_velocity_emission_positions_use_cumulative_integral():
+    scalar = jnp.asarray((190.0, 700.0), dtype=jnp.float32)
+    constant = jnp.tile(scalar[None, :], (134, 1))
+    scalar_values = emission_schedule_from_process(scalar, 134)
+    constant_values = emission_schedule_from_process(constant, 134)
+    for scalar_value, constant_value in zip(scalar_values, constant_values, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(constant_value), np.asarray(scalar_value), rtol=1.0e-6, atol=1.0e-8
+        )
+
+    velocity = jnp.linspace(350.0, 1050.0, 134, dtype=jnp.float32)
+    schedule = jnp.stack((jnp.full_like(velocity, 190.0), velocity), axis=-1)
+    _, _, source_x, dt = emission_schedule_from_process(schedule, 134)
+    expected_midpoints = (
+        jnp.cumsum(velocity) - jnp.asarray(0.5, dtype=jnp.float32) * velocity
+    ) * dt
+    np.testing.assert_allclose(
+        np.asarray(source_x), LASER_START_X_MM + np.asarray(expected_midpoints)
+    )
+    endpoint = source_x[-1] + 0.5 * velocity[-1] * dt
+    np.testing.assert_allclose(
+        np.asarray(endpoint), LASER_START_X_MM + TRACK_LENGTH_MM, atol=1.0e-6
+    )
+
+
+def test_temperature_accepts_a_differentiable_time_schedule():
+    centroids = jnp.asarray(
+        ((0.05, 0.1, 0.1), (0.25, 0.1, 0.08)), dtype=jnp.float32
+    )
+    temperature = make_differentiable_temperature(centroids, integral_steps=4)
+    scalar = jnp.asarray((190.0, 700.0), dtype=jnp.float32)
+    schedule = jnp.tile(scalar[None, :], (4, 1))
+    np.testing.assert_allclose(
+        np.asarray(temperature(7, schedule)),
+        np.asarray(temperature(7, scalar)),
+        rtol=1.0e-5,
+        atol=1.0e-4,
+    )
+    gradient = jax.grad(lambda values: jnp.sum(temperature(7, values)))(schedule)
+    assert gradient.shape == (4, 2)
+    assert np.all(np.isfinite(np.asarray(gradient)))
+
+
+def test_trajectory_round_trip_and_replay(tmp_path):
+    parameters = initialize_mlp_parameters()
+    history = [parameters_to_host(parameters) for _ in range(51)]
+    params_path = tmp_path / "mlp_params_history.npz"
+    save_parameter_history(params_path, history)
+    tau_active = normalized_time_grid(134, midpoint=True)
+    tau_visual = normalized_time_grid(257, midpoint=False)
+    curves = control_curves(parameters, tau_active, tau_visual)
+    P = [np.asarray(curves["P_query"]) for _ in range(51)]
+    v = [np.asarray(curves["v_query"]) for _ in range(51)]
+    P_active = [np.asarray(curves["P_active"]) for _ in range(51)]
+    v_active = [np.asarray(curves["v_active"]) for _ in range(51)]
+    controls_path = tmp_path / "control_curves_history.npz"
+    save_control_history(
+        controls_path, tau_visual, tau_active, P, v, P_active, v_active
+    )
+    with np.load(params_path, allow_pickle=False) as archive:
+        assert archive["MLP_P_W1"].shape == (51, 3, 16)
+        assert archive["MLP_v_b3"].shape == (51, 1)
+        for update in (7, 18, 35, 50):
+            replay = {
+                network: {
+                    name: jnp.asarray(archive[f"MLP_{network}_{name}"][update])
+                    for name in PARAMETER_SHAPES
+                }
+                for network in ("P", "v")
+            }
+            replay_curves = control_curves(replay, tau_active, tau_visual)
+            np.testing.assert_array_equal(np.asarray(replay_curves["P_query"]), P[update])
+            np.testing.assert_array_equal(np.asarray(replay_curves["v_query"]), v[update])
+    with np.load(controls_path, allow_pickle=False) as archive:
+        assert archive["P_history"].shape == (51, 257)
+        assert archive["v_active_history"].shape == (51, 134)
+
+
+def test_latest_checkpoint_resumes_the_next_adam_update(tmp_path):
+    optimizer = optax.adam(0.1, b1=0.9, b2=0.999, eps=1.0e-8)
+    parameters = initialize_mlp_parameters()
+    state = optimizer.init(parameters)
+    gradient = jax.tree_util.tree_map(jnp.ones_like, parameters)
+    updates, state = optimizer.update(gradient, state, parameters)
+    parameters = optax.apply_updates(parameters, updates)
+    checkpoint = tmp_path / "latest.npz"
+    save_optimizer_checkpoint(checkpoint, parameters, state, 1, loss=1.0)
+    restored = load_optimizer_checkpoint(checkpoint)
+    assert restored["update"] == 1
+    _tree_allclose(restored["parameters"], parameters)
+    updates_a, state_a = optimizer.update(gradient, state, parameters)
+    updates_b, state_b = optimizer.update(
+        gradient, restored["optimizer_state"], restored["parameters"]
+    )
+    next_a = optax.apply_updates(parameters, updates_a)
+    next_b = optax.apply_updates(restored["parameters"], updates_b)
+    _tree_allclose(next_a, next_b)
+    _tree_allclose(state_a, state_b)
+
+
+def test_startup_comparison_requires_exact_discrete_parity(tmp_path):
+    fields = {
+        "tau_active": np.arange(3, dtype=np.float32),
+        "P_active": np.full(3, 190.0, dtype=np.float32),
+        "v_active": np.full(3, 700.0, dtype=np.float32),
+        "morphology_ids": np.asarray((1, 2, 3), dtype=np.int16),
+        "melted": np.asarray((True, False, True)),
+        "fired": np.asarray((True, False)),
+        "blocked": np.asarray((False, True)),
+        "S0": np.asarray(1.0),
+        "C0": np.asarray(2.0),
+        "B0": np.asarray(3.0),
+        "u0_loss": np.asarray(2.0),
+    }
+    left = Path(tmp_path) / "left.npz"
+    right = Path(tmp_path) / "right.npz"
+    np.savez_compressed(left, **fields)
+    np.savez_compressed(right, **fields)
+    assert compare_startup_artifacts(left, right)["passed"]
+    fields["blocked"] = np.asarray((False, False))
+    np.savez_compressed(right, **fields)
+    assert not compare_startup_artifacts(left, right)["passed"]

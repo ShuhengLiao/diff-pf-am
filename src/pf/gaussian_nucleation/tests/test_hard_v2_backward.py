@@ -11,6 +11,7 @@ from src.pf.gaussian_nucleation.hard_v2.backward import (
     hard_fire_local_fd_amplitude,
     hard_fire_st_amplitude,
     hard_fire_time_only_amplitude,
+    hard_fire_triangular_joint_amplitude,
 )
 from src.pf.gaussian_nucleation.hard_v2.backward_solver import (
     _diagnostic_timing_tau,
@@ -145,6 +146,31 @@ def test_time_only_stops_fire_gradient_but_keeps_exact_tau_gradient():
     tau_gradient = jax.grad(timing_objective)(x[1:3])
     assert np.all(np.isfinite(np.asarray(tau_gradient)))
     assert np.all(np.asarray(tau_gradient) != 0.0)
+
+
+def test_triangular_joint_preserves_hard_fire_and_adds_only_local_margin_vjp():
+    delta = jnp.asarray(0.015, dtype=jnp.float32)
+
+    def amplitude(margin, eligible=True):
+        return hard_fire_triangular_joint_amplitude(
+            (margin > 0.0).astype(jnp.float32),
+            margin,
+            delta,
+            jnp.asarray(eligible),
+        )
+
+    positive = jnp.asarray(0.005, dtype=jnp.float32)
+    negative = jnp.asarray(-0.005, dtype=jnp.float32)
+    far = jnp.asarray(0.02, dtype=jnp.float32)
+    np.testing.assert_array_equal(np.asarray(amplitude(positive)), 1.0)
+    np.testing.assert_array_equal(np.asarray(amplitude(negative)), 0.0)
+    assert float(jax.grad(amplitude)(positive)) > 0.0
+    assert float(jax.grad(amplitude)(negative)) > 0.0
+    np.testing.assert_array_equal(np.asarray(jax.grad(amplitude)(far)), 0.0)
+    np.testing.assert_array_equal(
+        np.asarray(jax.grad(lambda value: amplitude(value, False))(positive)),
+        0.0,
+    )
 
 
 def test_diagnostic_timing_offset_keeps_primal_and_owns_the_tangent():
