@@ -1,10 +1,10 @@
-"""Render the bounded 2 um Time-only versus Joint-ST comparison.
+"""Render the bounded power-only 2 um Time-only versus Joint-ST comparison.
 
 Figure contract:
     Core conclusion: test whether local fire ST improves the bounded MLP
         optimization trajectory and target morphology relative to time-only AD.
     Evidence: all 51 losses, retained Initial/Best/Final/Target morphology, and
-        the best/final continuous power and velocity controls.
+        the best/final continuous power controls.
     Archetype: image plate plus quantitative comparison; Python, PNG only.
 """
 
@@ -132,13 +132,10 @@ def _load_controls(run_root):
             for name in (
                 "tau_visual",
                 "P_history",
-                "v_history",
             )
         }
     if controls["P_history"].shape != (51, 257):
         raise RuntimeError(f"invalid power history: {path}")
-    if controls["v_history"].shape != (51, 257):
-        raise RuntimeError(f"invalid velocity history: {path}")
     return controls
 
 
@@ -154,64 +151,46 @@ def render_control_comparison(time_root, joint_root, output_path):
     joint_best = int(np.argmin(joint_loss))
     tau = time["tau_visual"]
     figure, axes = plt.subplots(
-        2,
+        1,
         2,
         sharex=True,
-        figsize=(178.0 / 25.4, 102.0 / 25.4),
-        gridspec_kw={"hspace": 0.14, "wspace": 0.18},
+        figsize=(178.0 / 25.4, 62.0 / 25.4),
+        gridspec_kw={"wspace": 0.18},
     )
     selections = ((time_best, joint_best), (50, 50))
     for column, (time_update, joint_update) in enumerate(selections):
-        axes[0, column].plot(
+        axes[column].plot(
             tau,
             time["P_history"][time_update],
             color=TIME_COLOR,
             label="Time-only",
         )
-        axes[0, column].plot(
+        axes[column].plot(
             tau,
             joint["P_history"][joint_update],
             color=JOINT_COLOR,
             label="Joint-ST",
         )
-        axes[0, column].axhline(
-            190.0, color=NEUTRAL_COLOR, linestyle="--", linewidth=1.0
-        )
-        axes[1, column].plot(
-            tau,
-            time["v_history"][time_update],
-            color=TIME_COLOR,
-        )
-        axes[1, column].plot(
-            tau,
-            joint["v_history"][joint_update],
-            color=JOINT_COLOR,
-        )
-        axes[1, column].axhline(
-            700.0, color=NEUTRAL_COLOR, linestyle="--", linewidth=1.0
-        )
-        axes[0, column].set_ylim(40.0, 510.0)
-        axes[1, column].set_ylim(50.0, 2050.0)
-        axes[1, column].set_xlim(0.0, 1.0)
-        axes[0, column].text(
+        axes[column].set_ylim(50.0, 500.0)
+        axes[column].set_xlim(0.0, 1.0)
+        axes[column].text(
             0.5,
             1.04,
             "Best" if column == 0 else "Final",
-            transform=axes[0, column].transAxes,
+            transform=axes[column].transAxes,
             ha="center",
             va="bottom",
             fontsize=7.5,
             color="#111111",
         )
-    axes[0, 0].set_ylabel(r"$P$ (W)")
-    axes[1, 0].set_ylabel(r"$v$ (mm s$^{-1}$)")
-    axes[1, 0].set_xlabel(r"Normalized time $\tau$")
-    axes[1, 1].set_xlabel(r"Normalized time $\tau$")
-    axes[0, 0].legend(loc="best", frameon=False)
-    for axis in axes.ravel():
+    axes[0].set_ylabel(r"$P$ (W)")
+    axes[0].set_xlabel(r"Normalized time $\tau$")
+    axes[1].set_xlabel(r"Normalized time $\tau$")
+    axes[0].legend(loc="best", frameon=False)
+    for axis in axes:
         _style_axis(axis)
-    figure.subplots_adjust(left=0.10, right=0.985, bottom=0.13, top=0.94)
-    apply_relative_frame_style(axes.ravel())
+    figure.subplots_adjust(left=0.08, right=0.985, bottom=0.16, top=0.90)
+    apply_relative_frame_style(axes)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=600, bbox_inches="tight")

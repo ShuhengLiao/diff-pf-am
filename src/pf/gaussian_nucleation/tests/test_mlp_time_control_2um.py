@@ -14,11 +14,10 @@ from src.pf.ss316l_design.roi_vgg_design import (
 )
 from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
     PARAMETER_SHAPES,
+    FIXED_VELOCITY_MM_PER_S,
     POWER_MAX_W,
     POWER_MIN_W,
-    VELOCITY_MAX_MM_PER_S,
-    VELOCITY_MIN_MM_PER_S,
-    active_process_schedule,
+    active_power_schedule,
     bounded_control,
     control_curves,
     initialize_mlp_parameters,
@@ -48,33 +47,29 @@ def _tree_allclose(left, right):
         np.testing.assert_allclose(np.asarray(left_leaf), np.asarray(right_leaf))
 
 
-def test_mlp_initialization_is_reproducible_independent_glorot_uniform():
+def test_power_mlp_initialization_is_reproducible_glorot_uniform():
     left = initialize_mlp_parameters(1)
     right = initialize_mlp_parameters(1)
     _tree_allclose(left, right)
-    assert mlp_network_seeds(1) == {"P": 1791095845, "v": 2135392491}
-    for network in ("P", "v"):
-        for name, shape in PARAMETER_SHAPES.items():
-            assert left[network][name].shape == shape
-            assert left[network][name].dtype == jnp.float32
-        for name, fan_in, fan_out in (
-            ("W1", 3, 16),
-            ("W2", 16, 16),
-            ("W3", 16, 1),
-        ):
-            values = np.asarray(left[network][name])
-            limit = np.sqrt(6.0 / (fan_in + fan_out))
-            assert np.all(np.isfinite(values))
-            assert np.max(np.abs(values)) <= limit
-            assert np.linalg.norm(values) > 0.0
-        for name in ("b1", "b2", "b3"):
-            np.testing.assert_array_equal(
-                np.asarray(left[network][name]),
-                np.zeros(PARAMETER_SHAPES[name], dtype=np.float32),
-            )
-    assert not np.array_equal(
-        np.asarray(left["P"]["W1"]), np.asarray(left["v"]["W1"])
-    )
+    assert mlp_network_seeds(1) == {"P": 1791095845}
+    for name, shape in PARAMETER_SHAPES.items():
+        assert left["P"][name].shape == shape
+        assert left["P"][name].dtype == jnp.float32
+    for name, fan_in, fan_out in (
+        ("W1", 3, 16),
+        ("W2", 16, 16),
+        ("W3", 16, 1),
+    ):
+        values = np.asarray(left["P"][name])
+        limit = np.sqrt(6.0 / (fan_in + fan_out))
+        assert np.all(np.isfinite(values))
+        assert np.max(np.abs(values)) <= limit
+        assert np.linalg.norm(values) > 0.0
+    for name in ("b1", "b2", "b3"):
+        np.testing.assert_array_equal(
+            np.asarray(left["P"][name]),
+            np.zeros(PARAMETER_SHAPES[name], dtype=np.float32),
+        )
     different = initialize_mlp_parameters(2)
     assert not np.array_equal(
         np.asarray(left["P"]["W1"]), np.asarray(different["P"]["W1"])
@@ -85,19 +80,16 @@ def test_mlp_initialization_is_reproducible_independent_glorot_uniform():
     for name, lower, upper in (
         ("P_active", POWER_MIN_W, POWER_MAX_W),
         ("P_query", POWER_MIN_W, POWER_MAX_W),
-        ("v_active", VELOCITY_MIN_MM_PER_S, VELOCITY_MAX_MM_PER_S),
-        ("v_query", VELOCITY_MIN_MM_PER_S, VELOCITY_MAX_MM_PER_S),
     ):
         values = np.asarray(curves[name])
         assert np.all(np.isfinite(values))
         assert float(np.min(values)) >= lower
         assert float(np.max(values)) <= upper
         assert float(np.ptp(values)) > 0.0
-    assert np.isfinite(float(curves["T_scan"]))
-    assert float(curves["T_scan"]) > 0.0
+    assert set(curves) == {"P_active", "P_query", "P_min", "P_mean", "P_max"}
 
 
-def test_time_features_bounded_controls_and_free_velocity_are_differentiable():
+def test_time_features_bounded_power_and_gradient_are_finite():
     features = np.asarray(time_features(jnp.asarray((0.0, 0.5, 1.0))))
     np.testing.assert_allclose(
         features,
@@ -108,43 +100,44 @@ def test_time_features_bounded_controls_and_free_velocity_are_differentiable():
         np.asarray(extremes), np.asarray((50.0, 275.0, 500.0))
     )
     parameters = initialize_mlp_parameters()
-    parameters["v"]["W3"] = jnp.linspace(-0.2, 0.2, 16, dtype=jnp.float32)[:, None]
-    parameters["v"]["b3"] = parameters["v"]["b3"] + jnp.asarray(
+    parameters["P"]["W3"] = jnp.linspace(-0.2, 0.2, 16, dtype=jnp.float32)[:, None]
+    parameters["P"]["b3"] = parameters["P"]["b3"] + jnp.asarray(
         0.2, dtype=jnp.float32
     )
     tau = normalized_time_grid(134, midpoint=True)
-    schedule = active_process_schedule(parameters, tau)
-    assert np.all(np.isfinite(np.asarray(schedule)))
-    assert float(np.min(np.asarray(schedule[:, 0]))) >= POWER_MIN_W
-    assert float(np.max(np.asarray(schedule[:, 0]))) <= POWER_MAX_W
-    assert float(np.min(np.asarray(schedule[:, 1]))) >= VELOCITY_MIN_MM_PER_S
-    assert float(np.max(np.asarray(schedule[:, 1]))) <= VELOCITY_MAX_MM_PER_S
+    power = active_power_schedule(parameters, tau)
+    assert np.all(np.isfinite(np.asarray(power)))
+    assert float(np.min(np.asarray(power))) >= POWER_MIN_W
+    assert float(np.max(np.asarray(power))) <= POWER_MAX_W
     gradient = jax.grad(
         lambda W3: jnp.sum(
-            active_process_schedule(
-                {**parameters, "v": {**parameters["v"], "W3": W3}}, tau
-            )[:, 1]
+            active_power_schedule(
+                {"P": {**parameters["P"], "W3": W3}}, tau
+            )
             * jnp.asarray(tau)
         )
-    )(parameters["v"]["W3"])
+    )(parameters["P"]["W3"])
     assert np.all(np.isfinite(np.asarray(gradient)))
     assert np.linalg.norm(np.asarray(gradient)) > 0.0
     gradient_tree = jax.grad(
-        lambda mlp: jnp.sum(active_process_schedule(mlp, tau))
+        lambda mlp: jnp.sum(active_power_schedule(mlp, tau))
     )(parameters)
-    for network in ("P", "v"):
-        leaves = jax.tree_util.tree_leaves(gradient_tree[network])
-        assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in leaves)
-        assert any(np.linalg.norm(np.asarray(leaf)) > 0.0 for leaf in leaves)
+    leaves = jax.tree_util.tree_leaves(gradient_tree["P"])
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in leaves)
+    assert any(np.linalg.norm(np.asarray(leaf)) > 0.0 for leaf in leaves)
 
 
-def test_variable_velocity_emission_positions_use_cumulative_integral():
+def test_power_schedule_reuses_constant_velocity_emission_geometry():
     scalar = jnp.asarray((190.0, 700.0), dtype=jnp.float32)
-    constant = jnp.tile(scalar[None, :], (134, 1))
+    constant_power = jnp.full((134,), 190.0, dtype=jnp.float32)
     scalar_values = emission_schedule_from_process(scalar, 134)
-    constant_values = emission_schedule_from_process(constant, 134)
+    power_values = emission_schedule_from_process(
+        constant_power,
+        134,
+        fixed_velocity_mm_per_s=FIXED_VELOCITY_MM_PER_S,
+    )
     for scalar_value, constant_value in zip(
-        scalar_values, constant_values, strict=True
+        scalar_values, power_values, strict=True
     ):
         np.testing.assert_allclose(
             np.asarray(constant_value),
@@ -153,36 +146,32 @@ def test_variable_velocity_emission_positions_use_cumulative_integral():
             atol=1.0e-8,
         )
 
-    velocity = jnp.linspace(350.0, 1050.0, 134, dtype=jnp.float32)
-    schedule = jnp.stack((jnp.full_like(velocity, 190.0), velocity), axis=-1)
-    _, _, source_x, dt = emission_schedule_from_process(schedule, 134)
-    expected_midpoints = (
-        jnp.cumsum(velocity) - jnp.asarray(0.5, dtype=jnp.float32) * velocity
-    ) * dt
-    np.testing.assert_allclose(
-        np.asarray(source_x), LASER_START_X_MM + np.asarray(expected_midpoints)
-    )
-    endpoint = source_x[-1] + 0.5 * velocity[-1] * dt
+    _, _, source_x, dt = power_values
+    endpoint = source_x[-1] + 0.5 * FIXED_VELOCITY_MM_PER_S * dt
     np.testing.assert_allclose(
         np.asarray(endpoint), LASER_START_X_MM + TRACK_LENGTH_MM, atol=1.0e-6
     )
 
 
-def test_temperature_accepts_a_differentiable_time_schedule():
+def test_temperature_accepts_a_differentiable_fixed_velocity_power_schedule():
     centroids = jnp.asarray(
         ((0.05, 0.1, 0.1), (0.25, 0.1, 0.08)), dtype=jnp.float32
     )
-    temperature = make_differentiable_temperature(centroids, integral_steps=4)
+    temperature = make_differentiable_temperature(
+        centroids,
+        integral_steps=4,
+        fixed_velocity_mm_per_s=FIXED_VELOCITY_MM_PER_S,
+    )
     scalar = jnp.asarray((190.0, 700.0), dtype=jnp.float32)
-    schedule = jnp.tile(scalar[None, :], (4, 1))
+    power = jnp.full((4,), 190.0, dtype=jnp.float32)
     np.testing.assert_allclose(
-        np.asarray(temperature(7, schedule)),
+        np.asarray(temperature(7, power)),
         np.asarray(temperature(7, scalar)),
         rtol=1.0e-5,
         atol=1.0e-4,
     )
-    gradient = jax.grad(lambda values: jnp.sum(temperature(7, values)))(schedule)
-    assert gradient.shape == (4, 2)
+    gradient = jax.grad(lambda values: jnp.sum(temperature(7, values)))(power)
+    assert gradient.shape == (4,)
     assert np.all(np.isfinite(np.asarray(gradient)))
 
 
@@ -195,34 +184,32 @@ def test_small_trajectory_round_trip(tmp_path):
     tau_visual = normalized_time_grid(257, midpoint=False)
     curves = control_curves(parameters, tau_active, tau_visual)
     P = [np.asarray(curves["P_query"]) for _ in range(2)]
-    v = [np.asarray(curves["v_query"]) for _ in range(2)]
     P_active = [np.asarray(curves["P_active"]) for _ in range(2)]
-    v_active = [np.asarray(curves["v_active"]) for _ in range(2)]
-    T_scan = [float(curves["T_scan"]) for _ in range(2)]
+    P_min = [float(curves["P_min"]) for _ in range(2)]
     P_mean = [float(curves["P_mean"]) for _ in range(2)]
-    v_mean = [float(curves["v_mean"]) for _ in range(2)]
+    P_max = [float(curves["P_max"]) for _ in range(2)]
     controls_path = tmp_path / "control_curves.npz"
     save_control_history(
         controls_path,
         tau_visual,
         tau_active,
         P,
-        v,
         P_active,
-        v_active,
-        T_scan,
+        P_min,
         P_mean,
-        v_mean,
+        P_max,
     )
     with np.load(params_path, allow_pickle=False) as archive:
         assert archive["MLP_P_W1"].shape == (2, 3, 16)
-        assert archive["MLP_v_b3"].shape == (2, 1)
+        assert not any(name.startswith("MLP_v_") for name in archive.files)
     with np.load(controls_path, allow_pickle=False) as archive:
         assert archive["P_history"].shape == (2, 257)
-        assert archive["v_active_history"].shape == (2, 134)
-        assert archive["T_scan_history"].shape == (2,)
+        assert archive["P_active_history"].shape == (2, 134)
+        assert archive["P_min_history"].shape == (2,)
         assert archive["P_mean_history"].shape == (2,)
-        assert archive["v_mean_history"].shape == (2,)
+        assert archive["P_max_history"].shape == (2,)
+        assert float(archive["fixed_velocity_mm_per_s"]) == 700.0
+        assert not any(name.startswith("v_") for name in archive.files)
 
 
 def test_latest_checkpoint_resumes_the_next_adam_update(tmp_path):
@@ -257,12 +244,10 @@ def test_two_adam_updates_persist_parameter_and_control_histories(tmp_path):
     parameter_history = [parameters_to_host(parameters)]
     curves = control_curves(parameters, tau_active, tau_visual)
     P_history = [np.asarray(curves["P_query"])]
-    v_history = [np.asarray(curves["v_query"])]
     P_active_history = [np.asarray(curves["P_active"])]
-    v_active_history = [np.asarray(curves["v_active"])]
-    T_scan_history = [float(curves["T_scan"])]
+    P_min_history = [float(curves["P_min"])]
     P_mean_history = [float(curves["P_mean"])]
-    v_mean_history = [float(curves["v_mean"])]
+    P_max_history = [float(curves["P_max"])]
 
     for scale in (1.0, 2.0):
         gradient = jax.tree_util.tree_map(
@@ -275,12 +260,10 @@ def test_two_adam_updates_persist_parameter_and_control_histories(tmp_path):
         parameter_history.append(parameters_to_host(parameters))
         curves = control_curves(parameters, tau_active, tau_visual)
         P_history.append(np.asarray(curves["P_query"]))
-        v_history.append(np.asarray(curves["v_query"]))
         P_active_history.append(np.asarray(curves["P_active"]))
-        v_active_history.append(np.asarray(curves["v_active"]))
-        T_scan_history.append(float(curves["T_scan"]))
+        P_min_history.append(float(curves["P_min"]))
         P_mean_history.append(float(curves["P_mean"]))
-        v_mean_history.append(float(curves["v_mean"]))
+        P_max_history.append(float(curves["P_max"]))
 
     params_path = tmp_path / "mlp_params_history.npz"
     controls_path = tmp_path / "control_curves.npz"
@@ -291,12 +274,10 @@ def test_two_adam_updates_persist_parameter_and_control_histories(tmp_path):
         tau_visual,
         tau_active,
         P_history,
-        v_history,
         P_active_history,
-        v_active_history,
-        T_scan_history,
+        P_min_history,
         P_mean_history,
-        v_mean_history,
+        P_max_history,
     )
     save_optimizer_checkpoint(
         checkpoint_path, parameters, optimizer_state, 2, loss=1.0
@@ -304,11 +285,12 @@ def test_two_adam_updates_persist_parameter_and_control_histories(tmp_path):
 
     with np.load(params_path, allow_pickle=False) as archive:
         assert archive["MLP_P_W1"].shape == (3, 3, 16)
-        assert archive["MLP_v_b3"].shape == (3, 1)
+        assert not any(name.startswith("MLP_v_") for name in archive.files)
     with np.load(controls_path, allow_pickle=False) as archive:
         assert archive["P_history"].shape == (3, 257)
-        assert archive["v_active_history"].shape == (3, 134)
-        assert archive["T_scan_history"].shape == (3,)
+        assert archive["P_active_history"].shape == (3, 134)
+        assert archive["P_min_history"].shape == (3,)
+        assert archive["P_max_history"].shape == (3,)
     restored = load_optimizer_checkpoint(checkpoint_path)
     assert restored["update"] == 2
     parameters_to_host(restored["parameters"])
@@ -334,17 +316,22 @@ def test_trajectory_csv_accepts_every_melt_metric(tmp_path):
 
 def test_startup_comparison_requires_exact_discrete_parity(tmp_path):
     fields = {
+        "MLP_P_W1": np.zeros((3, 16), dtype=np.float32),
+        "MLP_P_b1": np.zeros((16,), dtype=np.float32),
+        "MLP_P_W2": np.zeros((16, 16), dtype=np.float32),
+        "MLP_P_b2": np.zeros((16,), dtype=np.float32),
+        "MLP_P_W3": np.zeros((16, 1), dtype=np.float32),
+        "MLP_P_b3": np.zeros((1,), dtype=np.float32),
         "tau_active": np.arange(3, dtype=np.float32),
         "tau_visual": np.arange(4, dtype=np.float32),
         "P_active": np.full(3, 190.0, dtype=np.float32),
-        "v_active": np.full(3, 700.0, dtype=np.float32),
         "P_query": np.full(4, 190.0, dtype=np.float32),
-        "v_query": np.full(4, 700.0, dtype=np.float32),
         "morphology_ids": np.asarray((1, 2, 3), dtype=np.int16),
         "melted": np.asarray((True, False, True)),
         "fired": np.asarray((True, False)),
         "blocked": np.asarray((False, True)),
-        "T_scan": np.asarray(TRACK_LENGTH_MM / 700.0, dtype=np.float32),
+        "fixed_velocity_mm_per_s": np.asarray(700.0, dtype=np.float32),
+        "scan_time_s": np.asarray(TRACK_LENGTH_MM / 700.0, dtype=np.float32),
         "emission_dt": np.asarray(
             TRACK_LENGTH_MM / 700.0 / 3.0, dtype=np.float32
         ),
@@ -362,13 +349,14 @@ def test_startup_comparison_requires_exact_discrete_parity(tmp_path):
     np.savez_compressed(left, **fields)
     np.savez_compressed(right, **fields)
     assert compare_startup_artifacts(left, right)["passed"]
-    fields["P_active"][0] += np.float32(8.0e-4)
     fields["u0_loss"] = np.asarray(2.0 + 1.5e-5)
-    np.savez_compressed(right, **fields)
-    assert compare_startup_artifacts(left, right)["passed"]
     fields["S0"] = np.asarray(1.0 + 3.0e-6)
     np.savez_compressed(right, **fields)
     assert compare_startup_artifacts(left, right)["passed"]
+    fields["P_active"][0] += np.float32(2.0e-3)
+    np.savez_compressed(right, **fields)
+    assert not compare_startup_artifacts(left, right)["passed"]
+    fields["P_active"][0] -= np.float32(2.0e-3)
     fields["blocked"] = np.asarray((False, False))
     np.savez_compressed(right, **fields)
     assert not compare_startup_artifacts(left, right)["passed"]

@@ -1,4 +1,4 @@
-"""Small continuous MLP controls and lightweight trajectory persistence."""
+"""Bounded power-only MLP control and lightweight trajectory persistence."""
 
 from __future__ import annotations
 
@@ -9,9 +9,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from src.pf.ss316l_design.grid_config import TRACK_LENGTH_MM
-
-
 MLP_ARCHITECTURE = (3, 16, 16, 1)
 MLP_INITIALIZATION_SEED = 1
 MLP_INITIALIZATION_KIND = "glorot_uniform"
@@ -19,9 +16,8 @@ ACTIVE_GRID_SIZE = 134
 VISUAL_GRID_SIZE = 257
 POWER_MIN_W = 50.0
 POWER_MAX_W = 500.0
-VELOCITY_MIN_MM_PER_S = 100.0
-VELOCITY_MAX_MM_PER_S = 2000.0
-NETWORK_NAMES = ("P", "v")
+FIXED_VELOCITY_MM_PER_S = 700.0
+NETWORK_NAMES = ("P",)
 PARAMETER_NAMES = ("W1", "b1", "W2", "b2", "W3", "b3")
 PARAMETER_SHAPES = {
     "W1": (3, 16),
@@ -47,7 +43,7 @@ def normalized_time_grid(size, *, midpoint):
 
 
 def mlp_network_seeds(seed=MLP_INITIALIZATION_SEED):
-    """Return the deterministic P/v child seeds used by initialization."""
+    """Return the deterministic power-network child seed."""
     master = np.random.RandomState(int(seed))
     child_seeds = master.randint(
         0,
@@ -64,7 +60,7 @@ def mlp_network_seeds(seed=MLP_INITIALIZATION_SEED):
 
 
 def initialize_mlp_parameters(seed=MLP_INITIALIZATION_SEED):
-    """Initialize independent P/v networks with Glorot-uniform weights."""
+    """Initialize the power network with Glorot-uniform weights."""
     child_seeds = mlp_network_seeds(seed)
 
     def one_network(child_seed):
@@ -95,9 +91,9 @@ def initialize_mlp_parameters(seed=MLP_INITIALIZATION_SEED):
 
 
 def validate_mlp_parameters(parameters):
-    """Validate the fixed two-network parameter tree."""
+    """Validate the fixed power-only parameter tree."""
     if set(parameters) != set(NETWORK_NAMES):
-        raise ValueError("MLP parameter tree must contain P and v networks")
+        raise ValueError("MLP parameter tree must contain only the P network")
     for network_name in NETWORK_NAMES:
         network = parameters[network_name]
         if set(network) != set(PARAMETER_NAMES):
@@ -139,48 +135,33 @@ def bounded_control(raw_output, lower, upper):
 
 
 def control_curves(parameters, tau_active, tau_query):
-    """Evaluate bounded active/query controls and the physical scan time."""
+    """Evaluate bounded active/query power controls."""
     active = jnp.asarray(tau_active, dtype=jnp.float32)
     query = jnp.asarray(tau_query, dtype=jnp.float32)
     P_active = bounded_control(
         apply_mlp(parameters["P"], active), POWER_MIN_W, POWER_MAX_W
     )
-    v_active = bounded_control(
-        apply_mlp(parameters["v"], active),
-        VELOCITY_MIN_MM_PER_S,
-        VELOCITY_MAX_MM_PER_S,
-    )
     P_query = bounded_control(
         apply_mlp(parameters["P"], query), POWER_MIN_W, POWER_MAX_W
     )
-    v_query = bounded_control(
-        apply_mlp(parameters["v"], query),
-        VELOCITY_MIN_MM_PER_S,
-        VELOCITY_MAX_MM_PER_S,
-    )
-    P_mean = jnp.mean(P_active)
-    v_mean = jnp.mean(v_active)
-    T_scan = jnp.asarray(TRACK_LENGTH_MM, dtype=jnp.float32) / v_mean
     return {
         "P_active": P_active,
-        "v_active": v_active,
         "P_query": P_query,
-        "v_query": v_query,
-        "P_mean": P_mean,
-        "v_mean": v_mean,
-        "T_scan": T_scan,
+        "P_min": jnp.min(P_active),
+        "P_mean": jnp.mean(P_active),
+        "P_max": jnp.max(P_active),
     }
 
 
-def active_process_schedule(parameters, tau_active):
-    """Return the thermal ``(134, 2)`` schedule."""
+def active_power_schedule(parameters, tau_active):
+    """Return the 134 midpoint powers for the fixed-velocity thermal path."""
     curves = control_curves(parameters, tau_active, tau_active)
-    return jnp.stack((curves["P_active"], curves["v_active"]), axis=-1)
+    return curves["P_active"]
 
 
-def network_gradient_norm(gradient, network_name):
-    """Return the global L2 norm over all six leaves of one MLP."""
-    leaves = jax.tree_util.tree_leaves(gradient[network_name])
+def network_gradient_norm(gradient):
+    """Return the global L2 norm over all six power-network leaves."""
+    leaves = jax.tree_util.tree_leaves(gradient["P"])
     return jnp.sqrt(
         sum(jnp.sum(jnp.asarray(leaf) ** 2) for leaf in leaves)
     )
@@ -240,24 +221,20 @@ def save_control_history(
     tau_visual,
     tau_active,
     P_history,
-    v_history,
     P_active_history,
-    v_active_history,
-    T_scan_history,
+    P_min_history,
     P_mean_history,
-    v_mean_history,
+    P_max_history,
 ):
-    """Save expanded controls for every available u-state."""
+    """Save expanded power controls for every available u-state."""
     state_count = len(P_history)
     if state_count == 0 or any(
         len(values) != state_count
         for values in (
-            v_history,
             P_active_history,
-            v_active_history,
-            T_scan_history,
+            P_min_history,
             P_mean_history,
-            v_mean_history,
+            P_max_history,
         )
     ):
         raise ValueError("control histories must be nonempty and aligned")
@@ -267,12 +244,13 @@ def save_control_history(
         tau_visual=np.asarray(tau_visual, dtype=np.float32),
         tau_active=np.asarray(tau_active, dtype=np.float32),
         P_history=np.stack(P_history).astype(np.float32),
-        v_history=np.stack(v_history).astype(np.float32),
         P_active_history=np.stack(P_active_history).astype(np.float32),
-        v_active_history=np.stack(v_active_history).astype(np.float32),
-        T_scan_history=np.asarray(T_scan_history, dtype=np.float32),
+        P_min_history=np.asarray(P_min_history, dtype=np.float32),
         P_mean_history=np.asarray(P_mean_history, dtype=np.float32),
-        v_mean_history=np.asarray(v_mean_history, dtype=np.float32),
+        P_max_history=np.asarray(P_max_history, dtype=np.float32),
+        fixed_velocity_mm_per_s=np.asarray(
+            FIXED_VELOCITY_MM_PER_S, dtype=np.float32
+        ),
     )
 
 

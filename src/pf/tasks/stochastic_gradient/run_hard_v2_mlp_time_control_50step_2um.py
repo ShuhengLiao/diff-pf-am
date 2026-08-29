@@ -1,4 +1,4 @@
-"""Common 2 um MLP time-control implementation for time-only and Joint-ST."""
+"""Common 2 um power-only MLP implementation for time-only and Joint-ST."""
 
 from __future__ import annotations
 
@@ -52,12 +52,7 @@ CSV_FIELDS = (
     "P_min",
     "P_max",
     "P_mean",
-    "v_min",
-    "v_max",
-    "v_mean",
-    "T_scan",
     "grad_P_mlp_norm",
-    "grad_v_mlp_norm",
     "gradient_runtime_seconds",
     "melt_x_extent_um",
     "melt_depth_um",
@@ -179,20 +174,22 @@ def compare_startup_artifacts(left_path, right_path):
     exact_fields = (
         "tau_active",
         "tau_visual",
+        "MLP_P_W1",
+        "MLP_P_b1",
+        "MLP_P_W2",
+        "MLP_P_b2",
+        "MLP_P_W3",
+        "MLP_P_b3",
+        "source_x",
         "morphology_ids",
         "melted",
         "fired",
         "blocked",
     )
-    close_array_fields = (
-        "P_active",
-        "v_active",
-        "P_query",
-        "v_query",
-        "source_x",
-    )
+    close_array_fields = ("P_active", "P_query")
     scalar_fields = (
-        "T_scan",
+        "fixed_velocity_mm_per_s",
+        "scan_time_s",
         "emission_dt",
         "laser_endpoint",
         "S0",
@@ -253,6 +250,7 @@ def _build_experiment(
     from src.pf.gaussian_nucleation.hard_v2.solver import make_hard_v2_forward
     from src.pf.ss316l_design.roi_vgg_design import (
         configure_vgg_target,
+        make_differentiable_temperature,
         melt_soft_mask,
         roi_soft_boundary,
     )
@@ -264,8 +262,9 @@ def _build_experiment(
     )
     from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
         ACTIVE_GRID_SIZE,
+        FIXED_VELOCITY_MM_PER_S,
         VISUAL_GRID_SIZE,
-        active_process_schedule,
+        active_power_schedule,
         control_curves,
         initialize_mlp_parameters,
         normalized_time_grid,
@@ -305,6 +304,14 @@ def _build_experiment(
         spacing_um, (2.0, 2.0, 2.0), rtol=0.0, atol=1.0e-9
     ):
         raise RuntimeError("MLP run requires the frozen 2 um reduced domain")
+    problem = dict(problem)
+    problem["temperature_for_process"] = make_differentiable_temperature(
+        problem["centroids"],
+        ACTIVE_GRID_SIZE,
+        kernel=problem.get("thermal_kernel", "dense"),
+        shape_zyx=shape,
+        fixed_velocity_mm_per_s=FIXED_VELOCITY_MM_PER_S,
+    )
     parameters = problem["parameters"]._replace(
         mean_undercooling_K=MEAN_UNDERCOOLING_K,
         std_undercooling_K=STD_UNDERCOOLING_K,
@@ -318,7 +325,7 @@ def _build_experiment(
     tau_active = jnp.asarray(tau_active_host)
     tau_visual = jnp.asarray(tau_visual_host)
     initial_parameters = initialize_mlp_parameters()
-    initial_schedule = active_process_schedule(initial_parameters, tau_active)
+    initial_power = active_power_schedule(initial_parameters, tau_active)
 
     hard_forward = make_hard_v2_forward(
         problem, n_steps=N_STEPS, capacity=CAPACITY, q_occ_max=Q_OCC_MAX
@@ -339,8 +346,8 @@ def _build_experiment(
     target_hard_compiled = jax.jit(fixed_target).lower(
         jnp.asarray(TARGET_PROCESS, dtype=jnp.float32)
     ).compile()
-    schedule_hard_compiled = jax.jit(
-        lambda mlp: fixed_hard(active_process_schedule(mlp, tau_active))
+    power_hard_compiled = jax.jit(
+        lambda mlp: fixed_hard(active_power_schedule(mlp, tau_active))
     ).lower(initial_parameters).compile()
 
     initial_device, initial_seconds = _run_compiled(
@@ -467,8 +474,8 @@ def _build_experiment(
     thermal_monitor = make_center_xz_thermal_monitor(problem, N_STEPS)
 
     def image_objective(mlp):
-        schedule = active_process_schedule(mlp, tau_active)
-        result = time_forward(schedule, parameters)
+        power = active_power_schedule(mlp, tau_active)
+        result = time_forward(power, parameters)
         rendered = roi_soft_boundary(
             _eta_xz(result["eta"], shape),
             fixed_roi_device,
@@ -496,8 +503,8 @@ def _build_experiment(
         }
 
     def startup_forward(mlp):
-        schedule = active_process_schedule(mlp, tau_active)
-        result = time_forward(schedule, parameters)
+        power = active_power_schedule(mlp, tau_active)
+        result = time_forward(power, parameters)
         rendered = roi_soft_boundary(
             _eta_xz(result["eta"], shape),
             fixed_roi_device,
@@ -524,8 +531,8 @@ def _build_experiment(
         }
 
     def thermal_values(mlp):
-        schedule = active_process_schedule(mlp, tau_active)
-        maximum_xz, melt_guard = thermal_monitor(schedule)
+        power = active_power_schedule(mlp, tau_active)
+        maximum_xz, melt_guard = thermal_monitor(power)
         current_mask = melt_soft_mask(maximum_xz)[z0:z1, x0:x1]
         mask_hat = normalized_mask_mse(
             current_mask, target_mask_device, mask_scale_device
@@ -555,7 +562,7 @@ def _build_experiment(
         "tau_active": tau_active,
         "tau_visual": tau_visual,
         "initial_parameters": initial_parameters,
-        "initial_schedule": initial_schedule,
+        "initial_power": initial_power,
         "initial": initial,
         "target": target,
         "normalizers": normalizers,
@@ -570,7 +577,7 @@ def _build_experiment(
         "target_mask": target_mask,
         "mask_scale": mask_scale,
         "scalar_hard_compiled": scalar_hard_compiled,
-        "schedule_hard_compiled": schedule_hard_compiled,
+        "power_hard_compiled": power_hard_compiled,
         "startup_compiled": startup_compiled,
         "thermal_compiled": thermal_compiled,
         "image_forward_compiled": image_forward_compiled,
@@ -591,13 +598,17 @@ def _run_startup(output, paths, experiment, configuration):
     from src.pf.ss316l_design.roi_vgg_design import (
         emission_schedule_from_process,
     )
+    from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
+        FIXED_VELOCITY_MM_PER_S,
+        PARAMETER_NAMES,
+    )
 
     parameters = experiment["initial_parameters"]
     startup_device, startup_seconds = _run_compiled(
         experiment["startup_compiled"], parameters
     )
     hard_device, hard_seconds = _run_compiled(
-        experiment["schedule_hard_compiled"], parameters
+        experiment["power_hard_compiled"], parameters
     )
     startup = jax.device_get(startup_device)
     hard = jax.device_get(hard_device)
@@ -609,14 +620,18 @@ def _run_startup(output, paths, experiment, configuration):
         )
     )
     schedule_geometry = jax.device_get(
-        emission_schedule_from_process(experiment["initial_schedule"], 134)
+        emission_schedule_from_process(
+            experiment["initial_power"],
+            134,
+            fixed_velocity_mm_per_s=FIXED_VELOCITY_MM_PER_S,
+        )
     )
     _, emission, source_x, emission_dt = schedule_geometry
     P_active = np.asarray(curves["P_active"], dtype=np.float32)
-    v_active = np.asarray(curves["v_active"], dtype=np.float32)
-    T_scan = float(curves["T_scan"])
+    scan_time_s = float(TRACK_LENGTH_MM / FIXED_VELOCITY_MM_PER_S)
     laser_endpoint = float(
-        source_x[-1] + 0.5 * v_active[-1] * float(emission_dt)
+        source_x[-1]
+        + 0.5 * FIXED_VELOCITY_MM_PER_S * float(emission_dt)
     )
     counts = {
         "fired": int(np.count_nonzero(startup["fired"])),
@@ -635,13 +650,11 @@ def _run_startup(output, paths, experiment, configuration):
             and np.min(P_active) >= 50.0
             and np.max(P_active) <= 500.0
         ),
-        "v_bounded": bool(
-            np.all(np.isfinite(v_active))
-            and np.min(v_active) >= 100.0
-            and np.max(v_active) <= 2000.0
+        "fixed_velocity_700": bool(
+            FIXED_VELOCITY_MM_PER_S == 700.0
         ),
         "scan_time_finite": bool(
-            np.isfinite(T_scan) and T_scan > 0.0
+            np.isfinite(scan_time_s) and scan_time_s > 0.0
         ),
         "emission_finite": bool(
             np.all(np.isfinite(np.asarray(emission)))
@@ -655,7 +668,7 @@ def _run_startup(output, paths, experiment, configuration):
                 atol=1.0e-8,
             )
         ),
-        "schedule_vs_hard_morphology": bool(
+        "time_forward_vs_hard_morphology": bool(
             np.array_equal(
                 np.argmax(eta_schedule, axis=-1),
                 np.argmax(eta_hard, axis=-1),
@@ -705,16 +718,22 @@ def _run_startup(output, paths, experiment, configuration):
         },
     }
     artifact_path = paths["numpy"] / "startup_parity.npz"
+    parameter_arrays = {
+        f"MLP_P_{name}": np.asarray(parameters["P"][name], dtype=np.float32)
+        for name in PARAMETER_NAMES
+    }
     _save_startup_npz(
         artifact_path,
         {
+            **parameter_arrays,
             "tau_active": experiment["tau_active_host"],
             "tau_visual": experiment["tau_visual_host"],
             "P_active": P_active,
-            "v_active": v_active,
             "P_query": np.asarray(curves["P_query"], dtype=np.float32),
-            "v_query": np.asarray(curves["v_query"], dtype=np.float32),
-            "T_scan": np.asarray(T_scan, dtype=np.float32),
+            "fixed_velocity_mm_per_s": np.asarray(
+                FIXED_VELOCITY_MM_PER_S, dtype=np.float32
+            ),
+            "scan_time_s": np.asarray(scan_time_s, dtype=np.float32),
             "emission_dt": np.asarray(emission_dt, dtype=np.float32),
             "source_x": np.asarray(source_x, dtype=np.float32),
             "laser_endpoint": np.asarray(laser_endpoint, dtype=np.float32),
@@ -750,12 +769,10 @@ def _control_snapshot(experiment, parameters):
         name: np.asarray(curves[name], dtype=np.float32).copy()
         for name in (
             "P_active",
-            "v_active",
             "P_query",
-            "v_query",
+            "P_min",
             "P_mean",
-            "v_mean",
-            "T_scan",
+            "P_max",
         )
     }
 
@@ -784,10 +801,8 @@ def _record(
 
     maximum_xz, melt_guard, mask_hat = thermal
     P_active = controls["P_active"]
-    v_active = controls["v_active"]
     if gradient is None:
         grad_P = ""
-        grad_v = ""
         gradient_runtime = ""
         software_valid = bool(
             np.isfinite(float(value))
@@ -801,8 +816,7 @@ def _record(
             network_gradient_norm,
         )
 
-        grad_P = float(network_gradient_norm(gradient, "P"))
-        grad_v = float(network_gradient_norm(gradient, "v"))
+        grad_P = float(network_gradient_norm(gradient))
         gradient_runtime = float(gradient_seconds)
         gradient_leaves = jax.tree_util.tree_leaves(gradient)
         software_valid = bool(
@@ -839,12 +853,7 @@ def _record(
         "P_min": float(np.min(P_active)),
         "P_max": float(np.max(P_active)),
         "P_mean": float(np.mean(P_active)),
-        "v_min": float(np.min(v_active)),
-        "v_max": float(np.max(v_active)),
-        "v_mean": float(np.mean(v_active)),
-        "T_scan": float(controls["T_scan"]),
         "grad_P_mlp_norm": grad_P,
-        "grad_v_mlp_norm": grad_v,
         "gradient_runtime_seconds": gradient_runtime,
         **_melt_metrics(maximum_xz, spacing_um, liquidus),
         "software_valid": software_valid,
@@ -909,12 +918,10 @@ def _run_optimization(output, paths, experiment, configuration):
     parameter_history = [parameters_to_host(parameters)]
     first_controls = _control_snapshot(experiment, parameters)
     P_history = [first_controls["P_query"]]
-    v_history = [first_controls["v_query"]]
     P_active_history = [first_controls["P_active"]]
-    v_active_history = [first_controls["v_active"]]
-    T_scan_history = [float(first_controls["T_scan"])]
+    P_min_history = [float(first_controls["P_min"])]
     P_mean_history = [float(first_controls["P_mean"])]
-    v_mean_history = [float(first_controls["v_mean"])]
+    P_max_history = [float(first_controls["P_max"])]
     rows = []
     best_loss = np.inf
     best_update = None
@@ -931,12 +938,10 @@ def _run_optimization(output, paths, experiment, configuration):
         experiment["tau_visual_host"],
         experiment["tau_active_host"],
         P_history,
-        v_history,
         P_active_history,
-        v_active_history,
-        T_scan_history,
+        P_min_history,
         P_mean_history,
-        v_mean_history,
+        P_max_history,
     )
     liquidus = float(
         experiment["problem"]["config"].nucleation.liquidus_temperature
@@ -956,11 +961,7 @@ def _run_optimization(output, paths, experiment, configuration):
         auxiliary = jax.device_get(auxiliary)
         gradient = jax.device_get(gradient)
         thermal = jax.device_get(thermal_device)
-        controls = {
-            "P_active": P_active_history[update],
-            "v_active": v_active_history[update],
-            "T_scan": T_scan_history[update],
-        }
+        controls = {"P_active": P_active_history[update]}
         row = _record(
             update,
             value,
@@ -1018,24 +1019,20 @@ def _run_optimization(output, paths, experiment, configuration):
         controls = _control_snapshot(experiment, parameters)
         parameter_history.append(snapshot)
         P_history.append(controls["P_query"])
-        v_history.append(controls["v_query"])
         P_active_history.append(controls["P_active"])
-        v_active_history.append(controls["v_active"])
-        T_scan_history.append(float(controls["T_scan"]))
+        P_min_history.append(float(controls["P_min"]))
         P_mean_history.append(float(controls["P_mean"]))
-        v_mean_history.append(float(controls["v_mean"]))
+        P_max_history.append(float(controls["P_max"]))
         save_parameter_history(params_path, parameter_history)
         save_control_history(
             controls_path,
             experiment["tau_visual_host"],
             experiment["tau_active_host"],
             P_history,
-            v_history,
             P_active_history,
-            v_active_history,
-            T_scan_history,
+            P_min_history,
             P_mean_history,
-            v_mean_history,
+            P_max_history,
         )
 
     forward_device, forward_seconds = _run_compiled(
@@ -1050,11 +1047,7 @@ def _run_optimization(output, paths, experiment, configuration):
         None,
         None,
         jax.device_get(thermal_device),
-        {
-            "P_active": P_active_history[-1],
-            "v_active": v_active_history[-1],
-            "T_scan": T_scan_history[-1],
-        },
+        {"P_active": P_active_history[-1]},
         experiment["normalizers"],
         experiment["spacing_um"],
         liquidus,
@@ -1084,12 +1077,10 @@ def _run_optimization(output, paths, experiment, configuration):
     print(json.dumps({"event": "state", **_jsonable(final_row)}), flush=True)
     control_history_lengths = (
         len(P_history),
-        len(v_history),
         len(P_active_history),
-        len(v_active_history),
-        len(T_scan_history),
+        len(P_min_history),
         len(P_mean_history),
-        len(v_mean_history),
+        len(P_max_history),
     )
     if (
         len(parameter_history) != 51
@@ -1108,10 +1099,10 @@ def _run_optimization(output, paths, experiment, configuration):
         for network, values in best_parameters.items()
     }
     best_hard_device, best_forward_seconds = _run_compiled(
-        experiment["schedule_hard_compiled"], best_parameters_device
+        experiment["power_hard_compiled"], best_parameters_device
     )
     final_hard_device, final_hard_seconds = _run_compiled(
-        experiment["schedule_hard_compiled"], parameters
+        experiment["power_hard_compiled"], parameters
     )
     best_hard = jax.device_get(best_hard_device)
     final_hard = jax.device_get(final_hard_device)
@@ -1120,7 +1111,7 @@ def _run_optimization(output, paths, experiment, configuration):
         initial_hard_seconds = 0.0
     else:
         initial_hard_device, initial_hard_seconds = _run_compiled(
-            experiment["schedule_hard_compiled"],
+            experiment["power_hard_compiled"],
             experiment["initial_parameters"],
         )
         initial_hard = jax.device_get(initial_hard_device)
@@ -1202,6 +1193,7 @@ def run(
     """Run one frozen host configuration or its forward-only parity stage."""
     configure_global_fp32()
     from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
+        FIXED_VELOCITY_MM_PER_S,
         MLP_INITIALIZATION_KIND,
         MLP_INITIALIZATION_SEED,
         mlp_network_seeds,
@@ -1222,7 +1214,7 @@ def run(
         },
         "control_parameterization": "bounded_tanh",
         "power_bounds_W": [50.0, 500.0],
-        "velocity_bounds_mm_per_s": [100.0, 2000.0],
+        "fixed_velocity_mm_per_s": FIXED_VELOCITY_MM_PER_S,
         "initial_design": "xavier_mlp_u0",
         "normalizer_reference_process": list(INITIAL_PROCESS),
         "target_process": list(TARGET_PROCESS),
@@ -1256,14 +1248,12 @@ def run(
             "size": 257,
             "definition": "linspace(0,1,257)",
         },
-        "mean_velocity_constraint_mm_per_s": None,
-        "scan_time": "TRACK_LENGTH_MM / mean_active(v)",
-        "laser_position": "midpoint cumulative integral on [0,T_scan]",
+        "scan_time": "TRACK_LENGTH_MM / 700 mm/s",
+        "laser_position": "constant-velocity scalar quadrature at 700 mm/s",
         "thermal_time_grid": {
             "n_steps": N_STEPS,
             "dt_s": 2.0e-7,
             "total_time_s": N_STEPS * 2.0e-7,
-            "T_scan_exceedance": "monitor_only",
         },
         "normalizer_source": "host_scalar_190W_700mmps_reference",
         "guard_and_mask": "monitor_only",

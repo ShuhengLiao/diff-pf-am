@@ -136,10 +136,13 @@ def emission_schedule_from_process(
     integral_steps=THERMAL_INTEGRAL_STEPS,
     *,
     dtype=jnp.float32,
+    fixed_velocity_mm_per_s=None,
 ):
     """Return power, emission time, and source position for one process.
 
     A two-value input preserves the established constant-process quadrature.
+    A one-dimensional power schedule uses that same constant-velocity
+    quadrature when ``fixed_velocity_mm_per_s`` is supplied.
     A ``(integral_steps, 2)`` input supplies midpoint power and velocity on a
     uniform time grid.  The variable-velocity source position is the midpoint
     cumulative integral of velocity, normalized so the scan still spans the
@@ -153,6 +156,19 @@ def emission_schedule_from_process(
     if process.shape == (2,):
         power_W = jnp.broadcast_to(process[0], (count,))
         velocity_mm_per_s = process[1]
+    elif process.shape == (count,):
+        if fixed_velocity_mm_per_s is None:
+            raise ValueError(
+                "a power schedule requires fixed_velocity_mm_per_s"
+            )
+        power_W = process
+        velocity_mm_per_s = jnp.asarray(
+            fixed_velocity_mm_per_s, dtype=dtype
+        )
+    else:
+        power_W = None
+        velocity_mm_per_s = None
+    if power_W is not None:
         laser_on_time_s = TRACK_LENGTH_MM / velocity_mm_per_s
         emission_dt = laser_on_time_s / count
         emission = fractions * laser_on_time_s
@@ -160,7 +176,8 @@ def emission_schedule_from_process(
         return power_W, emission, source_x, emission_dt
     if process.shape != (count, 2):
         raise ValueError(
-            "process must have shape (2,) or (integral_steps, 2)"
+            "process must have shape (2,), (integral_steps,), or "
+            "(integral_steps, 2)"
         )
     power_W = process[:, 0]
     velocity = process[:, 1]
@@ -180,8 +197,9 @@ def make_differentiable_temperature(
     *,
     kernel="dense",
     shape_zyx=None,
+    fixed_velocity_mm_per_s=None,
 ):
-    """Return production Goldak temperature with JAX-valued ``(P, v)`` inputs.
+    """Return production Goldak temperature for scalar or scheduled controls.
 
     ``kernel="separable"`` is an algebraic reordering of the same fixed
     emission quadrature.  It evaluates the Cartesian x/y/z factors separately
@@ -223,6 +241,7 @@ def make_differentiable_temperature(
                 process_inputs,
                 count,
                 dtype=points.dtype,
+                fixed_velocity_mm_per_s=fixed_velocity_mm_per_s,
             )
         )
         time_s = jnp.asarray(step, dtype=points.dtype) * DT_S

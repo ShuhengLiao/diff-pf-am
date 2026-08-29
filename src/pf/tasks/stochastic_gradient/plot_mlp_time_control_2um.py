@@ -1,8 +1,8 @@
-"""Render the common PNG diagnostics for one 2 um MLP control run.
+"""Render the common PNG diagnostics for one 2 um power-MLP run.
 
 Figure contract:
     Core conclusion: show whether one backward rule descends the fixed pure-VGG
-        morphology objective and what smooth power/speed controls it learns.
+        morphology objective and what smooth power control it learns.
     Evidence: the full loss trajectory, u0/best/final controls, and retained
         Initial/Best/Final/Target hard morphology.
     Archetype: quantitative grid plus image plate; Python/matplotlib, PNG only.
@@ -99,37 +99,23 @@ def render_controls(control_path, output_path, best_update):
     with np.load(Path(control_path), allow_pickle=False) as archive:
         tau = np.asarray(archive["tau_visual"])
         power = np.asarray(archive["P_history"])
-        velocity = np.asarray(archive["v_history"])
-    if power.shape != (51, 257) or velocity.shape != (51, 257):
-        raise RuntimeError("control history must contain 51 x 257 curves")
-    figure, axes = plt.subplots(
-        2,
-        1,
-        sharex=True,
-        figsize=(89.0 / 25.4, 92.0 / 25.4),
-        gridspec_kw={"hspace": 0.12},
-    )
+    if power.shape != (51, 257):
+        raise RuntimeError("power history must contain 51 x 257 curves")
+    figure, axis = plt.subplots(figsize=(89.0 / 25.4, 62.0 / 25.4))
     selections = (
         (0, "u0", "#7F7F7F", "--"),
         (int(best_update), f"Best u{best_update}", "#2166AC", "-"),
         (50, "Final u50", "#B2182B", "-"),
     )
     for update, label, color, linestyle in selections:
-        axes[0].plot(tau, power[update], color=color, linestyle=linestyle, label=label)
-        axes[1].plot(
-            tau, velocity[update], color=color, linestyle=linestyle, label=label
-        )
-    axes[1].axhline(700.0, color="#4D4D4D", linewidth=0.9, linestyle=":")
-    axes[0].set_ylabel(r"$P$ (W)")
-    axes[1].set_ylabel(r"$v$ (mm s$^{-1}$)")
-    axes[1].set_xlabel(r"Normalized time $\tau$")
-    axes[0].legend(loc="best", frameon=False, ncol=3)
-    axes[0].set_ylim(50.0, 500.0)
-    axes[1].set_ylim(100.0, 2000.0)
-    for axis in axes:
-        axis.set_xlim(0.0, 1.0)
-        _style_axis(axis)
-    figure.subplots_adjust(left=0.17, right=0.98, bottom=0.12, top=0.98)
+        axis.plot(tau, power[update], color=color, linestyle=linestyle, label=label)
+    axis.set_ylabel(r"$P$ (W)")
+    axis.set_xlabel(r"Normalized time $\tau$")
+    axis.legend(loc="best", frameon=False, ncol=3)
+    axis.set_ylim(50.0, 500.0)
+    axis.set_xlim(0.0, 1.0)
+    _style_axis(axis)
+    figure.tight_layout(pad=0.6)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=600, bbox_inches="tight")
