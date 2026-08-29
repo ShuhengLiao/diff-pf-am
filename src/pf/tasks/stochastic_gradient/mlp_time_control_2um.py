@@ -14,10 +14,9 @@ from src.pf.ss316l_design.grid_config import TRACK_LENGTH_MM
 
 MLP_ARCHITECTURE = (3, 16, 16, 1)
 MLP_INITIALIZATION_SEED = 1
+MLP_INITIALIZATION_KIND = "glorot_uniform"
 ACTIVE_GRID_SIZE = 134
 VISUAL_GRID_SIZE = 257
-BASE_POWER_W = 190.0
-BASE_VELOCITY_MM_PER_S = 700.0
 POWER_MIN_W = 50.0
 POWER_MAX_W = 500.0
 VELOCITY_MIN_MM_PER_S = 100.0
@@ -47,80 +46,51 @@ def normalized_time_grid(size, *, midpoint):
     return np.linspace(0.0, 1.0, count, dtype=np.float32)
 
 
+def mlp_network_seeds(seed=MLP_INITIALIZATION_SEED):
+    """Return the deterministic P/v child seeds used by initialization."""
+    master = np.random.RandomState(int(seed))
+    child_seeds = master.randint(
+        0,
+        np.iinfo(np.int32).max,
+        size=len(NETWORK_NAMES),
+        dtype=np.int32,
+    )
+    return {
+        network: int(child_seed)
+        for network, child_seed in zip(
+            NETWORK_NAMES, child_seeds, strict=True
+        )
+    }
+
+
 def initialize_mlp_parameters(seed=MLP_INITIALIZATION_SEED):
-    """Initialize independent P/v networks with exact 190/700 controls."""
-    rng = np.random.RandomState(int(seed))
+    """Initialize independent P/v networks with Glorot-uniform weights."""
+    child_seeds = mlp_network_seeds(seed)
 
-    def initial_bias(target, lower, upper):
-        target = np.float32(target)
-        lower = np.float32(lower)
-        span = np.float32(np.float32(upper) - lower)
-        fraction = np.float32((target - lower) / span)
-        centered = np.float32(np.float32(2.0) * fraction - np.float32(1.0))
-        return np.asarray((np.arctanh(centered),), dtype=np.float32)
+    def one_network(child_seed):
+        rng = np.random.RandomState(int(child_seed))
 
-    def one_network(output_bias):
-        W1 = (
-            rng.standard_normal(PARAMETER_SHAPES["W1"])
-            * (0.1 / np.sqrt(3.0))
-        ).astype(np.float32)
-        W2 = (
-            rng.standard_normal(PARAMETER_SHAPES["W2"])
-            * (0.1 / np.sqrt(16.0))
-        ).astype(np.float32)
+        def weight(name, fan_in, fan_out):
+            limit = np.sqrt(6.0 / float(fan_in + fan_out))
+            return rng.uniform(
+                -limit,
+                limit,
+                size=PARAMETER_SHAPES[name],
+            ).astype(np.float32)
+
         return {
-            "W1": jnp.asarray(W1),
+            "W1": jnp.asarray(weight("W1", 3, 16)),
             "b1": jnp.zeros(PARAMETER_SHAPES["b1"], dtype=jnp.float32),
-            "W2": jnp.asarray(W2),
+            "W2": jnp.asarray(weight("W2", 16, 16)),
             "b2": jnp.zeros(PARAMETER_SHAPES["b2"], dtype=jnp.float32),
-            "W3": jnp.zeros(PARAMETER_SHAPES["W3"], dtype=jnp.float32),
-            "b3": jnp.asarray(output_bias, dtype=jnp.float32),
+            "W3": jnp.asarray(weight("W3", 16, 1)),
+            "b3": jnp.zeros(PARAMETER_SHAPES["b3"], dtype=jnp.float32),
         }
 
     parameters = {
-        "P": one_network(
-            initial_bias(BASE_POWER_W, POWER_MIN_W, POWER_MAX_W)
-        ),
-        "v": one_network(
-            initial_bias(
-                BASE_VELOCITY_MM_PER_S,
-                VELOCITY_MIN_MM_PER_S,
-                VELOCITY_MAX_MM_PER_S,
-            )
-        ),
+        network: one_network(child_seeds[network]) for network in NETWORK_NAMES
     }
     validate_mlp_parameters(parameters)
-    tau_active = normalized_time_grid(ACTIVE_GRID_SIZE, midpoint=True)
-    tau_visual = normalized_time_grid(VISUAL_GRID_SIZE, midpoint=False)
-    curves = control_curves(parameters, tau_active, tau_visual)
-    exact_controls = (
-        np.array_equal(
-            np.asarray(curves["P_active"]),
-            np.full(ACTIVE_GRID_SIZE, BASE_POWER_W, dtype=np.float32),
-        ),
-        np.array_equal(
-            np.asarray(curves["v_active"]),
-            np.full(
-                ACTIVE_GRID_SIZE,
-                BASE_VELOCITY_MM_PER_S,
-                dtype=np.float32,
-            ),
-        ),
-        np.array_equal(
-            np.asarray(curves["P_query"]),
-            np.full(VISUAL_GRID_SIZE, BASE_POWER_W, dtype=np.float32),
-        ),
-        np.array_equal(
-            np.asarray(curves["v_query"]),
-            np.full(
-                VISUAL_GRID_SIZE,
-                BASE_VELOCITY_MM_PER_S,
-                dtype=np.float32,
-            ),
-        ),
-    )
-    if not all(exact_controls):
-        raise RuntimeError("bounded MLP biases must recover exact 190/700 controls")
     return parameters
 
 

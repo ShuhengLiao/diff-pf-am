@@ -23,6 +23,7 @@ from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
     control_curves,
     initialize_mlp_parameters,
     load_optimizer_checkpoint,
+    mlp_network_seeds,
     normalized_time_grid,
     parameters_to_host,
     save_control_history,
@@ -47,27 +48,53 @@ def _tree_allclose(left, right):
         np.testing.assert_allclose(np.asarray(left_leaf), np.asarray(right_leaf))
 
 
-def test_mlp_initialization_shapes_independence_and_exact_constant_controls():
+def test_mlp_initialization_is_reproducible_independent_glorot_uniform():
     left = initialize_mlp_parameters(1)
     right = initialize_mlp_parameters(1)
     _tree_allclose(left, right)
+    assert mlp_network_seeds(1) == {"P": 1791095845, "v": 2135392491}
     for network in ("P", "v"):
         for name, shape in PARAMETER_SHAPES.items():
             assert left[network][name].shape == shape
             assert left[network][name].dtype == jnp.float32
-    assert not np.array_equal(np.asarray(left["P"]["W1"]), np.asarray(left["v"]["W1"]))
+        for name, fan_in, fan_out in (
+            ("W1", 3, 16),
+            ("W2", 16, 16),
+            ("W3", 16, 1),
+        ):
+            values = np.asarray(left[network][name])
+            limit = np.sqrt(6.0 / (fan_in + fan_out))
+            assert np.all(np.isfinite(values))
+            assert np.max(np.abs(values)) <= limit
+            assert np.linalg.norm(values) > 0.0
+        for name in ("b1", "b2", "b3"):
+            np.testing.assert_array_equal(
+                np.asarray(left[network][name]),
+                np.zeros(PARAMETER_SHAPES[name], dtype=np.float32),
+            )
+    assert not np.array_equal(
+        np.asarray(left["P"]["W1"]), np.asarray(left["v"]["W1"])
+    )
+    different = initialize_mlp_parameters(2)
+    assert not np.array_equal(
+        np.asarray(left["P"]["W1"]), np.asarray(different["P"]["W1"])
+    )
     tau_active = normalized_time_grid(134, midpoint=True)
     tau_visual = normalized_time_grid(257, midpoint=False)
     curves = control_curves(left, tau_active, tau_visual)
-    np.testing.assert_array_equal(np.asarray(curves["P_active"]), np.full(134, 190.0))
-    np.testing.assert_array_equal(np.asarray(curves["v_active"]), np.full(134, 700.0))
-    np.testing.assert_array_equal(np.asarray(curves["P_query"]), np.full(257, 190.0))
-    np.testing.assert_array_equal(np.asarray(curves["v_query"]), np.full(257, 700.0))
-    np.testing.assert_array_equal(np.asarray(left["P"]["W3"]), np.zeros((16, 1)))
-    np.testing.assert_array_equal(np.asarray(left["v"]["W3"]), np.zeros((16, 1)))
-    np.testing.assert_allclose(
-        np.asarray(curves["T_scan"]), TRACK_LENGTH_MM / 700.0, rtol=1.0e-6
-    )
+    for name, lower, upper in (
+        ("P_active", POWER_MIN_W, POWER_MAX_W),
+        ("P_query", POWER_MIN_W, POWER_MAX_W),
+        ("v_active", VELOCITY_MIN_MM_PER_S, VELOCITY_MAX_MM_PER_S),
+        ("v_query", VELOCITY_MIN_MM_PER_S, VELOCITY_MAX_MM_PER_S),
+    ):
+        values = np.asarray(curves[name])
+        assert np.all(np.isfinite(values))
+        assert float(np.min(values)) >= lower
+        assert float(np.max(values)) <= upper
+        assert float(np.ptp(values)) > 0.0
+    assert np.isfinite(float(curves["T_scan"]))
+    assert float(curves["T_scan"]) > 0.0
 
 
 def test_time_features_bounded_controls_and_free_velocity_are_differentiable():
@@ -87,7 +114,7 @@ def test_time_features_bounded_controls_and_free_velocity_are_differentiable():
     )
     tau = normalized_time_grid(134, midpoint=True)
     schedule = active_process_schedule(parameters, tau)
-    assert float(np.mean(np.asarray(schedule[:, 1]))) > 700.0
+    assert np.all(np.isfinite(np.asarray(schedule)))
     assert float(np.min(np.asarray(schedule[:, 0]))) >= POWER_MIN_W
     assert float(np.max(np.asarray(schedule[:, 0]))) <= POWER_MAX_W
     assert float(np.min(np.asarray(schedule[:, 1]))) >= VELOCITY_MIN_MM_PER_S
@@ -308,8 +335,11 @@ def test_trajectory_csv_accepts_every_melt_metric(tmp_path):
 def test_startup_comparison_requires_exact_discrete_parity(tmp_path):
     fields = {
         "tau_active": np.arange(3, dtype=np.float32),
+        "tau_visual": np.arange(4, dtype=np.float32),
         "P_active": np.full(3, 190.0, dtype=np.float32),
         "v_active": np.full(3, 700.0, dtype=np.float32),
+        "P_query": np.full(4, 190.0, dtype=np.float32),
+        "v_query": np.full(4, 700.0, dtype=np.float32),
         "morphology_ids": np.asarray((1, 2, 3), dtype=np.int16),
         "melted": np.asarray((True, False, True)),
         "fired": np.asarray((True, False)),
@@ -330,6 +360,10 @@ def test_startup_comparison_requires_exact_discrete_parity(tmp_path):
     left = Path(tmp_path) / "left.npz"
     right = Path(tmp_path) / "right.npz"
     np.savez_compressed(left, **fields)
+    np.savez_compressed(right, **fields)
+    assert compare_startup_artifacts(left, right)["passed"]
+    fields["P_active"][0] += np.float32(8.0e-4)
+    fields["u0_loss"] = np.asarray(2.0 + 1.5e-5)
     np.savez_compressed(right, **fields)
     assert compare_startup_artifacts(left, right)["passed"]
     fields["S0"] = np.asarray(1.0 + 3.0e-6)

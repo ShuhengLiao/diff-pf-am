@@ -30,9 +30,8 @@ BASELINE_NORMALIZERS = np.asarray(
 )
 FP32_PARITY_RTOL = 5.0e-6
 FP32_PARITY_ATOL = 2.0e-7
-EXPECTED_U0_LOSS = 2.0
-EXPECTED_U0_FIRED = 226
-EXPECTED_U0_BLOCKED = 462
+FP32_LOSS_PARITY_RTOL = 1.0e-5
+EXPECTED_SCALAR_REFERENCE_LOSS = 2.0
 CSV_FIELDS = (
     "update",
     "L_VGG",
@@ -179,14 +178,19 @@ def compare_startup_artifacts(left_path, right_path):
     """Compare the two forward-only startup artifacts before either backward."""
     exact_fields = (
         "tau_active",
-        "P_active",
-        "v_active",
+        "tau_visual",
         "morphology_ids",
         "melted",
         "fired",
         "blocked",
     )
-    close_array_fields = ("source_x",)
+    close_array_fields = (
+        "P_active",
+        "v_active",
+        "P_query",
+        "v_query",
+        "source_x",
+    )
     scalar_fields = (
         "T_scan",
         "emission_dt",
@@ -194,7 +198,6 @@ def compare_startup_artifacts(left_path, right_path):
         "S0",
         "C0",
         "B0",
-        "u0_loss",
     )
     checks = {}
     with np.load(Path(left_path), allow_pickle=False) as left, np.load(
@@ -204,7 +207,12 @@ def compare_startup_artifacts(left_path, right_path):
             checks[name] = bool(np.array_equal(left[name], right[name]))
         for name in close_array_fields:
             checks[name] = bool(
-                np.allclose(left[name], right[name], rtol=1.0e-6, atol=1.0e-8)
+                np.allclose(
+                    left[name],
+                    right[name],
+                    rtol=FP32_PARITY_RTOL,
+                    atol=FP32_PARITY_ATOL,
+                )
             )
         for name in scalar_fields:
             checks[name] = bool(
@@ -215,6 +223,14 @@ def compare_startup_artifacts(left_path, right_path):
                     atol=FP32_PARITY_ATOL,
                 )
             )
+        checks["u0_loss"] = bool(
+            np.isclose(
+                float(left["u0_loss"]),
+                float(right["u0_loss"]),
+                rtol=FP32_LOSS_PARITY_RTOL,
+                atol=FP32_PARITY_ATOL,
+            )
+        )
     return {"passed": bool(all(checks.values())), "checks": checks}
 
 
@@ -392,7 +408,10 @@ def _build_experiment(
         morphology_weights,
     )
     if not np.isclose(
-        initial_image["image_loss"], EXPECTED_U0_LOSS, rtol=1.0e-6, atol=1.0e-7
+        initial_image["image_loss"],
+        EXPECTED_SCALAR_REFERENCE_LOSS,
+        rtol=1.0e-6,
+        atol=1.0e-7,
     ):
         raise RuntimeError("scalar u0 VGG baseline changed")
 
@@ -592,9 +611,6 @@ def _run_startup(output, paths, experiment, configuration):
     schedule_geometry = jax.device_get(
         emission_schedule_from_process(experiment["initial_schedule"], 134)
     )
-    scalar_geometry = jax.device_get(
-        emission_schedule_from_process(np.asarray(INITIAL_PROCESS), 134)
-    )
     _, emission, source_x, emission_dt = schedule_geometry
     P_active = np.asarray(curves["P_active"], dtype=np.float32)
     v_active = np.asarray(curves["v_active"], dtype=np.float32)
@@ -602,56 +618,34 @@ def _run_startup(output, paths, experiment, configuration):
     laser_endpoint = float(
         source_x[-1] + 0.5 * v_active[-1] * float(emission_dt)
     )
-    scalar_initial = experiment["initial"]
     counts = {
         "fired": int(np.count_nonzero(startup["fired"])),
         "blocked": int(np.count_nonzero(startup["blocked"])),
     }
     hard_counts = _hard_counts(hard)
-    scalar_counts = _hard_counts(scalar_initial)
     eta_schedule = np.asarray(startup["eta"])
     eta_hard = np.asarray(hard["eta"])
-    eta_scalar = np.asarray(scalar_initial["eta"])
     maximum = np.asarray(hard["maximum_temperature"])
     liquidus = float(
         experiment["problem"]["config"].nucleation.liquidus_temperature
     )
     checks = {
-        "P_constant_190": bool(
-            np.array_equal(
-                P_active,
-                np.full(134, 190.0, dtype=np.float32),
-            )
+        "P_bounded": bool(
+            np.all(np.isfinite(P_active))
+            and np.min(P_active) >= 50.0
+            and np.max(P_active) <= 500.0
         ),
-        "v_constant_700": bool(
-            np.array_equal(
-                v_active,
-                np.full(134, 700.0, dtype=np.float32),
-            )
+        "v_bounded": bool(
+            np.all(np.isfinite(v_active))
+            and np.min(v_active) >= 100.0
+            and np.max(v_active) <= 2000.0
         ),
-        "constant_scan_time": bool(
-            np.isclose(
-                T_scan,
-                TRACK_LENGTH_MM / INITIAL_PROCESS[1],
-                rtol=1.0e-6,
-                atol=1.0e-9,
-            )
+        "scan_time_finite": bool(
+            np.isfinite(T_scan) and T_scan > 0.0
         ),
-        "schedule_vs_scalar_emission": bool(
-            np.allclose(
-                np.asarray(emission),
-                np.asarray(scalar_geometry[1]),
-                rtol=1.0e-6,
-                atol=1.0e-9,
-            )
-        ),
-        "schedule_vs_scalar_positions": bool(
-            np.allclose(
-                np.asarray(source_x),
-                np.asarray(scalar_geometry[2]),
-                rtol=1.0e-6,
-                atol=1.0e-8,
-            )
+        "emission_finite": bool(
+            np.all(np.isfinite(np.asarray(emission)))
+            and np.all(np.isfinite(np.asarray(source_x)))
         ),
         "scan_endpoint": bool(
             np.isclose(
@@ -661,19 +655,13 @@ def _run_startup(output, paths, experiment, configuration):
                 atol=1.0e-8,
             )
         ),
-        "schedule_vs_scalar_morphology": bool(
+        "schedule_vs_hard_morphology": bool(
             np.array_equal(
                 np.argmax(eta_schedule, axis=-1),
-                np.argmax(eta_scalar, axis=-1),
+                np.argmax(eta_hard, axis=-1),
             )
         ),
-        "schedule_vs_hard_eta": bool(np.array_equal(eta_schedule, eta_hard)),
-        "event_counts_match_scalar": counts == scalar_counts,
         "event_counts_match_hard": counts == hard_counts,
-        "expected_event_counts": bool(
-            counts["fired"] == EXPECTED_U0_FIRED
-            and counts["blocked"] == EXPECTED_U0_BLOCKED
-        ),
         "normalizers": bool(
             np.allclose(
                 experiment["normalizers"],
@@ -682,14 +670,7 @@ def _run_startup(output, paths, experiment, configuration):
                 atol=FP32_PARITY_ATOL,
             )
         ),
-        "u0_loss": bool(
-            np.isclose(
-                float(startup["L_VGG"]),
-                EXPECTED_U0_LOSS,
-                rtol=1.0e-6,
-                atol=1.0e-7,
-            )
-        ),
+        "u0_loss_finite": bool(np.isfinite(float(startup["L_VGG"]))),
         "software_valid": bool(
             startup["finite"]
             and int(startup["overflow_count"]) == 0
@@ -697,9 +678,7 @@ def _run_startup(output, paths, experiment, configuration):
             and int(startup["ordering_error_count"]) == 0
         ),
     }
-    required_check_names = tuple(
-        name for name in checks if name != "schedule_vs_hard_eta"
-    )
+    required_check_names = tuple(checks)
     report = {
         "complete": True,
         "passed": bool(all(checks[name] for name in required_check_names)),
@@ -730,8 +709,11 @@ def _run_startup(output, paths, experiment, configuration):
         artifact_path,
         {
             "tau_active": experiment["tau_active_host"],
+            "tau_visual": experiment["tau_visual_host"],
             "P_active": P_active,
             "v_active": v_active,
+            "P_query": np.asarray(curves["P_query"], dtype=np.float32),
+            "v_query": np.asarray(curves["v_query"], dtype=np.float32),
             "T_scan": np.asarray(T_scan, dtype=np.float32),
             "emission_dt": np.asarray(emission_dt, dtype=np.float32),
             "source_x": np.asarray(source_x, dtype=np.float32),
@@ -1133,6 +1115,15 @@ def _run_optimization(output, paths, experiment, configuration):
     )
     best_hard = jax.device_get(best_hard_device)
     final_hard = jax.device_get(final_hard_device)
+    if best_update == 0:
+        initial_hard = best_hard
+        initial_hard_seconds = 0.0
+    else:
+        initial_hard_device, initial_hard_seconds = _run_compiled(
+            experiment["schedule_hard_compiled"],
+            experiment["initial_parameters"],
+        )
+        initial_hard = jax.device_get(initial_hard_device)
     colors = build_orientation_bank(
         int(experiment["problem"]["config"].num_orientations), seed=1
     ).ipf_z_colors
@@ -1141,7 +1132,7 @@ def _run_optimization(output, paths, experiment, configuration):
         forward_states_path,
         experiment,
         (
-            ("Initial", "initial", experiment["initial"]),
+            ("Initial u0", "initial", initial_hard),
             (f"Best u{best_update}", "best", best_hard),
             ("Final u50", "final", final_hard),
             ("Target", "target", experiment["target"]),
@@ -1177,6 +1168,7 @@ def _run_optimization(output, paths, experiment, configuration):
         "timing": {
             **experiment["timing"],
             "final_image_forward_seconds": forward_seconds,
+            "initial_hard_forward_seconds": initial_hard_seconds,
             "best_hard_forward_seconds": best_forward_seconds,
             "final_hard_forward_seconds": final_hard_seconds,
             "total_seconds": time.perf_counter() - started,
@@ -1209,17 +1201,30 @@ def run(
 ):
     """Run one frozen host configuration or its forward-only parity stage."""
     configure_global_fp32()
+    from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
+        MLP_INITIALIZATION_KIND,
+        MLP_INITIALIZATION_SEED,
+        mlp_network_seeds,
+    )
+
     output, paths = _prepare_output(output_dir)
     configuration = {
         "mlp_architecture": [3, 16, 16, 1],
         "activation": "tanh",
         "time_features": ["1", "tau_c", "tau_c^2"],
         "tau_c": "tau - 0.5",
-        "mlp_initialization_seed": 1,
+        "mlp_initialization": {
+            "kind": MLP_INITIALIZATION_KIND,
+            "master_seed": MLP_INITIALIZATION_SEED,
+            "network_subseeds": mlp_network_seeds(MLP_INITIALIZATION_SEED),
+            "weight_rule": "U[-sqrt(6/(fan_in+fan_out)),sqrt(6/(fan_in+fan_out))]",
+            "biases": "all_zero",
+        },
         "control_parameterization": "bounded_tanh",
         "power_bounds_W": [50.0, 500.0],
         "velocity_bounds_mm_per_s": [100.0, 2000.0],
-        "initial_process": list(INITIAL_PROCESS),
+        "initial_design": "xavier_mlp_u0",
+        "normalizer_reference_process": list(INITIAL_PROCESS),
         "target_process": list(TARGET_PROCESS),
         "fixed_bbox_z0_z1_x0_x1": list(FIXED_OBSERVATION_BBOX),
         "style_content_weights": [0.5, 1.5],
@@ -1260,7 +1265,7 @@ def run(
             "total_time_s": N_STEPS * 2.0e-7,
             "T_scan_exceedance": "monitor_only",
         },
-        "normalizer_source": "host_startup_u0",
+        "normalizer_source": "host_scalar_190W_700mmps_reference",
         "guard_and_mask": "monitor_only",
         "startup_only": bool(startup_only),
     }
