@@ -471,7 +471,11 @@ def _build_experiment(
             TRIANGULAR_DELTA if backward_kind == "triangular_joint" else None
         ),
     )
-    thermal_monitor = make_center_xz_thermal_monitor(problem, N_STEPS)
+    thermal_monitor = make_center_xz_thermal_monitor(
+        problem,
+        N_STEPS,
+        fixed_velocity_mm_per_s=FIXED_VELOCITY_MM_PER_S,
+    )
 
     def image_objective(mlp):
         power = active_power_schedule(mlp, tau_active)

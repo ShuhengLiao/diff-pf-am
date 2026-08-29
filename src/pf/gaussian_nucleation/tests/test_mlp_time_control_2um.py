@@ -36,6 +36,9 @@ from src.pf.tasks.stochastic_gradient.run_hard_v2_mlp_time_control_50step_2um im
     _melt_metrics,
     compare_startup_artifacts,
 )
+from src.pf.tasks.stochastic_gradient.hard_v2_real_target_vgg_induction_long import (
+    make_center_xz_thermal_monitor,
+)
 
 
 def _tree_allclose(left, right):
@@ -173,6 +176,49 @@ def test_temperature_accepts_a_differentiable_fixed_velocity_power_schedule():
     gradient = jax.grad(lambda values: jnp.sum(temperature(7, values)))(power)
     assert gradient.shape == (4,)
     assert np.all(np.isfinite(np.asarray(gradient)))
+
+
+def test_center_xz_thermal_monitor_propagates_fixed_velocity():
+    shape = (2, 1, 2)
+    centroids = np.asarray(
+        (
+            (0.05, 0.1, 0.05),
+            (0.25, 0.1, 0.05),
+            (0.05, 0.1, 0.15),
+            (0.25, 0.1, 0.15),
+        ),
+        dtype=np.float32,
+    )
+    problem = {
+        "shape_zyx": shape,
+        "centroids": centroids,
+        "xz_index": 0,
+        "thermal_integral_steps": 4,
+    }
+    scalar_monitor = make_center_xz_thermal_monitor(problem, 2)
+    power_monitor = make_center_xz_thermal_monitor(
+        problem,
+        2,
+        fixed_velocity_mm_per_s=FIXED_VELOCITY_MM_PER_S,
+    )
+    scalar_maximum, scalar_guard = scalar_monitor(
+        jnp.asarray((190.0, 700.0), dtype=jnp.float32)
+    )
+    power_maximum, power_guard = power_monitor(
+        jnp.full((4,), 190.0, dtype=jnp.float32)
+    )
+    np.testing.assert_allclose(
+        np.asarray(power_maximum),
+        np.asarray(scalar_maximum),
+        rtol=1.0e-5,
+        atol=1.0e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(power_guard),
+        np.asarray(scalar_guard),
+        rtol=1.0e-5,
+        atol=1.0e-6,
+    )
 
 
 def test_small_trajectory_round_trip(tmp_path):

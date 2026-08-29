@@ -131,7 +131,9 @@ def melt_guard_from_xz_maximum(maximum_temperature_xz, boundary_mask):
     return OVERFLOW_WEIGHT * jnp.mean(excess**2)
 
 
-def make_center_xz_thermal_monitor(problem, n_steps):
+def make_center_xz_thermal_monitor(
+    problem, n_steps, *, fixed_velocity_mm_per_s=None
+):
     """Return native center-XZ peak temperature and its artificial-edge guard."""
     shape = tuple(int(value) for value in problem["shape_zyx"])
     nz, ny, nx = shape
@@ -142,6 +144,7 @@ def make_center_xz_thermal_monitor(problem, n_steps):
         int(problem["thermal_integral_steps"]),
         kernel="separable",
         shape_zyx=(nz, 1, nx),
+        fixed_velocity_mm_per_s=fixed_velocity_mm_per_s,
     )
     boundary_mask = center_xz_artificial_boundary_mask(shape)
 
