@@ -161,16 +161,37 @@ def test_triangular_joint_preserves_hard_fire_and_adds_only_local_margin_vjp():
 
     positive = jnp.asarray(0.005, dtype=jnp.float32)
     negative = jnp.asarray(-0.005, dtype=jnp.float32)
+    edge = jnp.asarray(0.015, dtype=jnp.float32)
     far = jnp.asarray(0.02, dtype=jnp.float32)
     np.testing.assert_array_equal(np.asarray(amplitude(positive)), 1.0)
     np.testing.assert_array_equal(np.asarray(amplitude(negative)), 0.0)
-    assert float(jax.grad(amplitude)(positive)) > 0.0
-    assert float(jax.grad(amplitude)(negative)) > 0.0
+    np.testing.assert_array_equal(
+        np.asarray(amplitude(positive, False)), 0.0
+    )
+    expected = np.float32(1.0 - float(positive) / float(delta))
+    np.testing.assert_allclose(
+        np.asarray(jax.grad(amplitude)(positive)), expected
+    )
+    np.testing.assert_allclose(
+        np.asarray(jax.grad(amplitude)(negative)), expected
+    )
     np.testing.assert_array_equal(np.asarray(jax.grad(amplitude)(far)), 0.0)
     np.testing.assert_array_equal(
         np.asarray(jax.grad(lambda value: amplitude(value, False))(positive)),
         0.0,
     )
+
+    def pullback(margin, eligible):
+        _, vjp = jax.vjp(
+            lambda value: amplitude(value, eligible),
+            margin,
+        )
+        return vjp(jnp.asarray(jnp.nan, dtype=margin.dtype))[0]
+
+    np.testing.assert_array_equal(np.asarray(pullback(positive, False)), 0.0)
+    np.testing.assert_array_equal(np.asarray(pullback(edge, True)), 0.0)
+    np.testing.assert_array_equal(np.asarray(pullback(far, True)), 0.0)
+    assert np.isnan(np.asarray(pullback(positive, True)))
 
 
 def test_diagnostic_timing_offset_keeps_primal_and_owns_the_tangent():
