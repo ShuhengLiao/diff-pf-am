@@ -17,6 +17,8 @@ VISUAL_GRID_SIZE = 257
 POWER_MIN_W = 50.0
 POWER_MAX_W = 500.0
 FIXED_VELOCITY_MM_PER_S = 700.0
+TARGET_POWER_MEAN_W = 300.0
+TARGET_POWER_AMPLITUDE_W = 100.0
 NETWORK_NAMES = ("P",)
 PARAMETER_NAMES = ("W1", "b1", "W2", "b2", "W3", "b3")
 PARAMETER_SHAPES = {
@@ -159,6 +161,16 @@ def active_power_schedule(parameters, tau_active):
     return curves["P_active"]
 
 
+def cosine_target_power(tau):
+    """Return the frozen in-design-space cosine target power history."""
+    values = jnp.asarray(tau, dtype=jnp.float32)
+    return TARGET_POWER_MEAN_W + TARGET_POWER_AMPLITUDE_W * jnp.cos(
+        jnp.asarray(2.0, dtype=values.dtype)
+        * jnp.asarray(jnp.pi, dtype=values.dtype)
+        * values
+    )
+
+
 def network_gradient_norm(gradient):
     """Return the global L2 norm over all six power-network leaves."""
     leaves = jax.tree_util.tree_leaves(gradient["P"])
@@ -225,6 +237,11 @@ def save_control_history(
     P_min_history,
     P_mean_history,
     P_max_history,
+    *,
+    target_P_visual=None,
+    target_P_active=None,
+    initial_P_visual=None,
+    initial_P_active=None,
 ):
     """Save expanded power controls for every available u-state."""
     state_count = len(P_history)
@@ -238,20 +255,38 @@ def save_control_history(
         )
     ):
         raise ValueError("control histories must be nonempty and aligned")
-    _atomic_savez(
-        path,
-        updates=np.arange(state_count, dtype=np.int32),
-        tau_visual=np.asarray(tau_visual, dtype=np.float32),
-        tau_active=np.asarray(tau_active, dtype=np.float32),
-        P_history=np.stack(P_history).astype(np.float32),
-        P_active_history=np.stack(P_active_history).astype(np.float32),
-        P_min_history=np.asarray(P_min_history, dtype=np.float32),
-        P_mean_history=np.asarray(P_mean_history, dtype=np.float32),
-        P_max_history=np.asarray(P_max_history, dtype=np.float32),
-        fixed_velocity_mm_per_s=np.asarray(
+    arrays = {
+        "updates": np.arange(state_count, dtype=np.int32),
+        "tau_visual": np.asarray(tau_visual, dtype=np.float32),
+        "tau_active": np.asarray(tau_active, dtype=np.float32),
+        "P_history": np.stack(P_history).astype(np.float32),
+        "P_active_history": np.stack(P_active_history).astype(np.float32),
+        "P_min_history": np.asarray(P_min_history, dtype=np.float32),
+        "P_mean_history": np.asarray(P_mean_history, dtype=np.float32),
+        "P_max_history": np.asarray(P_max_history, dtype=np.float32),
+        "fixed_velocity_mm_per_s": np.asarray(
             FIXED_VELOCITY_MM_PER_S, dtype=np.float32
         ),
-    )
+    }
+    optional_controls = {
+        "target_P_visual": target_P_visual,
+        "target_P_active": target_P_active,
+        "initial_P_visual": initial_P_visual,
+        "initial_P_active": initial_P_active,
+    }
+    supplied = {
+        name: value is not None for name, value in optional_controls.items()
+    }
+    if any(supplied.values()) and not all(supplied.values()):
+        raise ValueError("target and initial controls must be supplied together")
+    if all(supplied.values()):
+        arrays.update(
+            {
+                name: np.asarray(value, dtype=np.float32)
+                for name, value in optional_controls.items()
+            }
+        )
+    _atomic_savez(path, **arrays)
 
 
 def _checkpoint_tree_arrays(prefix, tree):

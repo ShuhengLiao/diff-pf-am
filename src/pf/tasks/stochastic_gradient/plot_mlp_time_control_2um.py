@@ -17,6 +17,8 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 
+from figures.icces_figs.plot_style import apply_relative_frame_style
+
 
 def _configure_style():
     mpl.rcParams.update(
@@ -60,6 +62,15 @@ def _style_axis(axis):
         spine.set_linewidth(0.88)
 
 
+def _save_figure(figure, output_path):
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output_path.with_suffix(".svg"), bbox_inches="tight")
+    figure.savefig(output_path.with_suffix(".pdf"), bbox_inches="tight")
+    figure.savefig(output_path.with_suffix(".png"), dpi=600, bbox_inches="tight")
+    plt.close(figure)
+
+
 def _read_rows(path):
     with Path(path).open("r", encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
@@ -88,10 +99,8 @@ def render_loss(history_path, output_path, best_update):
     axis.legend(loc="best", frameon=False)
     _style_axis(axis)
     figure.tight_layout(pad=0.6)
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=600, bbox_inches="tight")
-    plt.close(figure)
+    apply_relative_frame_style(axis)
+    _save_figure(figure, output_path)
 
 
 def render_controls(control_path, output_path, best_update):
@@ -99,16 +108,29 @@ def render_controls(control_path, output_path, best_update):
     with np.load(Path(control_path), allow_pickle=False) as archive:
         tau = np.asarray(archive["tau_visual"])
         power = np.asarray(archive["P_history"])
+        target = (
+            np.asarray(archive["target_P_visual"])
+            if "target_P_visual" in archive.files
+            else None
+        )
+        initial = (
+            np.asarray(archive["initial_P_visual"])
+            if "initial_P_visual" in archive.files
+            else power[0]
+        )
     if power.shape != (51, 257):
         raise RuntimeError("power history must contain 51 x 257 curves")
     figure, axis = plt.subplots(figsize=(89.0 / 25.4, 62.0 / 25.4))
-    selections = (
-        (0, "u0", "#7F7F7F", "--"),
-        (int(best_update), f"Best u{best_update}", "#2166AC", "-"),
-        (50, "Final u50", "#B2182B", "-"),
+    if target is not None:
+        axis.plot(tau, target, color="#111111", label="Target")
+    axis.plot(tau, initial, color="#7F7F7F", linestyle="--", label="Xavier Init")
+    axis.plot(
+        tau,
+        power[int(best_update)],
+        color="#2166AC",
+        label=f"Best u{best_update}",
     )
-    for update, label, color, linestyle in selections:
-        axis.plot(tau, power[update], color=color, linestyle=linestyle, label=label)
+    axis.plot(tau, power[50], color="#B2182B", label="Final u50")
     axis.set_ylabel(r"$P$ (W)")
     axis.set_xlabel(r"Normalized time $\tau$")
     axis.legend(loc="best", frameon=False, ncol=3)
@@ -116,10 +138,8 @@ def render_controls(control_path, output_path, best_update):
     axis.set_xlim(0.0, 1.0)
     _style_axis(axis)
     figure.tight_layout(pad=0.6)
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=600, bbox_inches="tight")
-    plt.close(figure)
+    apply_relative_frame_style(axis)
+    _save_figure(figure, output_path)
 
 
 def render_morphology(forward_states_path, output_path):
@@ -182,10 +202,8 @@ def render_morphology(forward_states_path, output_path):
             fontsize=7.0,
             color="#111111",
         )
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=600, bbox_inches="tight")
-    plt.close(figure)
+    apply_relative_frame_style(axes)
+    _save_figure(figure, output_path)
 
 
 def render_all(output_dir, *, best_update):

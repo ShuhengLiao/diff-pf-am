@@ -20,6 +20,7 @@ from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
     active_power_schedule,
     bounded_control,
     control_curves,
+    cosine_target_power,
     initialize_mlp_parameters,
     load_optimizer_checkpoint,
     mlp_network_seeds,
@@ -33,6 +34,7 @@ from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
 from src.pf.tasks.stochastic_gradient.run_hard_v2_mlp_time_control_50step_2um import (
     CSV_FIELDS,
     _atomic_csv,
+    _load_cosine_target,
     _melt_metrics,
     compare_startup_artifacts,
 )
@@ -221,6 +223,48 @@ def test_center_xz_thermal_monitor_propagates_fixed_velocity():
     )
 
 
+def test_cosine_target_formula_and_fixed_velocity():
+    tau_active = normalized_time_grid(134, midpoint=True)
+    tau_visual = normalized_time_grid(257, midpoint=False)
+    active = np.asarray(cosine_target_power(tau_active))
+    visual = np.asarray(cosine_target_power(tau_visual))
+    expected = 300.0 + 100.0 * np.cos(2.0 * np.pi * tau_visual)
+    np.testing.assert_allclose(visual, expected, rtol=0.0, atol=5.0e-5)
+    assert np.min(active) > 200.0
+    assert np.max(active) < 400.0
+    np.testing.assert_allclose(np.mean(active), 300.0, rtol=0.0, atol=5.0e-5)
+    assert float(visual[0]) == 400.0
+    assert float(visual[128]) == 200.0
+    assert FIXED_VELOCITY_MM_PER_S == 700.0
+
+
+def test_cosine_target_archive_loads_without_pickle(tmp_path):
+    path = tmp_path / "cosine_target.npz"
+    tau_active = normalized_time_grid(4, midpoint=True)
+    tau_visual = normalized_time_grid(5, midpoint=False)
+    np.savez_compressed(
+        path,
+        target_eta=np.zeros((8, 3), dtype=np.float32),
+        target_maximum_temperature=np.ones((8,), dtype=np.float32),
+        target_boundary=np.zeros((2, 2), dtype=np.float32),
+        tau_active=tau_active,
+        tau_visual=tau_visual,
+        target_P_active=np.asarray(cosine_target_power(tau_active)),
+        target_P_visual=np.asarray(cosine_target_power(tau_visual)),
+        fixed_velocity_mm_per_s=np.asarray(700.0, dtype=np.float32),
+        S0=np.asarray(2.5, dtype=np.float64),
+        C0=np.asarray(3.5, dtype=np.float64),
+    )
+    target = _load_cosine_target(path)
+    assert target["eta"].shape == (8, 3)
+    assert target["maximum_temperature"].shape == (8,)
+    np.testing.assert_array_equal(target["tau_active"], tau_active)
+    np.testing.assert_array_equal(target["tau_visual"], tau_visual)
+    assert target["fixed_velocity_mm_per_s"] == 700.0
+    assert target["S0"] == 2.5
+    assert target["C0"] == 3.5
+
+
 def test_small_trajectory_round_trip(tmp_path):
     parameters = initialize_mlp_parameters()
     history = [parameters_to_host(parameters) for _ in range(2)]
@@ -234,6 +278,8 @@ def test_small_trajectory_round_trip(tmp_path):
     P_min = [float(curves["P_min"]) for _ in range(2)]
     P_mean = [float(curves["P_mean"]) for _ in range(2)]
     P_max = [float(curves["P_max"]) for _ in range(2)]
+    target_visual = np.asarray(cosine_target_power(tau_visual))
+    target_active = np.asarray(cosine_target_power(tau_active))
     controls_path = tmp_path / "control_curves.npz"
     save_control_history(
         controls_path,
@@ -244,6 +290,10 @@ def test_small_trajectory_round_trip(tmp_path):
         P_min,
         P_mean,
         P_max,
+        target_P_visual=target_visual,
+        target_P_active=target_active,
+        initial_P_visual=P[0],
+        initial_P_active=P_active[0],
     )
     with np.load(params_path, allow_pickle=False) as archive:
         assert archive["MLP_P_W1"].shape == (2, 3, 16)
@@ -255,6 +305,16 @@ def test_small_trajectory_round_trip(tmp_path):
         assert archive["P_mean_history"].shape == (2,)
         assert archive["P_max_history"].shape == (2,)
         assert float(archive["fixed_velocity_mm_per_s"]) == 700.0
+        np.testing.assert_array_equal(
+            archive["target_P_visual"], target_visual
+        )
+        np.testing.assert_array_equal(
+            archive["target_P_active"], target_active
+        )
+        np.testing.assert_array_equal(archive["initial_P_visual"], P[0])
+        np.testing.assert_array_equal(
+            archive["initial_P_active"], P_active[0]
+        )
         assert not any(name.startswith("v_") for name in archive.files)
 
 

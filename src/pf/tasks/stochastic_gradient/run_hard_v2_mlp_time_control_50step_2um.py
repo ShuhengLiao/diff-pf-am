@@ -160,6 +160,27 @@ def _hard_counts(result):
     }
 
 
+def _load_cosine_target(path):
+    """Load the frozen cosine target and its shared Style/Content scales."""
+    with np.load(Path(path), allow_pickle=False) as archive:
+        return {
+            "eta": np.asarray(archive["target_eta"]),
+            "maximum_temperature": np.asarray(
+                archive["target_maximum_temperature"]
+            ),
+            "boundary": np.asarray(archive["target_boundary"]),
+            "tau_active": np.asarray(archive["tau_active"], dtype=np.float32),
+            "tau_visual": np.asarray(archive["tau_visual"], dtype=np.float32),
+            "P_active": np.asarray(archive["target_P_active"], dtype=np.float32),
+            "P_visual": np.asarray(archive["target_P_visual"], dtype=np.float32),
+            "fixed_velocity_mm_per_s": float(
+                archive["fixed_velocity_mm_per_s"]
+            ),
+            "S0": float(archive["S0"]),
+            "C0": float(archive["C0"]),
+        }
+
+
 def _save_startup_npz(path, payload):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,6 +255,7 @@ def compare_startup_artifacts(left_path, right_path):
 def _build_experiment(
     initial_tesr,
     *,
+    target_archive,
     backward_kind,
     remat_mode,
     remat_chunk_steps,
@@ -326,13 +348,29 @@ def _build_experiment(
     tau_visual = jnp.asarray(tau_visual_host)
     initial_parameters = initialize_mlp_parameters()
     initial_power = active_power_schedule(initial_parameters, tau_active)
+    frozen_target = (
+        None if target_archive is None else _load_cosine_target(target_archive)
+    )
+    if frozen_target is not None:
+        if not np.array_equal(frozen_target["tau_active"], tau_active_host):
+            raise RuntimeError("cosine target active grid changed")
+        if not np.array_equal(frozen_target["tau_visual"], tau_visual_host):
+            raise RuntimeError("cosine target visualization grid changed")
+        if frozen_target["fixed_velocity_mm_per_s"] != FIXED_VELOCITY_MM_PER_S:
+            raise RuntimeError("cosine target velocity must be 700 mm/s")
+        if frozen_target["eta"].shape[0] != int(np.prod(shape)):
+            raise RuntimeError("cosine target eta does not match the 2 um domain")
+        if frozen_target["maximum_temperature"].shape != (int(np.prod(shape)),):
+            raise RuntimeError("cosine target temperature does not match the domain")
 
     hard_forward = make_hard_v2_forward(
         problem, n_steps=N_STEPS, capacity=CAPACITY, q_occ_max=Q_OCC_MAX
     )
-    target_hard_forward = make_hard_v2_forward(
-        target_problem, n_steps=N_STEPS, capacity=CAPACITY, q_occ_max=Q_OCC_MAX
-    )
+    target_hard_forward = None
+    if frozen_target is None:
+        target_hard_forward = make_hard_v2_forward(
+            target_problem, n_steps=N_STEPS, capacity=CAPACITY, q_occ_max=Q_OCC_MAX
+        )
 
     def fixed_hard(process):
         return hard_forward(process, parameters)
@@ -343,9 +381,11 @@ def _build_experiment(
     scalar_hard_compiled = jax.jit(fixed_hard).lower(
         jnp.asarray(INITIAL_PROCESS, dtype=jnp.float32)
     ).compile()
-    target_hard_compiled = jax.jit(fixed_target).lower(
-        jnp.asarray(TARGET_PROCESS, dtype=jnp.float32)
-    ).compile()
+    target_hard_compiled = None
+    if frozen_target is None:
+        target_hard_compiled = jax.jit(fixed_target).lower(
+            jnp.asarray(TARGET_PROCESS, dtype=jnp.float32)
+        ).compile()
     power_hard_compiled = jax.jit(
         lambda mlp: fixed_hard(active_power_schedule(mlp, tau_active))
     ).lower(initial_parameters).compile()
@@ -353,11 +393,18 @@ def _build_experiment(
     initial_device, initial_seconds = _run_compiled(
         scalar_hard_compiled, jnp.asarray(INITIAL_PROCESS, dtype=jnp.float32)
     )
-    target_device, target_seconds = _run_compiled(
-        target_hard_compiled, jnp.asarray(TARGET_PROCESS, dtype=jnp.float32)
-    )
     initial = jax.device_get(initial_device)
-    target = jax.device_get(target_device)
+    if frozen_target is None:
+        target_device, target_seconds = _run_compiled(
+            target_hard_compiled, jnp.asarray(TARGET_PROCESS, dtype=jnp.float32)
+        )
+        target = jax.device_get(target_device)
+    else:
+        target_seconds = 0.0
+        target = {
+            "eta": frozen_target["eta"],
+            "maximum_temperature": frozen_target["maximum_temperature"],
+        }
     fixed_roi, bounding_box, physical_range_um = fixed_rectangle_observation(
         shape, FIXED_OBSERVATION_BBOX, spacing_um
     )
@@ -368,12 +415,16 @@ def _build_experiment(
         bounding_box,
         boundary_beta=BOUNDARY_BETA,
     )
-    target_boundary = _boundary_image(
-        target["eta"],
-        shape,
-        fixed_roi,
-        bounding_box,
-        boundary_beta=BOUNDARY_BETA,
+    target_boundary = (
+        _boundary_image(
+            target["eta"],
+            shape,
+            fixed_roi,
+            bounding_box,
+            boundary_beta=BOUNDARY_BETA,
+        )
+        if frozen_target is None
+        else frozen_target["boundary"]
     )
     configure_vgg_target(target_boundary, device="cpu", vertical_flip=True)
     initial_components = vgg_bridge.components_np(initial_boundary[None, ...])
@@ -386,19 +437,27 @@ def _build_experiment(
         ),
         dtype=np.float64,
     )
-    if not np.allclose(
-        observed_normalizers,
-        BASELINE_NORMALIZERS,
-        rtol=FP32_PARITY_RTOL,
-        atol=FP32_PARITY_ATOL,
-    ):
-        raise RuntimeError(
-            "startup initial components changed: "
-            f"{observed_normalizers.tolist()}"
+    if frozen_target is None:
+        if not np.allclose(
+            observed_normalizers,
+            BASELINE_NORMALIZERS,
+            rtol=FP32_PARITY_RTOL,
+            atol=FP32_PARITY_ATOL,
+        ):
+            raise RuntimeError(
+                "startup initial components changed: "
+                f"{observed_normalizers.tolist()}"
+            )
+        normalizers = observed_normalizers.copy()
+    else:
+        normalizers = np.asarray(
+            (
+                frozen_target["S0"],
+                frozen_target["C0"],
+                observed_normalizers[2],
+            ),
+            dtype=np.float64,
         )
-    # Each run freezes the raw startup values produced by its own CPU VGG.
-    # Cross-host comparison accepts only normal FP32 reduction differences.
-    normalizers = observed_normalizers.copy()
     morphology_weights = CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS
     initial_image = normalized_image_components(
         initial_components["style"],
@@ -414,13 +473,16 @@ def _build_experiment(
         normalizers,
         morphology_weights,
     )
-    if not np.isclose(
-        initial_image["image_loss"],
-        EXPECTED_SCALAR_REFERENCE_LOSS,
-        rtol=1.0e-6,
-        atol=1.0e-7,
-    ):
-        raise RuntimeError("scalar u0 VGG baseline changed")
+    if frozen_target is None:
+        if not np.isclose(
+            initial_image["image_loss"],
+            EXPECTED_SCALAR_REFERENCE_LOSS,
+            rtol=1.0e-6,
+            atol=1.0e-7,
+        ):
+            raise RuntimeError("scalar u0 VGG baseline changed")
+    elif not np.isfinite(initial_image["image_loss"]):
+        raise RuntimeError("cosine-target u0 VGG loss is not finite")
 
     boundary_mask = center_xz_artificial_boundary_mask(shape)
     initial_maximum_xz = _hard_maximum_xz(initial, shape)
@@ -569,6 +631,13 @@ def _build_experiment(
         "initial_power": initial_power,
         "initial": initial,
         "target": target,
+        "target_archive": None if target_archive is None else Path(target_archive),
+        "target_P_active": (
+            None if frozen_target is None else frozen_target["P_active"]
+        ),
+        "target_P_visual": (
+            None if frozen_target is None else frozen_target["P_visual"]
+        ),
         "normalizers": normalizers,
         "observed_normalizers": observed_normalizers,
         "initial_image": initial_image,
@@ -657,6 +726,7 @@ def _run_startup(output, paths, experiment, configuration):
         "fixed_velocity_700": bool(
             FIXED_VELOCITY_MM_PER_S == 700.0
         ),
+        "power_only_parameters": set(parameters) == {"P"},
         "scan_time_finite": bool(
             np.isfinite(scan_time_s) and scan_time_s > 0.0
         ),
@@ -680,7 +750,10 @@ def _run_startup(output, paths, experiment, configuration):
         ),
         "event_counts_match_hard": counts == hard_counts,
         "normalizers": bool(
-            np.allclose(
+            np.all(np.isfinite(experiment["normalizers"]))
+            and np.all(experiment["normalizers"] > 0.0)
+            if experiment["target_archive"] is not None
+            else np.allclose(
                 experiment["normalizers"],
                 BASELINE_NORMALIZERS,
                 rtol=FP32_PARITY_RTOL,
@@ -695,7 +768,16 @@ def _run_startup(output, paths, experiment, configuration):
             and int(startup["ordering_error_count"]) == 0
         ),
     }
-    required_check_names = tuple(checks)
+    required_check_names = (
+        tuple(checks)
+        if experiment["target_archive"] is None
+        else (
+            "fixed_velocity_700",
+            "power_only_parameters",
+            "u0_loss_finite",
+            "software_valid",
+        )
+    )
     report = {
         "complete": True,
         "passed": bool(all(checks[name] for name in required_check_names)),
@@ -915,7 +997,10 @@ def _run_optimization(output, paths, experiment, configuration):
     )
 
     optimizer = optax.adam(
-        LEARNING_RATE, b1=BETA1, b2=BETA2, eps=ADAM_EPSILON
+        configuration["Adam"]["learning_rate"],
+        b1=BETA1,
+        b2=BETA2,
+        eps=ADAM_EPSILON,
     )
     parameters = experiment["initial_parameters"]
     optimizer_state = optimizer.init(parameters)
@@ -926,6 +1011,16 @@ def _run_optimization(output, paths, experiment, configuration):
     P_min_history = [float(first_controls["P_min"])]
     P_mean_history = [float(first_controls["P_mean"])]
     P_max_history = [float(first_controls["P_max"])]
+    control_reference_kwargs = (
+        {}
+        if experiment["target_P_visual"] is None
+        else {
+            "target_P_visual": experiment["target_P_visual"],
+            "target_P_active": experiment["target_P_active"],
+            "initial_P_visual": P_history[0],
+            "initial_P_active": P_active_history[0],
+        }
+    )
     rows = []
     best_loss = np.inf
     best_update = None
@@ -946,6 +1041,7 @@ def _run_optimization(output, paths, experiment, configuration):
         P_min_history,
         P_mean_history,
         P_max_history,
+        **control_reference_kwargs,
     )
     liquidus = float(
         experiment["problem"]["config"].nucleation.liquidus_temperature
@@ -1037,6 +1133,7 @@ def _run_optimization(output, paths, experiment, configuration):
             P_min_history,
             P_mean_history,
             P_max_history,
+            **control_reference_kwargs,
         )
 
     forward_device, forward_seconds = _run_compiled(
@@ -1187,6 +1284,8 @@ def run(
     initial_tesr,
     output_dir,
     *,
+    target_archive=None,
+    learning_rate=LEARNING_RATE,
     backward_kind,
     remat_mode,
     remat_chunk_steps,
@@ -1221,11 +1320,18 @@ def run(
         "fixed_velocity_mm_per_s": FIXED_VELOCITY_MM_PER_S,
         "initial_design": "xavier_mlp_u0",
         "normalizer_reference_process": list(INITIAL_PROCESS),
-        "target_process": list(TARGET_PROCESS),
+        "target_process": (
+            list(TARGET_PROCESS)
+            if target_archive is None
+            else "P(tau)=300+100*cos(2*pi*tau) W; v=700 mm/s"
+        ),
+        "target_archive": (
+            None if target_archive is None else str(Path(target_archive).resolve())
+        ),
         "fixed_bbox_z0_z1_x0_x1": list(FIXED_OBSERVATION_BBOX),
         "style_content_weights": [0.5, 1.5],
         "Adam": {
-            "learning_rate": LEARNING_RATE,
+            "learning_rate": float(learning_rate),
             "beta1": BETA1,
             "beta2": BETA2,
             "epsilon": ADAM_EPSILON,
@@ -1259,12 +1365,17 @@ def run(
             "dt_s": 2.0e-7,
             "total_time_s": N_STEPS * 2.0e-7,
         },
-        "normalizer_source": "host_scalar_190W_700mmps_reference",
+        "normalizer_source": (
+            "host_scalar_190W_700mmps_reference"
+            if target_archive is None
+            else "frozen_cosine_target_scalar_190W_700mmps_reference"
+        ),
         "guard_and_mask": "monitor_only",
         "startup_only": bool(startup_only),
     }
     experiment = _build_experiment(
         initial_tesr,
+        target_archive=target_archive,
         backward_kind=backward_kind,
         remat_mode=remat_mode,
         remat_chunk_steps=remat_chunk_steps,
@@ -1299,6 +1410,15 @@ def run(
 def parse_common_args(description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--initial-tesr", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--startup-only", action="store_true")
+    return parser.parse_args()
+
+
+def parse_cosine_target_args(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--initial-tesr", required=True, type=Path)
+    parser.add_argument("--target-archive", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--startup-only", action="store_true")
     return parser.parse_args()
