@@ -1,24 +1,23 @@
-"""Render the common PNG diagnostics for one 2 um power-MLP run.
+"""Render diagnostics offline from one completed 2 um power-MLP run.
 
 Figure contract:
     Core conclusion: show whether one backward rule descends the fixed pure-VGG
         morphology objective and what smooth power control it learns.
     Evidence: the full loss trajectory, u0/best/final controls, and retained
         Initial/Best/Final/Target hard morphology.
-    Archetype: quantitative grid plus image plate; Python/matplotlib, PNG only.
+    Archetype: quantitative grid plus image plate; Python/matplotlib.
+    Export: editable SVG/PDF and 600-dpi PNG.
 """
 
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
-
-from figures.icces_figs.plot_style import apply_relative_frame_style
-
 
 def _configure_style():
     mpl.rcParams.update(
@@ -62,6 +61,31 @@ def _style_axis(axis):
         spine.set_linewidth(0.88)
 
 
+def _apply_relative_frame_style(axes):
+    if hasattr(axes, "spines"):
+        axes = (axes,)
+    else:
+        axes = tuple(axes)
+    for figure in {axis.figure for axis in axes}:
+        figure.canvas.draw()
+    for axis in axes:
+        bounds = axis.get_window_extent()
+        short_side_points = min(bounds.width, bounds.height) * 72.0 / axis.figure.dpi
+        frame_width = 0.011 * short_side_points
+        for spine in axis.spines.values():
+            spine.set_visible(True)
+            spine.set_linewidth(frame_width)
+        axis.tick_params(
+            axis="both",
+            which="major",
+            direction="in",
+            width=0.70 * frame_width,
+            length=2.60 * frame_width,
+            top=False,
+            right=False,
+        )
+
+
 def _save_figure(figure, output_path):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,14 +108,36 @@ def render_loss(history_path, output_path, best_update):
     figure, axis = plt.subplots(figsize=(82.0 / 25.4, 58.0 / 25.4))
     axis.plot(updates, losses, color="#2166AC")
     axis.scatter(
+        [0],
+        [losses[0]],
+        s=20.0,
+        marker="^",
+        color="#7F7F7F",
+        edgecolor="white",
+        linewidth=0.5,
+        zorder=3,
+        label="Initial u0",
+    )
+    axis.scatter(
         [best_update],
         [losses[best_update]],
         s=20.0,
-        color="#B2182B",
+        color="#2166AC",
         edgecolor="white",
         linewidth=0.5,
         zorder=3,
         label=f"Best u{best_update}",
+    )
+    axis.scatter(
+        [50],
+        [losses[50]],
+        s=20.0,
+        marker="s",
+        color="#B2182B",
+        edgecolor="white",
+        linewidth=0.5,
+        zorder=3,
+        label="Final u50",
     )
     axis.set_xlabel("Update")
     axis.set_ylabel(r"$L_{\mathrm{VGG}}$")
@@ -99,7 +145,7 @@ def render_loss(history_path, output_path, best_update):
     axis.legend(loc="best", frameon=False)
     _style_axis(axis)
     figure.tight_layout(pad=0.6)
-    apply_relative_frame_style(axis)
+    _apply_relative_frame_style(axis)
     _save_figure(figure, output_path)
 
 
@@ -123,7 +169,13 @@ def render_controls(control_path, output_path, best_update):
     figure, axis = plt.subplots(figsize=(89.0 / 25.4, 62.0 / 25.4))
     if target is not None:
         axis.plot(tau, target, color="#111111", label="Target")
-    axis.plot(tau, initial, color="#7F7F7F", linestyle="--", label="Xavier Init")
+    axis.plot(
+        tau,
+        initial,
+        color="#7F7F7F",
+        linestyle="--",
+        label="Xavier Init u0",
+    )
     axis.plot(
         tau,
         power[int(best_update)],
@@ -132,13 +184,13 @@ def render_controls(control_path, output_path, best_update):
     )
     axis.plot(tau, power[50], color="#B2182B", label="Final u50")
     axis.set_ylabel(r"$P$ (W)")
-    axis.set_xlabel(r"Normalized time $\tau$")
+    axis.set_xlabel(r"Normalized active scan time $\tau$")
     axis.legend(loc="best", frameon=False, ncol=3)
     axis.set_ylim(50.0, 500.0)
     axis.set_xlim(0.0, 1.0)
     _style_axis(axis)
     figure.tight_layout(pad=0.6)
-    apply_relative_frame_style(axis)
+    _apply_relative_frame_style(axis)
     _save_figure(figure, output_path)
 
 
@@ -202,7 +254,7 @@ def render_morphology(forward_states_path, output_path):
             fontsize=7.0,
             color="#111111",
         )
-    apply_relative_frame_style(axes)
+    _apply_relative_frame_style(axes)
     _save_figure(figure, output_path)
 
 
@@ -226,3 +278,32 @@ def render_all(output_dir, *, best_update):
         "control_figure": controls_path,
         "morphology_figure": morphology_path,
     }
+
+
+def _completed_best_update(output_dir):
+    summary_path = Path(output_dir) / "reports" / "summary.json"
+    with summary_path.open("r", encoding="utf-8") as stream:
+        summary = json.load(stream)
+    if not summary.get("complete") or not summary.get("software_valid"):
+        raise RuntimeError("offline plotting requires a complete software-valid run")
+    best_update = int(summary["best_update"])
+    if best_update < 0 or best_update > 50:
+        raise RuntimeError("best update must lie in u0 through u50")
+    return best_update
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    arguments = parser.parse_args()
+    paths = render_all(
+        arguments.output_dir,
+        best_update=_completed_best_update(arguments.output_dir),
+    )
+    print(json.dumps({name: str(path) for name, path in paths.items()}))
+
+
+if __name__ == "__main__":
+    main()

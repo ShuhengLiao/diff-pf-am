@@ -1,5 +1,7 @@
 import csv
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -265,19 +267,19 @@ def test_cosine_target_archive_loads_without_pickle(tmp_path):
     assert target["C0"] == 3.5
 
 
-def test_small_trajectory_round_trip(tmp_path):
+def test_complete_trajectory_round_trip_contains_u0_through_u50(tmp_path):
     parameters = initialize_mlp_parameters()
-    history = [parameters_to_host(parameters) for _ in range(2)]
+    history = [parameters_to_host(parameters) for _ in range(51)]
     params_path = tmp_path / "mlp_params_history.npz"
     save_parameter_history(params_path, history)
     tau_active = normalized_time_grid(134, midpoint=True)
     tau_visual = normalized_time_grid(257, midpoint=False)
     curves = control_curves(parameters, tau_active, tau_visual)
-    P = [np.asarray(curves["P_query"]) for _ in range(2)]
-    P_active = [np.asarray(curves["P_active"]) for _ in range(2)]
-    P_min = [float(curves["P_min"]) for _ in range(2)]
-    P_mean = [float(curves["P_mean"]) for _ in range(2)]
-    P_max = [float(curves["P_max"]) for _ in range(2)]
+    P = [np.asarray(curves["P_query"]) for _ in range(51)]
+    P_active = [np.asarray(curves["P_active"]) for _ in range(51)]
+    P_min = [float(curves["P_min"]) for _ in range(51)]
+    P_mean = [float(curves["P_mean"]) for _ in range(51)]
+    P_max = [float(curves["P_max"]) for _ in range(51)]
     target_visual = np.asarray(cosine_target_power(tau_visual))
     target_active = np.asarray(cosine_target_power(tau_active))
     controls_path = tmp_path / "control_curves.npz"
@@ -295,15 +297,28 @@ def test_small_trajectory_round_trip(tmp_path):
         initial_P_visual=P[0],
         initial_P_active=P_active[0],
     )
+    trajectory_path = tmp_path / "trajectory.csv"
+    rows = []
+    for update in range(51):
+        row = {name: "" for name in CSV_FIELDS}
+        row.update(
+            {
+                "update": update,
+                "L_VGG": 2.0 - 0.01 * update,
+                "software_valid": True,
+            }
+        )
+        rows.append(row)
+    _atomic_csv(trajectory_path, rows)
     with np.load(params_path, allow_pickle=False) as archive:
-        assert archive["MLP_P_W1"].shape == (2, 3, 16)
+        assert archive["MLP_P_W1"].shape == (51, 3, 16)
         assert not any(name.startswith("MLP_v_") for name in archive.files)
     with np.load(controls_path, allow_pickle=False) as archive:
-        assert archive["P_history"].shape == (2, 257)
-        assert archive["P_active_history"].shape == (2, 134)
-        assert archive["P_min_history"].shape == (2,)
-        assert archive["P_mean_history"].shape == (2,)
-        assert archive["P_max_history"].shape == (2,)
+        assert archive["P_history"].shape == (51, 257)
+        assert archive["P_active_history"].shape == (51, 134)
+        assert archive["P_min_history"].shape == (51,)
+        assert archive["P_mean_history"].shape == (51,)
+        assert archive["P_max_history"].shape == (51,)
         assert float(archive["fixed_velocity_mm_per_s"]) == 700.0
         np.testing.assert_array_equal(
             archive["target_P_visual"], target_visual
@@ -316,6 +331,136 @@ def test_small_trajectory_round_trip(tmp_path):
             archive["initial_P_active"], P_active[0]
         )
         assert not any(name.startswith("v_") for name in archive.files)
+    with trajectory_path.open(encoding="utf-8", newline="") as stream:
+        saved = list(csv.DictReader(stream))
+    assert [int(row["update"]) for row in saved] == list(range(51))
+
+
+def test_joint_st_runner_reuses_h800_production_entrypoint(monkeypatch, tmp_path):
+    from src.pf.tasks.stochastic_gradient import (
+        probe_cosine_target_power_mlp_joint_st_u0_h800_2um as gate,
+    )
+    from src.pf.tasks.stochastic_gradient import (
+        run_cosine_target_power_mlp_joint_st_2um as formal,
+    )
+    from src.pf.tasks.stochastic_gradient import (
+        run_hard_v2_mlp_time_control_50step_2um as common,
+    )
+
+    assert gate._build_experiment is common._build_experiment
+    assert formal.run is common.run
+    captured = {}
+    monkeypatch.setattr(
+        formal,
+        "parse_cosine_target_args",
+        lambda _: SimpleNamespace(
+            initial_tesr=tmp_path / "raster.tesr",
+            target_archive=tmp_path / "cosine_target.npz",
+            output_dir=tmp_path / "output",
+            startup_only=False,
+        ),
+    )
+
+    def capture(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(formal, "run", capture)
+    formal.main()
+    assert captured["kwargs"] == {
+        "target_archive": tmp_path / "cosine_target.npz",
+        "learning_rate": 0.05,
+        "backward_kind": "triangular_joint",
+        "remat_mode": gate.REMAT_MODE,
+        "remat_chunk_steps": gate.REMAT_CHUNK_STEPS,
+        "remat_inner_steps": gate.REMAT_INNER_STEPS,
+        "remat_chunks_per_block": gate.REMAT_CHUNKS_PER_BLOCK,
+        "startup_only": False,
+    }
+    assert common.TRIANGULAR_DELTA == 0.015
+
+
+def test_offline_plotter_renders_only_from_complete_saved_artifacts(tmp_path):
+    from src.pf.tasks.stochastic_gradient.plot_mlp_time_control_2um import (
+        _completed_best_update,
+        render_all,
+    )
+
+    output = tmp_path / "run"
+    reports = output / "reports"
+    numpy_dir = output / "numpy"
+    reports.mkdir(parents=True)
+    numpy_dir.mkdir(parents=True)
+    rows = []
+    for update in range(51):
+        row = {name: "" for name in CSV_FIELDS}
+        row.update(
+            {
+                "update": update,
+                "L_VGG": 2.0 - 0.02 * min(update, 17) + 0.005 * max(update - 17, 0),
+                "software_valid": True,
+            }
+        )
+        rows.append(row)
+    _atomic_csv(reports / "trajectory.csv", rows)
+    (reports / "summary.json").write_text(
+        json.dumps({"complete": True, "software_valid": True, "best_update": 17}),
+        encoding="utf-8",
+    )
+
+    tau_active = normalized_time_grid(134, midpoint=True)
+    tau_visual = normalized_time_grid(257, midpoint=False)
+    parameters = initialize_mlp_parameters()
+    curves = control_curves(parameters, tau_active, tau_visual)
+    P = [np.asarray(curves["P_query"]) for _ in range(51)]
+    P_active = [np.asarray(curves["P_active"]) for _ in range(51)]
+    save_control_history(
+        numpy_dir / "control_curves.npz",
+        tau_visual,
+        tau_active,
+        P,
+        P_active,
+        [float(curves["P_min"])] * 51,
+        [float(curves["P_mean"])] * 51,
+        [float(curves["P_max"])] * 51,
+        target_P_visual=np.asarray(cosine_target_power(tau_visual)),
+        target_P_active=np.asarray(cosine_target_power(tau_active)),
+        initial_P_visual=P[0],
+        initial_P_active=P_active[0],
+    )
+    eta = np.asarray(
+        (
+            (1.0, 0.0),
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (0.0, 1.0),
+        ),
+        dtype=np.float32,
+    )
+    np.savez_compressed(
+        numpy_dir / "morphology_forward_states.npz",
+        schema_version=np.asarray(1, dtype=np.int32),
+        labels=np.asarray(("Initial u0", "Best u17", "Final u50", "Target")),
+        state_roles=np.asarray(("initial", "best", "final", "target")),
+        eta=np.stack((eta, eta[:, ::-1], eta, eta[:, ::-1])),
+        maximum_temperature=np.full((4, 6), 1800.0, dtype=np.float32),
+        shape_zyx=np.asarray((2, 1, 3), dtype=np.int32),
+        spacing_mm=np.asarray((0.002, 0.002, 0.002), dtype=np.float64),
+        xz_index=np.asarray(0, dtype=np.int32),
+        liquidus_temperature=np.asarray(1723.0, dtype=np.float64),
+        colors=np.asarray(((0.2, 0.3, 0.8), (0.8, 0.3, 0.2)), dtype=np.float32),
+    )
+
+    best_update = _completed_best_update(output)
+    assert best_update == 17
+    rendered = render_all(output, best_update=best_update)
+    for path in rendered.values():
+        for suffix in (".svg", ".pdf", ".png"):
+            artifact = Path(path).with_suffix(suffix)
+            assert artifact.is_file()
+            assert artifact.stat().st_size > 0
 
 
 def test_latest_checkpoint_resumes_the_next_adam_update(tmp_path):

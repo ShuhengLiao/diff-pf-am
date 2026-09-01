@@ -1231,11 +1231,6 @@ def _run_optimization(output, paths, experiment, configuration):
         ),
         colors,
     )
-    from src.pf.tasks.stochastic_gradient.plot_mlp_time_control_2um import (
-        render_all,
-    )
-
-    figure_paths = render_all(output, best_update=best_update)
     losses = np.asarray([float(row["L_VGG"]) for row in rows])
     decrease_fraction = float(np.mean(np.diff(losses) <= 0.0))
     summary = {
@@ -1272,7 +1267,6 @@ def _run_optimization(output, paths, experiment, configuration):
             "latest_checkpoint": latest_path,
             "best_checkpoint": best_path,
             "forward_states": forward_states_path,
-            **figure_paths,
         },
     }
     _atomic_json(summary_path, summary)
