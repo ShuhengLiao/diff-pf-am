@@ -149,7 +149,13 @@ def render_loss(history_path, output_path, best_update):
     _save_figure(figure, output_path)
 
 
-def render_controls(control_path, output_path, best_update):
+def render_controls(
+    control_path,
+    output_path,
+    best_update,
+    *,
+    initial_label="Xavier Init u0",
+):
     _configure_style()
     with np.load(Path(control_path), allow_pickle=False) as archive:
         tau = np.asarray(archive["tau_visual"])
@@ -174,7 +180,7 @@ def render_controls(control_path, output_path, best_update):
         initial,
         color="#7F7F7F",
         linestyle="--",
-        label="Xavier Init u0",
+        label=initial_label,
     )
     axis.plot(
         tau,

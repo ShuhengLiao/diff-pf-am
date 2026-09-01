@@ -99,12 +99,12 @@ def _atomic_json(path, payload):
     os.replace(temporary, path)
 
 
-def _atomic_csv(path, rows):
+def _atomic_csv(path, rows, *, fieldnames=CSV_FIELDS):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
     os.replace(temporary, path)
@@ -160,8 +160,8 @@ def _hard_counts(result):
     }
 
 
-def _load_cosine_target(path):
-    """Load the frozen cosine target and its shared Style/Content scales."""
+def _load_frozen_target(path):
+    """Load one frozen morphology target and its Style/Content scales."""
     with np.load(Path(path), allow_pickle=False) as archive:
         return {
             "eta": np.asarray(archive["target_eta"]),
@@ -179,6 +179,27 @@ def _load_cosine_target(path):
             "S0": float(archive["S0"]),
             "C0": float(archive["C0"]),
         }
+
+
+_load_cosine_target = _load_frozen_target
+
+
+def _default_controller_module():
+    from src.pf.tasks.stochastic_gradient import mlp_time_control_2um
+
+    return mlp_time_control_2um
+
+
+def _csv_fields_for_controller(controller_module):
+    gradient_field = getattr(
+        controller_module, "GRADIENT_NORM_FIELD", "grad_P_mlp_norm"
+    )
+    if gradient_field == "grad_P_mlp_norm":
+        return CSV_FIELDS
+    return tuple(
+        gradient_field if name == "grad_P_mlp_norm" else name
+        for name in CSV_FIELDS
+    )
 
 
 def _save_startup_npz(path, payload):
@@ -262,6 +283,7 @@ def _build_experiment(
     remat_inner_steps,
     remat_chunks_per_block,
     compile_gradient,
+    controller_module=None,
 ):
     import jax
     import jax.numpy as jnp
@@ -282,15 +304,6 @@ def _build_experiment(
         make_center_xz_thermal_monitor,
         melt_guard_from_xz_maximum,
     )
-    from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
-        ACTIVE_GRID_SIZE,
-        FIXED_VELOCITY_MM_PER_S,
-        VISUAL_GRID_SIZE,
-        active_power_schedule,
-        control_curves,
-        initialize_mlp_parameters,
-        normalized_time_grid,
-    )
     from src.pf.tasks.stochastic_gradient.run_hard_v2_backward_comparison_5um import (
         MEAN_UNDERCOOLING_K,
         Q_OCC_MAX,
@@ -309,6 +322,19 @@ def _build_experiment(
         normalized_mask_mse,
     )
     from src.pf.vgg_design import vgg_bridge
+
+    controller = (
+        _default_controller_module()
+        if controller_module is None
+        else controller_module
+    )
+    ACTIVE_GRID_SIZE = controller.ACTIVE_GRID_SIZE
+    FIXED_VELOCITY_MM_PER_S = controller.FIXED_VELOCITY_MM_PER_S
+    VISUAL_GRID_SIZE = controller.VISUAL_GRID_SIZE
+    active_power_schedule = controller.active_power_schedule
+    control_curves = controller.control_curves
+    initialize_mlp_parameters = controller.initialize_mlp_parameters
+    normalized_time_grid = controller.normalized_time_grid
 
     if backward_kind not in ("time_only", "triangular_joint"):
         raise ValueError("backward kind must be time_only or triangular_joint")
@@ -349,19 +375,19 @@ def _build_experiment(
     initial_parameters = initialize_mlp_parameters()
     initial_power = active_power_schedule(initial_parameters, tau_active)
     frozen_target = (
-        None if target_archive is None else _load_cosine_target(target_archive)
+        None if target_archive is None else _load_frozen_target(target_archive)
     )
     if frozen_target is not None:
         if not np.array_equal(frozen_target["tau_active"], tau_active_host):
-            raise RuntimeError("cosine target active grid changed")
+            raise RuntimeError("frozen target active grid changed")
         if not np.array_equal(frozen_target["tau_visual"], tau_visual_host):
-            raise RuntimeError("cosine target visualization grid changed")
+            raise RuntimeError("frozen target visualization grid changed")
         if frozen_target["fixed_velocity_mm_per_s"] != FIXED_VELOCITY_MM_PER_S:
-            raise RuntimeError("cosine target velocity must be 700 mm/s")
+            raise RuntimeError("frozen target velocity must be 700 mm/s")
         if frozen_target["eta"].shape[0] != int(np.prod(shape)):
-            raise RuntimeError("cosine target eta does not match the 2 um domain")
+            raise RuntimeError("frozen target eta does not match the 2 um domain")
         if frozen_target["maximum_temperature"].shape != (int(np.prod(shape)),):
-            raise RuntimeError("cosine target temperature does not match the domain")
+            raise RuntimeError("frozen target temperature does not match the domain")
 
     hard_forward = make_hard_v2_forward(
         problem, n_steps=N_STEPS, capacity=CAPACITY, q_occ_max=Q_OCC_MAX
@@ -482,7 +508,7 @@ def _build_experiment(
         ):
             raise RuntimeError("scalar u0 VGG baseline changed")
     elif not np.isfinite(initial_image["image_loss"]):
-        raise RuntimeError("cosine-target u0 VGG loss is not finite")
+        raise RuntimeError("frozen-target u0 VGG loss is not finite")
 
     boundary_mask = center_xz_artificial_boundary_mask(shape)
     initial_maximum_xz = _hard_maximum_xz(initial, shape)
@@ -660,6 +686,7 @@ def _build_experiment(
             "target_forward_seconds": target_seconds,
         },
         "control_curves": control_curves,
+        "controller_module": controller,
     }
 
 
@@ -671,10 +698,9 @@ def _run_startup(output, paths, experiment, configuration):
     from src.pf.ss316l_design.roi_vgg_design import (
         emission_schedule_from_process,
     )
-    from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
-        FIXED_VELOCITY_MM_PER_S,
-        PARAMETER_NAMES,
-    )
+    controller = experiment["controller_module"]
+    FIXED_VELOCITY_MM_PER_S = controller.FIXED_VELOCITY_MM_PER_S
+    PARAMETER_NAMES = controller.PARAMETER_NAMES
 
     parameters = experiment["initial_parameters"]
     startup_device, startup_seconds = _run_compiled(
@@ -804,8 +830,13 @@ def _run_startup(output, paths, experiment, configuration):
         },
     }
     artifact_path = paths["numpy"] / "startup_parity.npz"
+    parameter_prefix = getattr(
+        controller, "STARTUP_PARAMETER_PREFIX", "MLP_P"
+    )
     parameter_arrays = {
-        f"MLP_P_{name}": np.asarray(parameters["P"][name], dtype=np.float32)
+        f"{parameter_prefix}_{name}": np.asarray(
+            parameters["P"][name], dtype=np.float32
+        )
         for name in PARAMETER_NAMES
     }
     _save_startup_npz(
@@ -882,6 +913,7 @@ def _record(
     normalizers,
     spacing_um,
     liquidus,
+    controller_module=None,
 ):
     import jax
 
@@ -898,11 +930,12 @@ def _record(
             and int(auxiliary["ordering_error_count"]) == 0
         )
     else:
-        from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
-            network_gradient_norm,
+        controller = (
+            _default_controller_module()
+            if controller_module is None
+            else controller_module
         )
-
-        grad_P = float(network_gradient_norm(gradient))
+        grad_P = float(controller.network_gradient_norm(gradient))
         gradient_runtime = float(gradient_seconds)
         gradient_leaves = jax.tree_util.tree_leaves(gradient)
         software_valid = bool(
@@ -919,6 +952,9 @@ def _record(
     style_raw = float(auxiliary["style_loss"])
     content_raw = float(auxiliary["content_loss"])
     boundary_raw = float(auxiliary["boundary_mse"])
+    gradient_field = getattr(
+        controller_module, "GRADIENT_NORM_FIELD", "grad_P_mlp_norm"
+    )
     row = {
         "update": int(update),
         "L_VGG": float(value),
@@ -939,7 +975,7 @@ def _record(
         "P_min": float(np.min(P_active)),
         "P_max": float(np.max(P_active)),
         "P_mean": float(np.mean(P_active)),
-        "grad_P_mlp_norm": grad_P,
+        gradient_field: grad_P,
         "gradient_runtime_seconds": gradient_runtime,
         **_melt_metrics(maximum_xz, spacing_um, liquidus),
         "software_valid": software_valid,
@@ -989,12 +1025,13 @@ def _run_optimization(output, paths, experiment, configuration):
     import optax
 
     from src.pf.orientations import build_orientation_bank
-    from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
-        parameters_to_host,
-        save_control_history,
-        save_optimizer_checkpoint,
-        save_parameter_history,
-    )
+
+    controller = experiment["controller_module"]
+    parameters_to_host = controller.parameters_to_host
+    save_control_history = controller.save_control_history
+    save_optimizer_checkpoint = controller.save_optimizer_checkpoint
+    save_parameter_history = controller.save_parameter_history
+    csv_fields = _csv_fields_for_controller(controller)
 
     optimizer = optax.adam(
         configuration["Adam"]["learning_rate"],
@@ -1026,7 +1063,9 @@ def _run_optimization(output, paths, experiment, configuration):
     best_update = None
     best_parameters = None
     history_path = paths["reports"] / "trajectory.csv"
-    params_path = paths["numpy"] / "mlp_params_history.npz"
+    params_path = paths["numpy"] / getattr(
+        controller, "PARAMETER_HISTORY_FILENAME", "mlp_params_history.npz"
+    )
     controls_path = paths["numpy"] / "control_curves.npz"
     latest_path = paths["checkpoints"] / "latest.npz"
     best_path = paths["checkpoints"] / "best.npz"
@@ -1073,6 +1112,7 @@ def _run_optimization(output, paths, experiment, configuration):
             experiment["normalizers"],
             experiment["spacing_um"],
             liquidus,
+            controller,
         )
         if value < best_loss:
             best_loss = value
@@ -1088,7 +1128,7 @@ def _run_optimization(output, paths, experiment, configuration):
         row["best_L_VGG_so_far"] = best_loss
         row["best_update_so_far"] = best_update
         rows.append(row)
-        _atomic_csv(history_path, rows)
+        _atomic_csv(history_path, rows, fieldnames=csv_fields)
         save_optimizer_checkpoint(
             latest_path,
             parameters,
@@ -1152,6 +1192,7 @@ def _run_optimization(output, paths, experiment, configuration):
         experiment["normalizers"],
         experiment["spacing_um"],
         liquidus,
+        controller,
     )
     if float(value) < best_loss:
         best_loss = float(value)
@@ -1167,7 +1208,7 @@ def _run_optimization(output, paths, experiment, configuration):
     final_row["best_L_VGG_so_far"] = best_loss
     final_row["best_update_so_far"] = best_update
     rows.append(final_row)
-    _atomic_csv(history_path, rows)
+    _atomic_csv(history_path, rows, fieldnames=csv_fields)
     save_optimizer_checkpoint(
         latest_path,
         parameters,
@@ -1262,7 +1303,11 @@ def _run_optimization(output, paths, experiment, configuration):
         },
         "outputs": {
             "trajectory": history_path,
-            "mlp_params_history": params_path,
+            getattr(
+                controller,
+                "PARAMETER_HISTORY_OUTPUT_KEY",
+                "mlp_params_history",
+            ): params_path,
             "control_curves": controls_path,
             "latest_checkpoint": latest_path,
             "best_checkpoint": best_path,
@@ -1286,38 +1331,52 @@ def run(
     remat_inner_steps,
     remat_chunks_per_block,
     startup_only=False,
+    controller_module=None,
+    target_process_description=None,
+    normalizer_source_description=None,
 ):
     """Run one frozen host configuration or its forward-only parity stage."""
     configure_global_fp32()
-    from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
-        FIXED_VELOCITY_MM_PER_S,
-        MLP_INITIALIZATION_KIND,
-        MLP_INITIALIZATION_SEED,
-        mlp_network_seeds,
+    controller = (
+        _default_controller_module()
+        if controller_module is None
+        else controller_module
     )
+    FIXED_VELOCITY_MM_PER_S = controller.FIXED_VELOCITY_MM_PER_S
 
     output, paths = _prepare_output(output_dir)
+    if controller_module is None:
+        controller_configuration = {
+            "mlp_architecture": [3, 16, 16, 1],
+            "activation": "tanh",
+            "time_features": ["1", "tau_c", "tau_c^2"],
+            "tau_c": "tau - 0.5",
+            "mlp_initialization": {
+                "kind": controller.MLP_INITIALIZATION_KIND,
+                "master_seed": controller.MLP_INITIALIZATION_SEED,
+                "network_subseeds": controller.mlp_network_seeds(
+                    controller.MLP_INITIALIZATION_SEED
+                ),
+                "weight_rule": "U[-sqrt(6/(fan_in+fan_out)),sqrt(6/(fan_in+fan_out))]",
+                "biases": "all_zero",
+            },
+            "initial_design": "xavier_mlp_u0",
+        }
+    else:
+        controller_configuration = controller.controller_configuration()
     configuration = {
-        "mlp_architecture": [3, 16, 16, 1],
-        "activation": "tanh",
-        "time_features": ["1", "tau_c", "tau_c^2"],
-        "tau_c": "tau - 0.5",
-        "mlp_initialization": {
-            "kind": MLP_INITIALIZATION_KIND,
-            "master_seed": MLP_INITIALIZATION_SEED,
-            "network_subseeds": mlp_network_seeds(MLP_INITIALIZATION_SEED),
-            "weight_rule": "U[-sqrt(6/(fan_in+fan_out)),sqrt(6/(fan_in+fan_out))]",
-            "biases": "all_zero",
-        },
+        **controller_configuration,
         "control_parameterization": "bounded_tanh",
         "power_bounds_W": [50.0, 500.0],
         "fixed_velocity_mm_per_s": FIXED_VELOCITY_MM_PER_S,
-        "initial_design": "xavier_mlp_u0",
         "normalizer_reference_process": list(INITIAL_PROCESS),
         "target_process": (
             list(TARGET_PROCESS)
             if target_archive is None
-            else "P(tau)=300+100*cos(2*pi*tau) W; v=700 mm/s"
+            else (
+                target_process_description
+                or "P(tau)=300+100*cos(2*pi*tau) W; v=700 mm/s"
+            )
         ),
         "target_archive": (
             None if target_archive is None else str(Path(target_archive).resolve())
@@ -1362,7 +1421,10 @@ def run(
         "normalizer_source": (
             "host_scalar_190W_700mmps_reference"
             if target_archive is None
-            else "frozen_cosine_target_scalar_190W_700mmps_reference"
+            else (
+                normalizer_source_description
+                or "frozen_cosine_target_scalar_190W_700mmps_reference"
+            )
         ),
         "guard_and_mask": "monitor_only",
         "startup_only": bool(startup_only),
@@ -1376,6 +1438,7 @@ def run(
         remat_inner_steps=remat_inner_steps,
         remat_chunks_per_block=remat_chunks_per_block,
         compile_gradient=not startup_only,
+        controller_module=controller,
     )
     configuration["initial_target_sources"] = experiment["source_metadata"]
     configuration["normalizers"] = {
