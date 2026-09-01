@@ -16,7 +16,7 @@ def main():
         arguments.initial_tesr,
         arguments.output_dir,
         target_archive=arguments.target_archive,
-        learning_rate=0.05,
+        learning_rate=0.1,
         backward_kind="triangular_joint",
         remat_mode="two_level",
         remat_chunk_steps=320,
