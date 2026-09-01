@@ -179,7 +179,7 @@ def test_swiglu_gate_and_formal_runner_use_production_builder(monkeypatch, tmp_p
     monkeypatch.setattr(formal, "run", capture)
     formal.main()
     assert captured["kwargs"]["controller_module"] is swiglu
-    assert captured["kwargs"]["learning_rate"] == 0.1
+    assert captured["kwargs"]["learning_rate"] == 0.01
     assert captured["kwargs"]["backward_kind"] == "triangular_joint"
     assert captured["kwargs"]["remat_mode"] == "two_level"
     assert captured["kwargs"]["remat_chunk_steps"] == 320
