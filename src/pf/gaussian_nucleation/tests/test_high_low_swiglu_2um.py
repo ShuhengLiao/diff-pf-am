@@ -188,6 +188,46 @@ def test_swiglu_gate_and_formal_runner_use_production_builder(monkeypatch, tmp_p
     assert common.TRIANGULAR_DELTA == 0.015
 
 
+def test_event_only_10step_runner_changes_only_gradient_source_and_lr(
+    monkeypatch, tmp_path
+):
+    from src.pf.tasks.stochastic_gradient import (
+        run_hard_v2_mlp_time_control_50step_2um as common,
+    )
+    from src.pf.tasks.stochastic_gradient import (
+        run_high_low_kaiming_swiglu_event_only_10step_2um as event_only,
+    )
+
+    captured = {}
+    monkeypatch.setattr(common, "configure_global_fp32", lambda: None)
+    monkeypatch.setattr(
+        event_only,
+        "parse_args",
+        lambda _: SimpleNamespace(
+            initial_tesr=tmp_path / "raster.tesr",
+            target_archive=tmp_path / "high_low_target.npz",
+            output_dir=tmp_path / "output",
+            learning_rate=0.1,
+            startup_only=False,
+        ),
+    )
+
+    def capture(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(common, "run", capture)
+    event_only.main()
+    assert common.N_UPDATES == 10
+    assert captured["kwargs"]["controller_module"] is swiglu
+    assert captured["kwargs"]["learning_rate"] == 0.1
+    assert captured["kwargs"]["backward_kind"] == "time_only"
+    assert captured["kwargs"]["remat_mode"] == "two_level"
+    assert captured["kwargs"]["remat_chunk_steps"] == 320
+    assert captured["kwargs"]["remat_inner_steps"] == 32
+    assert captured["kwargs"]["remat_chunks_per_block"] == 64
+
+
 def test_high_low_offline_plotter_uses_saved_artifacts(tmp_path):
     from src.pf.tasks.stochastic_gradient.plot_high_low_kaiming_swiglu_joint_st_2um import (
         render_all,
