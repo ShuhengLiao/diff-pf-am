@@ -203,6 +203,25 @@ def _load_frozen_target(path):
 _load_cosine_target = _load_frozen_target
 
 
+def _load_scalar_reference(path):
+    """Load the retained seed-2 190 W reference used for normalization."""
+    with np.load(Path(path), allow_pickle=False) as archive:
+        return {
+            "boundary": np.asarray(archive["reference_boundary"]),
+            "maximum_xz": np.asarray(archive["reference_maximum_xz"]),
+            "shape_zyx": tuple(int(value) for value in archive["shape_zyx"]),
+            "fixed_observation_bbox": tuple(
+                int(value) for value in archive["fixed_observation_bbox"]
+            ),
+            "reference_seed": int(archive["reference_seed"]),
+            "reference_power_W": float(archive["reference_power_W"]),
+            "fixed_velocity_mm_per_s": float(
+                archive["fixed_velocity_mm_per_s"]
+            ),
+            "forward_seconds": float(archive["forward_seconds"]),
+        }
+
+
 def _default_controller_module():
     from src.pf.tasks.stochastic_gradient import mlp_time_control_2um
 
@@ -296,6 +315,7 @@ def _build_experiment(
     initial_tesr,
     *,
     target_archive,
+    reference_archive,
     backward_kind,
     remat_mode,
     remat_chunk_steps,
@@ -396,6 +416,11 @@ def _build_experiment(
     frozen_target = (
         None if target_archive is None else _load_frozen_target(target_archive)
     )
+    scalar_reference = (
+        None
+        if reference_archive is None
+        else _load_scalar_reference(reference_archive)
+    )
     if frozen_target is not None:
         if not np.array_equal(frozen_target["tau_active"], tau_active_host):
             raise RuntimeError("frozen target active grid changed")
@@ -407,6 +432,27 @@ def _build_experiment(
             raise RuntimeError("frozen target eta does not match the 2 um domain")
         if frozen_target["maximum_temperature"].shape != (int(np.prod(shape)),):
             raise RuntimeError("frozen target temperature does not match the domain")
+    if scalar_reference is not None:
+        reference_checks = {
+            "shape": scalar_reference["shape_zyx"] == shape,
+            "bbox": scalar_reference["fixed_observation_bbox"]
+            == FIXED_OBSERVATION_BBOX,
+            "seed": scalar_reference["reference_seed"] == 2,
+            "power": scalar_reference["reference_power_W"] == INITIAL_PROCESS[0],
+            "velocity": scalar_reference["fixed_velocity_mm_per_s"]
+            == INITIAL_PROCESS[1],
+            "boundary_shape": scalar_reference["boundary"].shape == (101, 499),
+            "maximum_xz_shape": scalar_reference["maximum_xz"].shape
+            == (shape[0], shape[2]),
+            "finite": bool(
+                np.all(np.isfinite(scalar_reference["boundary"]))
+                and np.all(np.isfinite(scalar_reference["maximum_xz"]))
+            ),
+        }
+        if not all(reference_checks.values()):
+            raise RuntimeError(
+                f"invalid retained scalar reference: {reference_checks}"
+            )
 
     hard_forward = make_hard_v2_forward(
         problem, n_steps=N_STEPS, capacity=CAPACITY, q_occ_max=Q_OCC_MAX
@@ -423,9 +469,11 @@ def _build_experiment(
     def fixed_target(process):
         return target_hard_forward(process, target_parameters)
 
-    scalar_hard_compiled = jax.jit(fixed_hard).lower(
-        jnp.asarray(INITIAL_PROCESS, dtype=jnp.float32)
-    ).compile()
+    scalar_hard_compiled = None
+    if scalar_reference is None:
+        scalar_hard_compiled = jax.jit(fixed_hard).lower(
+            jnp.asarray(INITIAL_PROCESS, dtype=jnp.float32)
+        ).compile()
     target_hard_compiled = None
     if frozen_target is None:
         target_hard_compiled = jax.jit(fixed_target).lower(
@@ -435,10 +483,14 @@ def _build_experiment(
         lambda mlp: fixed_hard(active_power_schedule(mlp, tau_active))
     ).lower(initial_parameters).compile()
 
-    initial_device, initial_seconds = _run_compiled(
-        scalar_hard_compiled, jnp.asarray(INITIAL_PROCESS, dtype=jnp.float32)
-    )
-    initial = jax.device_get(initial_device)
+    initial = None
+    initial_seconds = 0.0
+    if scalar_reference is None:
+        initial_device, initial_seconds = _run_compiled(
+            scalar_hard_compiled,
+            jnp.asarray(INITIAL_PROCESS, dtype=jnp.float32),
+        )
+        initial = jax.device_get(initial_device)
     if frozen_target is None:
         target_device, target_seconds = _run_compiled(
             target_hard_compiled, jnp.asarray(TARGET_PROCESS, dtype=jnp.float32)
@@ -453,12 +505,16 @@ def _build_experiment(
     fixed_roi, bounding_box, physical_range_um = fixed_rectangle_observation(
         shape, FIXED_OBSERVATION_BBOX, spacing_um
     )
-    initial_boundary = _boundary_image(
-        initial["eta"],
-        shape,
-        fixed_roi,
-        bounding_box,
-        boundary_beta=BOUNDARY_BETA,
+    initial_boundary = (
+        _boundary_image(
+            initial["eta"],
+            shape,
+            fixed_roi,
+            bounding_box,
+            boundary_beta=BOUNDARY_BETA,
+        )
+        if scalar_reference is None
+        else scalar_reference["boundary"]
     )
     target_boundary = (
         _boundary_image(
@@ -530,7 +586,11 @@ def _build_experiment(
         raise RuntimeError("frozen-target u0 VGG loss is not finite")
 
     boundary_mask = center_xz_artificial_boundary_mask(shape)
-    initial_maximum_xz = _hard_maximum_xz(initial, shape)
+    initial_maximum_xz = (
+        _hard_maximum_xz(initial, shape)
+        if scalar_reference is None
+        else scalar_reference["maximum_xz"]
+    )
     target_maximum_xz = _hard_maximum_xz(target, shape)
     z0, z1, x0, x1 = bounding_box
     initial_mask = np.asarray(
@@ -684,6 +744,9 @@ def _build_experiment(
         "initial": initial,
         "target": target,
         "target_archive": None if target_archive is None else Path(target_archive),
+        "reference_archive": (
+            None if reference_archive is None else Path(reference_archive)
+        ),
         "target_P_active": (
             None if frozen_target is None else frozen_target["P_active"]
         ),
@@ -709,6 +772,12 @@ def _build_experiment(
         "gradient_compiled": gradient_compiled,
         "timing": {
             "initial_forward_seconds": initial_seconds,
+            "scalar_reference_reused": scalar_reference is not None,
+            "retained_scalar_reference_forward_seconds": (
+                None
+                if scalar_reference is None
+                else scalar_reference["forward_seconds"]
+            ),
             "target_forward_seconds": target_seconds,
             "u0_image_forward_compile_seconds": image_forward_compile_seconds,
             "value_and_grad_compile_seconds": gradient_compile_seconds,
@@ -1387,6 +1456,7 @@ def run(
     output_dir,
     *,
     target_archive=None,
+    reference_archive=None,
     learning_rate=LEARNING_RATE,
     backward_kind,
     remat_mode,
@@ -1447,6 +1517,11 @@ def run(
         "target_archive": (
             None if target_archive is None else str(Path(target_archive).resolve())
         ),
+        "scalar_reference_archive": (
+            None
+            if reference_archive is None
+            else str(Path(reference_archive).resolve())
+        ),
         "fixed_bbox_z0_z1_x0_x1": list(FIXED_OBSERVATION_BBOX),
         "style_content_weights": [0.5, 1.5],
         "Adam": {
@@ -1498,6 +1573,7 @@ def run(
     experiment = _build_experiment(
         initial_tesr,
         target_archive=target_archive,
+        reference_archive=reference_archive,
         backward_kind=backward_kind,
         remat_mode=remat_mode,
         remat_chunk_steps=remat_chunk_steps,

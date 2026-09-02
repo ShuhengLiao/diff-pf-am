@@ -137,9 +137,12 @@ def active_power_schedule(parameters, tau_active):
     return control_curves(parameters, tau_active, tau_active)["P_active"]
 
 
-def high_low_target_power(tau):
+def high_low_target_power(tau, high_power_W=500.0, low_power_W=100.0):
+    """Evaluate the production half-time High-to-Low step profile."""
     values = jnp.asarray(tau, dtype=jnp.float32)
-    return jnp.where(values < 0.5, 500.0, 100.0).astype(jnp.float32)
+    high = jnp.asarray(high_power_W, dtype=jnp.float32)
+    low = jnp.asarray(low_power_W, dtype=jnp.float32)
+    return jnp.where(values < 0.5, high, low).astype(jnp.float32)
 
 
 def network_gradient_norm(gradient):
