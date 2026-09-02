@@ -52,8 +52,12 @@ CSV_FIELDS = (
     "P_min",
     "P_max",
     "P_mean",
+    "P_front_mean",
+    "P_back_mean",
+    "P_front_minus_back",
     "grad_P_mlp_norm",
     "gradient_runtime_seconds",
+    "state_wall_seconds",
     "melt_x_extent_um",
     "melt_depth_um",
     "melt_cell_count_xz",
@@ -648,14 +652,21 @@ def _build_experiment(
 
     startup_compiled = jax.jit(startup_forward).lower(initial_parameters).compile()
     thermal_compiled = jax.jit(thermal_values).lower(initial_parameters).compile()
+    image_forward_compile_started = time.perf_counter()
     image_forward_compiled = jax.jit(image_objective).lower(
         initial_parameters
     ).compile()
+    image_forward_compile_seconds = (
+        time.perf_counter() - image_forward_compile_started
+    )
     gradient_compiled = None
+    gradient_compile_seconds = None
     if compile_gradient:
+        gradient_compile_started = time.perf_counter()
         gradient_compiled = jax.jit(
             jax.value_and_grad(image_objective, has_aux=True)
         ).lower(initial_parameters).compile()
+        gradient_compile_seconds = time.perf_counter() - gradient_compile_started
 
     return {
         "problem": problem,
@@ -699,6 +710,8 @@ def _build_experiment(
         "timing": {
             "initial_forward_seconds": initial_seconds,
             "target_forward_seconds": target_seconds,
+            "u0_image_forward_compile_seconds": image_forward_compile_seconds,
+            "value_and_grad_compile_seconds": gradient_compile_seconds,
         },
         "control_curves": control_curves,
         "controller_module": controller,
@@ -716,6 +729,8 @@ def _run_startup(output, paths, experiment, configuration):
     controller = experiment["controller_module"]
     FIXED_VELOCITY_MM_PER_S = controller.FIXED_VELOCITY_MM_PER_S
     PARAMETER_NAMES = controller.PARAMETER_NAMES
+    POWER_MIN_W = controller.POWER_MIN_W
+    POWER_MAX_W = controller.POWER_MAX_W
 
     parameters = experiment["initial_parameters"]
     startup_device, startup_seconds = _run_compiled(
@@ -761,8 +776,8 @@ def _run_startup(output, paths, experiment, configuration):
     checks = {
         "P_bounded": bool(
             np.all(np.isfinite(P_active))
-            and np.min(P_active) >= 50.0
-            and np.max(P_active) <= 500.0
+            and np.min(P_active) >= POWER_MIN_W
+            and np.max(P_active) <= POWER_MAX_W
         ),
         "fixed_velocity_700": bool(
             FIXED_VELOCITY_MM_PER_S == 700.0
@@ -934,6 +949,10 @@ def _record(
 
     maximum_xz, melt_guard, mask_hat = thermal
     P_active = controls["P_active"]
+    if np.asarray(P_active).shape != (134,):
+        raise RuntimeError("power schedule must contain 134 active bins")
+    P_front_mean = float(np.mean(P_active[:67]))
+    P_back_mean = float(np.mean(P_active[67:]))
     if gradient is None:
         grad_P = ""
         gradient_runtime = ""
@@ -990,8 +1009,12 @@ def _record(
         "P_min": float(np.min(P_active)),
         "P_max": float(np.max(P_active)),
         "P_mean": float(np.mean(P_active)),
+        "P_front_mean": P_front_mean,
+        "P_back_mean": P_back_mean,
+        "P_front_minus_back": P_front_mean - P_back_mean,
         gradient_field: grad_P,
         "gradient_runtime_seconds": gradient_runtime,
+        "state_wall_seconds": "",
         **_melt_metrics(maximum_xz, spacing_um, liquidus),
         "software_valid": software_valid,
         "best_L_VGG_so_far": None,
@@ -1100,9 +1123,16 @@ def _run_optimization(output, paths, experiment, configuration):
     liquidus = float(
         experiment["problem"]["config"].nucleation.liquidus_temperature
     )
+    u0_forward_device, u0_forward_seconds = _run_compiled(
+        experiment["image_forward_compiled"], parameters
+    )
+    u0_forward_value = float(jax.device_get(u0_forward_device)[0])
+    if not np.isfinite(u0_forward_value):
+        raise RuntimeError("u0 forward-only loss is not finite")
     started = time.perf_counter()
 
     for update in range(N_UPDATES):
+        state_started = time.perf_counter()
         gradient_device, gradient_seconds = _run_compiled(
             experiment["gradient_compiled"], parameters
         )
@@ -1142,8 +1172,6 @@ def _run_optimization(output, paths, experiment, configuration):
             )
         row["best_L_VGG_so_far"] = best_loss
         row["best_update_so_far"] = best_update
-        rows.append(row)
-        _atomic_csv(history_path, rows, fieldnames=csv_fields)
         save_optimizer_checkpoint(
             latest_path,
             parameters,
@@ -1151,6 +1179,34 @@ def _run_optimization(output, paths, experiment, configuration):
             update,
             loss=value,
         )
+        if row["software_valid"]:
+            updates, optimizer_state = optimizer.update(
+                gradient, optimizer_state, parameters
+            )
+            parameters = optax.apply_updates(parameters, updates)
+            snapshot = parameters_to_host(parameters)
+            controls = _control_snapshot(experiment, parameters)
+            parameter_history.append(snapshot)
+            P_history.append(controls["P_query"])
+            P_active_history.append(controls["P_active"])
+            P_min_history.append(float(controls["P_min"]))
+            P_mean_history.append(float(controls["P_mean"]))
+            P_max_history.append(float(controls["P_max"]))
+            save_parameter_history(params_path, parameter_history)
+            save_control_history(
+                controls_path,
+                experiment["tau_visual_host"],
+                experiment["tau_active_host"],
+                P_history,
+                P_active_history,
+                P_min_history,
+                P_mean_history,
+                P_max_history,
+                **control_reference_kwargs,
+            )
+        row["state_wall_seconds"] = time.perf_counter() - state_started
+        rows.append(row)
+        _atomic_csv(history_path, rows, fieldnames=csv_fields)
         _atomic_json(
             summary_path,
             {
@@ -1166,31 +1222,8 @@ def _run_optimization(output, paths, experiment, configuration):
         print(json.dumps({"event": "state", **_jsonable(row)}), flush=True)
         if not row["software_valid"]:
             raise RuntimeError(f"invalid MLP optimization state at u{update}")
-        updates, optimizer_state = optimizer.update(
-            gradient, optimizer_state, parameters
-        )
-        parameters = optax.apply_updates(parameters, updates)
-        snapshot = parameters_to_host(parameters)
-        controls = _control_snapshot(experiment, parameters)
-        parameter_history.append(snapshot)
-        P_history.append(controls["P_query"])
-        P_active_history.append(controls["P_active"])
-        P_min_history.append(float(controls["P_min"]))
-        P_mean_history.append(float(controls["P_mean"]))
-        P_max_history.append(float(controls["P_max"]))
-        save_parameter_history(params_path, parameter_history)
-        save_control_history(
-            controls_path,
-            experiment["tau_visual_host"],
-            experiment["tau_active_host"],
-            P_history,
-            P_active_history,
-            P_min_history,
-            P_mean_history,
-            P_max_history,
-            **control_reference_kwargs,
-        )
 
+    final_state_started = time.perf_counter()
     forward_device, forward_seconds = _run_compiled(
         experiment["image_forward_compiled"], parameters
     )
@@ -1209,6 +1242,7 @@ def _run_optimization(output, paths, experiment, configuration):
         liquidus,
         controller,
     )
+    final_row["state_wall_seconds"] = time.perf_counter() - final_state_started
     if float(value) < best_loss:
         best_loss = float(value)
         best_update = N_UPDATES
@@ -1286,6 +1320,15 @@ def _run_optimization(output, paths, experiment, configuration):
     )
     losses = np.asarray([float(row["L_VGG"]) for row in rows])
     decrease_fraction = float(np.mean(np.diff(losses) <= 0.0))
+    steady_rows = rows[1:N_UPDATES]
+    steady_gradient_seconds = np.asarray(
+        [float(row["gradient_runtime_seconds"]) for row in steady_rows],
+        dtype=np.float64,
+    )
+    steady_state_wall_seconds = np.asarray(
+        [float(row["state_wall_seconds"]) for row in steady_rows],
+        dtype=np.float64,
+    )
     summary = {
         "complete": True,
         "software_valid": bool(all(row["software_valid"] for row in rows)),
@@ -1307,6 +1350,14 @@ def _run_optimization(output, paths, experiment, configuration):
         "adam_count": int(np.asarray(optimizer_state[0].count)),
         "timing": {
             **experiment["timing"],
+            "u0_forward_only_seconds": u0_forward_seconds,
+            "steady_state_update_range": [1, N_UPDATES - 1],
+            "steady_state_gradient_mean_seconds": float(
+                np.mean(steady_gradient_seconds)
+            ),
+            "steady_state_wall_mean_seconds": float(
+                np.mean(steady_state_wall_seconds)
+            ),
             "final_image_forward_seconds": forward_seconds,
             "initial_hard_forward_seconds": initial_hard_seconds,
             "best_hard_forward_seconds": best_forward_seconds,
@@ -1379,7 +1430,10 @@ def run(
     configuration = {
         **controller_configuration,
         "control_parameterization": "bounded_tanh",
-        "power_bounds_W": [50.0, 500.0],
+        "power_bounds_W": [
+            float(controller.POWER_MIN_W),
+            float(controller.POWER_MAX_W),
+        ],
         "fixed_velocity_mm_per_s": FIXED_VELOCITY_MM_PER_S,
         "normalizer_reference_process": list(INITIAL_PROCESS),
         "target_process": (
