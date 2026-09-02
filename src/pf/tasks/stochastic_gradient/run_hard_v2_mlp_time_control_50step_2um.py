@@ -160,6 +160,21 @@ def _hard_counts(result):
     }
 
 
+def _validate_complete_history_lengths(
+    parameter_history, rows, control_history_lengths
+):
+    expected_state_count = N_UPDATES + 1
+    if (
+        len(parameter_history) != expected_state_count
+        or len(rows) != expected_state_count
+        or control_history_lengths
+        != (expected_state_count,) * len(control_history_lengths)
+    ):
+        raise RuntimeError(
+            f"complete run must contain exactly u0 through u{N_UPDATES}"
+        )
+
+
 def _load_frozen_target(path):
     """Load one frozen morphology target and its Style/Content scales."""
     with np.load(Path(path), allow_pickle=False) as archive:
@@ -1224,12 +1239,9 @@ def _run_optimization(output, paths, experiment, configuration):
         len(P_mean_history),
         len(P_max_history),
     )
-    if (
-        len(parameter_history) != 51
-        or len(rows) != 51
-        or control_history_lengths != (51,) * len(control_history_lengths)
-    ):
-        raise RuntimeError("complete run must contain exactly u0 through u50")
+    _validate_complete_history_lengths(
+        parameter_history, rows, control_history_lengths
+    )
     if best_parameters is None:
         raise RuntimeError("no valid best MLP state was selected")
 
@@ -1267,7 +1279,7 @@ def _run_optimization(output, paths, experiment, configuration):
         (
             ("Initial u0", "initial", initial_hard),
             (f"Best u{best_update}", "best", best_hard),
-            ("Final u50", "final", final_hard),
+            (f"Final u{N_UPDATES}", "final", final_hard),
             ("Target", "target", experiment["target"]),
         ),
         colors,

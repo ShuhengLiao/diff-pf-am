@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import pytest
 
 from src.pf.tasks.stochastic_gradient import swiglu_time_control_2um as swiglu
 from src.pf.tasks.stochastic_gradient.run_hard_v2_mlp_time_control_50step_2um import (
@@ -226,6 +227,21 @@ def test_event_only_10step_runner_changes_only_gradient_source_and_lr(
     assert captured["kwargs"]["remat_chunk_steps"] == 320
     assert captured["kwargs"]["remat_inner_steps"] == 32
     assert captured["kwargs"]["remat_chunks_per_block"] == 64
+
+
+def test_complete_history_contract_tracks_configured_update_count(monkeypatch):
+    from src.pf.tasks.stochastic_gradient import (
+        run_hard_v2_mlp_time_control_50step_2um as common,
+    )
+
+    monkeypatch.setattr(common, "N_UPDATES", 10)
+    common._validate_complete_history_lengths(
+        [None] * 11, [None] * 11, (11, 11, 11, 11, 11)
+    )
+    with pytest.raises(RuntimeError, match="u0 through u10"):
+        common._validate_complete_history_lengths(
+            [None] * 10, [None] * 11, (11, 11, 11, 11, 11)
+        )
 
 
 def test_high_low_offline_plotter_uses_saved_artifacts(tmp_path):
