@@ -36,6 +36,20 @@ def _save_png(figure, path):
     plt.close(figure)
 
 
+def _crop_morphology_fields(fields, bbox):
+    """Crop cell colors and doubled-grid edge-centered outlines together."""
+    z0, z1, x0, x1 = (int(value) for value in bbox)
+    return {
+        "orientation_rgb": np.asarray(fields["orientation_rgb"])[
+            z0:z1, x0:x1
+        ],
+        "boundary_rgba": np.asarray(fields["boundary_rgba"])[
+            2 * z0 : 2 * z1 + 1, 2 * x0 : 2 * x1 + 1
+        ],
+        "melted_xz": np.asarray(fields["melted_xz"])[z0:z1, x0:x1],
+    }
+
+
 def _load_completed_summary(output_dir):
     path = Path(output_dir) / "reports" / "summary.json"
     with path.open("r", encoding="utf-8") as stream:
@@ -203,6 +217,7 @@ def render_morphology(forward_states_path, summary, output_path):
         )
         for index in indices
     ]
+    fields = [_crop_morphology_fields(field, bbox) for field in fields]
     figure, axes = plt.subplots(
         1,
         3,
@@ -213,14 +228,14 @@ def render_morphology(forward_states_path, summary, output_path):
     axes = axes[0]
     for index, (axis, field, label) in enumerate(zip(axes, fields, panel_labels)):
         axis.imshow(
-            field["orientation_rgb"][z0:z1, x0:x1],
+            field["orientation_rgb"],
             origin="lower",
             interpolation="nearest",
             extent=extent,
             aspect="equal",
         )
         axis.imshow(
-            field["boundary_rgba"][z0:z1, x0:x1],
+            field["boundary_rgba"],
             origin="lower",
             interpolation="nearest",
             extent=extent,

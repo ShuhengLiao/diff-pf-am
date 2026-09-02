@@ -160,7 +160,37 @@ def test_record_uses_exact_front_and_back_active_halves(monkeypatch):
     assert row["state_wall_seconds"] == ""
 
 
-def test_expanded_offline_plotter_smoke(tmp_path):
+def test_edge_centered_morphology_crop_uses_doubled_grid_indices():
+    from src.pf.tasks.stochastic_gradient import (
+        plot_high_low_kaiming_swiglu_event_only_0_1000_lr01_2um as plotter,
+    )
+
+    rgb = np.arange(4 * 5 * 3, dtype=np.float32).reshape((4, 5, 3))
+    boundary = np.zeros((9, 11, 4), dtype=np.float32)
+    boundary[2, 2, 3] = 1.0
+    boundary[8, 10, 3] = 0.5
+    melted = np.arange(4 * 5).reshape((4, 5)) % 2 == 0
+    bbox = (1, 4, 1, 5)
+    cropped = plotter._crop_morphology_fields(
+        {
+            "orientation_rgb": rgb,
+            "boundary_rgba": boundary,
+            "melted_xz": melted,
+        },
+        bbox,
+    )
+    np.testing.assert_array_equal(cropped["orientation_rgb"], rgb[1:4, 1:5])
+    np.testing.assert_array_equal(
+        cropped["boundary_rgba"], boundary[2:9, 2:11]
+    )
+    np.testing.assert_array_equal(cropped["melted_xz"], melted[1:4, 1:5])
+    assert cropped["orientation_rgb"].shape == (3, 4, 3)
+    assert cropped["boundary_rgba"].shape == (7, 9, 4)
+    assert cropped["boundary_rgba"][0, 0, 3] == 1.0
+    assert cropped["boundary_rgba"][-1, -1, 3] == 0.5
+
+
+def test_expanded_offline_plotter_smoke(monkeypatch, tmp_path):
     from src.pf.tasks.stochastic_gradient import (
         plot_high_low_kaiming_swiglu_event_only_0_1000_lr01_2um as plotter,
     )
@@ -196,7 +226,10 @@ def test_expanded_offline_plotter_smoke(tmp_path):
                 "software_valid": True,
                 "history_row_count": 11,
                 "best_update": 4,
-                "configuration": {"fixed_bbox_z0_z1_x0_x1": [0, 50, 4, 253]},
+                "configuration": {
+                    "fixed_bbox_z0_z1_x0_x1": [0, 50, 4, 253],
+                    "power_bounds_W": [0.0, 1000.0],
+                },
             }
         ),
         encoding="utf-8",
@@ -222,6 +255,10 @@ def test_expanded_offline_plotter_smoke(tmp_path):
         initial_P_visual=query,
         initial_P_active=active,
     )
+    expanded.save_parameter_history(
+        numpy_dir / "controller_params_history.npz",
+        [expanded.parameters_to_host(parameters)] * 11,
+    )
 
     shape = (50, 1, 260)
     orientation = np.indices(shape).sum(axis=0).reshape(-1) % 2
@@ -246,3 +283,64 @@ def test_expanded_offline_plotter_smoke(tmp_path):
         assert Path(path).stat().st_size > 0
         assert not Path(path).with_suffix(".svg").exists()
         assert not Path(path).with_suffix(".pdf").exists()
+
+    from src.pf.tasks.stochastic_gradient import (
+        plot_high_low_tanh_visualization_2um as tanh_plotter,
+    )
+    from src.pf.tasks.stochastic_gradient import (
+        run_hard_v2_mlp_time_control_50step_2um as common,
+    )
+
+    target_archive = tmp_path / "high_low_target.npz"
+    target_eta = eta[:, ::-1]
+    target_maximum_temperature = np.full(
+        eta.shape[0], 1800.0, dtype=np.float32
+    )
+    np.savez_compressed(
+        target_archive,
+        target_eta=target_eta,
+        target_maximum_temperature=target_maximum_temperature,
+        target_P_visual=np.asarray(expanded.high_low_target_power(tau_visual)),
+        shape_zyx=np.asarray(shape, dtype=np.int32),
+        spacing_mm=np.asarray((0.002, 0.002, 0.002), dtype=np.float64),
+        xz_index=np.asarray(0, dtype=np.int32),
+        liquidus_temperature=np.asarray(1723.0, dtype=np.float64),
+        fixed_observation_bbox=np.asarray((0, 50, 4, 253), dtype=np.int32),
+        target_seed=np.asarray(1, dtype=np.int32),
+    )
+
+    def fast_save(figure, path):
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(
+            destination, dpi=60, bbox_inches="tight", facecolor="white"
+        )
+        tanh_plotter.plt.close(figure)
+
+    def forbidden_simulation(*args, **kwargs):
+        raise AssertionError("offline plotting must not call simulation")
+
+    monkeypatch.setattr(tanh_plotter, "_save_png", fast_save)
+    monkeypatch.setattr(common, "run", forbidden_simulation)
+    monkeypatch.setattr(common, "_run_compiled", forbidden_simulation)
+    requested = tanh_plotter.render_all(
+        output, target_archive, tmp_path / "requested_figures"
+    )
+    assert set(requested) == {
+        "full_morphology",
+        "roi_morphology",
+        "raw",
+        "power",
+        "power_heatmap",
+    }
+    assert {path.name for path in requested.values()} == {
+        "init_target_full_with_roi_box.png",
+        "init_target_roi_morphology.png",
+        "mlp_raw_over_updates.png",
+        "power_over_updates.png",
+        "power_over_updates_heatmap.png",
+    }
+    assert all(
+        path.is_file() and path.stat().st_size > 0
+        for path in requested.values()
+    )
