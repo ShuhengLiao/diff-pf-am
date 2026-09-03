@@ -27,6 +27,9 @@ from src.pf.tasks.stochastic_gradient.mlp_time_control_2um import (
 
 POWER_MIN_W = 0.0
 POWER_MAX_W = 700.0
+MAPPING_BOUNDED_TANH = "bounded_tanh"
+MAPPING_DIRECT_RELU = "direct_relu"
+POWER_MAPPINGS = (MAPPING_BOUNDED_TANH, MAPPING_DIRECT_RELU)
 NN_INITIALIZATION_SEED = 1
 PARAMETER_NAMES = ("W1", "b1", "W2", "b2", "W3", "b3")
 PARAMETER_SHAPES = {
@@ -51,17 +54,24 @@ def validate_parameters(parameters):
             raise ValueError(f"P.{name} must be float32 {expected_shape}")
 
 
-def _mapped_power(raw):
+def _mapped_power(raw, mapping=MAPPING_BOUNDED_TANH):
     values = jnp.asarray(raw, dtype=jnp.float32)
-    return jnp.asarray(350.0, dtype=values.dtype) * (
-        jnp.asarray(1.0, dtype=values.dtype) + jnp.tanh(values)
-    )
+    if mapping == MAPPING_BOUNDED_TANH:
+        return jnp.asarray(350.0, dtype=values.dtype) * (
+            jnp.asarray(1.0, dtype=values.dtype) + jnp.tanh(values)
+        )
+    if mapping == MAPPING_DIRECT_RELU:
+        return jnp.asarray(700.0, dtype=values.dtype) * jax.nn.relu(values)
+    raise ValueError(f"unknown Mozaffar power mapping {mapping!r}")
 
 
-def make_controller(alpha):
+def make_controller(alpha, mapping=MAPPING_BOUNDED_TANH):
     alpha_value = float(alpha)
     if alpha_value not in (0.25, 1.0):
         raise ValueError("alpha must be exactly 0.25 or 1.0")
+    if mapping not in POWER_MAPPINGS:
+        raise ValueError(f"mapping must be one of {POWER_MAPPINGS}")
+    power_max = POWER_MAX_W if mapping == MAPPING_BOUNDED_TANH else None
 
     def initialize_mlp_parameters(seed=NN_INITIALIZATION_SEED):
         parameters = {
@@ -78,9 +88,13 @@ def make_controller(alpha):
     def control_curves(parameters, tau_active, tau_query):
         active = jnp.asarray(tau_active, dtype=jnp.float32)
         query = jnp.asarray(tau_query, dtype=jnp.float32)
-        P_active = _mapped_power(apply_mlp(parameters["P"], active))
-        P_query = _mapped_power(apply_mlp(parameters["P"], query))
+        raw_active = apply_mlp(parameters["P"], active)
+        raw_query = apply_mlp(parameters["P"], query)
+        P_active = _mapped_power(raw_active, mapping)
+        P_query = _mapped_power(raw_query, mapping)
         return {
+            "raw_active": raw_active,
+            "raw_query": raw_query,
             "P_active": P_active,
             "P_query": P_query,
             "P_min": jnp.min(P_active),
@@ -89,7 +103,20 @@ def make_controller(alpha):
         }
 
     def active_power_schedule(parameters, tau_active):
-        return control_curves(parameters, tau_active, tau_active)["P_active"]
+        active = jnp.asarray(tau_active, dtype=jnp.float32)
+        raw_active = apply_mlp(parameters["P"], active)
+        return _mapped_power(raw_active, mapping)
+
+    def control_record_fields(controls):
+        raw = np.asarray(controls["raw_active"], dtype=np.float32)
+        power = np.asarray(controls["P_active"], dtype=np.float32)
+        return {
+            "raw_min": float(np.min(raw)),
+            "raw_mean": float(np.mean(raw)),
+            "raw_max": float(np.max(raw)),
+            "raw_negative_bin_count": int(np.count_nonzero(raw < 0.0)),
+            "P_zero_bin_count": int(np.count_nonzero(power == 0.0)),
+        }
 
     def network_gradient_norm(gradient):
         leaves = jax.tree_util.tree_leaves(gradient["P"])
@@ -172,10 +199,27 @@ def make_controller(alpha):
         )
 
     def controller_configuration():
+        if mapping == MAPPING_BOUNDED_TANH:
+            physical_mapping = "P=350*(1+tanh(raw)) W"
+            comparison_role = (
+                "strong-initialization stress test under the current "
+                "physics, loss, and Adam lr=0.1"
+                if alpha_value == 1.0
+                else "moderate-initialization comparison"
+            )
+        else:
+            physical_mapping = (
+                "P=700*ReLU(raw) W; 700 W is a scale, not an upper bound"
+            )
+            comparison_role = "direct-ReLU mapping diagnostic"
         return {
             "controller": "mozaffar_repository_network",
             "controller_architecture": [3, 50, 50, 1],
-            "activation": "tanh_hidden_and_output",
+            "activation": (
+                "tanh_hidden_and_output"
+                if mapping == MAPPING_BOUNDED_TANH
+                else "tanh_hidden_and_relu_output"
+            ),
             "time_features": ["1", "tau_c", "tau_c^2"],
             "tau_c": "tau - 0.5",
             "controller_initialization": {
@@ -187,23 +231,30 @@ def make_controller(alpha):
                 "global_strength_alpha": alpha_value,
                 "scaled_leaves": list(PARAMETER_NAMES),
             },
-            "physical_mapping": "P=350*(1+tanh(raw)) W",
-            "comparison_role": (
-                "strong-initialization stress test under the current "
-                "physics, loss, and Adam lr=0.1"
-                if alpha_value == 1.0
-                else "moderate-initialization comparison"
-            ),
+            "physical_mapping": physical_mapping,
+            "comparison_role": comparison_role,
             "initial_design": f"mozaffar_seed1_alpha_{alpha_value:g}",
         }
 
+    def mapped_power(raw):
+        return _mapped_power(raw, mapping)
+
     return SimpleNamespace(
         POWER_MIN_W=POWER_MIN_W,
-        POWER_MAX_W=POWER_MAX_W,
+        POWER_MAX_W=power_max,
+        POWER_SCALE_W=700.0 if mapping == MAPPING_DIRECT_RELU else 350.0,
+        CONTROL_PARAMETERIZATION=mapping,
+        EXTRA_CSV_FIELDS=(
+            "raw_min",
+            "raw_mean",
+            "raw_max",
+            "raw_negative_bin_count",
+            "P_zero_bin_count",
+        ),
         ACTIVE_GRID_SIZE=ACTIVE_GRID_SIZE,
         VISUAL_GRID_SIZE=VISUAL_GRID_SIZE,
         FIXED_VELOCITY_MM_PER_S=FIXED_VELOCITY_MM_PER_S,
-        CONTROLLER_NAME=f"mozaffar_alpha_{alpha_value:g}_0_700",
+        CONTROLLER_NAME=f"mozaffar_alpha_{alpha_value:g}_{mapping}",
         PARAMETER_NAMES=PARAMETER_NAMES,
         PARAMETER_SHAPES=PARAMETER_SHAPES,
         STARTUP_PARAMETER_PREFIX="MOZAFFAR_P",
@@ -216,9 +267,10 @@ def make_controller(alpha):
         initialize_mlp_parameters=initialize_mlp_parameters,
         validate_mlp_parameters=validate_parameters,
         apply_mlp=apply_mlp,
-        mapped_power=_mapped_power,
+        mapped_power=mapped_power,
         control_curves=control_curves,
         active_power_schedule=active_power_schedule,
+        control_record_fields=control_record_fields,
         network_gradient_norm=network_gradient_norm,
         parameters_to_host=parameters_to_host,
         parameters_from_host=parameters_from_host,

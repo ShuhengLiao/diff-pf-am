@@ -234,12 +234,17 @@ def _csv_fields_for_controller(controller_module):
     gradient_field = getattr(
         controller_module, "GRADIENT_NORM_FIELD", "grad_P_mlp_norm"
     )
-    if gradient_field == "grad_P_mlp_norm":
-        return CSV_FIELDS
-    return tuple(
+    fields = [
         gradient_field if name == "grad_P_mlp_norm" else name
         for name in CSV_FIELDS
+    ]
+    extra_fields = tuple(
+        getattr(controller_module, "EXTRA_CSV_FIELDS", ())
     )
+    if extra_fields:
+        insertion = fields.index(gradient_field)
+        fields[insertion:insertion] = extra_fields
+    return tuple(fields)
 
 
 def _save_startup_npz(path, payload):
@@ -887,7 +892,10 @@ def _run_startup(output, paths, experiment, configuration):
         "P_bounded": bool(
             np.all(np.isfinite(P_active))
             and np.min(P_active) >= POWER_MIN_W
-            and np.max(P_active) <= POWER_MAX_W
+            and (
+                POWER_MAX_W is None
+                or np.max(P_active) <= POWER_MAX_W
+            )
         ),
         "fixed_velocity_700": bool(
             FIXED_VELOCITY_MM_PER_S == 700.0
@@ -1022,7 +1030,7 @@ def _control_snapshot(experiment, parameters):
             experiment["tau_visual"],
         )
     )
-    return {
+    snapshot = {
         name: np.asarray(curves[name], dtype=np.float32).copy()
         for name in (
             "P_active",
@@ -1032,6 +1040,10 @@ def _control_snapshot(experiment, parameters):
             "P_max",
         )
     }
+    for name in ("raw_active", "raw_query"):
+        if name in curves:
+            snapshot[name] = np.asarray(curves[name], dtype=np.float32).copy()
+    return snapshot
 
 
 def _melt_metrics(maximum_xz, spacing_um, liquidus):
@@ -1099,6 +1111,11 @@ def _record(
     gradient_field = getattr(
         controller_module, "GRADIENT_NORM_FIELD", "grad_P_mlp_norm"
     )
+    extra_control_fields = {}
+    if controller_module is not None and hasattr(
+        controller_module, "control_record_fields"
+    ):
+        extra_control_fields = controller_module.control_record_fields(controls)
     row = {
         "update": int(update),
         "L_VGG": float(value),
@@ -1124,6 +1141,7 @@ def _record(
         "P_front_mean": P_front_mean,
         "P_back_mean": P_back_mean,
         "P_front_minus_back": P_front_mean - P_back_mean,
+        **extra_control_fields,
         gradient_field: grad_P,
         "gradient_runtime_seconds": gradient_runtime,
         "state_wall_seconds": "",
@@ -1169,12 +1187,17 @@ def _save_forward_states(path, experiment, panels, colors):
     os.replace(temporary, path)
 
 
-def _run_optimization(output, paths, experiment, configuration):
+def _run_optimization(
+    output,
+    paths,
+    experiment,
+    configuration,
+    *,
+    retain_morphology_states=True,
+):
     import jax
     import jax.numpy as jnp
     import optax
-
-    from src.pf.orientations import build_orientation_bank
 
     controller = experiment["controller_module"]
     parameters_to_host = controller.parameters_to_host
@@ -1193,6 +1216,7 @@ def _run_optimization(output, paths, experiment, configuration):
     optimizer_state = optimizer.init(parameters)
     parameter_history = [parameters_to_host(parameters)]
     first_controls = _control_snapshot(experiment, parameters)
+    control_snapshots = [first_controls]
     P_history = [first_controls["P_query"]]
     P_active_history = [first_controls["P_active"]]
     P_min_history = [float(first_controls["P_min"])]
@@ -1257,7 +1281,7 @@ def _run_optimization(output, paths, experiment, configuration):
         auxiliary = jax.device_get(auxiliary)
         gradient = jax.device_get(gradient)
         thermal = jax.device_get(thermal_device)
-        controls = {"P_active": P_active_history[update]}
+        controls = control_snapshots[update]
         row = _record(
             update,
             value,
@@ -1298,6 +1322,7 @@ def _run_optimization(output, paths, experiment, configuration):
             parameters = optax.apply_updates(parameters, updates)
             snapshot = parameters_to_host(parameters)
             controls = _control_snapshot(experiment, parameters)
+            control_snapshots.append(controls)
             parameter_history.append(snapshot)
             P_history.append(controls["P_query"])
             P_active_history.append(controls["P_active"])
@@ -1348,7 +1373,7 @@ def _run_optimization(output, paths, experiment, configuration):
         None,
         None,
         jax.device_get(thermal_device),
-        {"P_active": P_active_history[-1]},
+        control_snapshots[-1],
         experiment["normalizers"],
         experiment["spacing_um"],
         liquidus,
@@ -1391,45 +1416,52 @@ def _run_optimization(output, paths, experiment, configuration):
     if best_parameters is None:
         raise RuntimeError("no valid best MLP state was selected")
 
-    best_parameters_device = {
-        network: {
-            name: jnp.asarray(array, dtype=jnp.float32)
-            for name, array in values.items()
+    initial_hard_seconds = None
+    best_forward_seconds = None
+    final_hard_seconds = None
+    forward_states_path = None
+    if retain_morphology_states:
+        from src.pf.orientations import build_orientation_bank
+
+        best_parameters_device = {
+            network: {
+                name: jnp.asarray(array, dtype=jnp.float32)
+                for name, array in values.items()
+            }
+            for network, values in best_parameters.items()
         }
-        for network, values in best_parameters.items()
-    }
-    best_hard_device, best_forward_seconds = _run_compiled(
-        experiment["power_hard_compiled"], best_parameters_device
-    )
-    final_hard_device, final_hard_seconds = _run_compiled(
-        experiment["power_hard_compiled"], parameters
-    )
-    best_hard = jax.device_get(best_hard_device)
-    final_hard = jax.device_get(final_hard_device)
-    if best_update == 0:
-        initial_hard = best_hard
-        initial_hard_seconds = 0.0
-    else:
-        initial_hard_device, initial_hard_seconds = _run_compiled(
-            experiment["power_hard_compiled"],
-            experiment["initial_parameters"],
+        best_hard_device, best_forward_seconds = _run_compiled(
+            experiment["power_hard_compiled"], best_parameters_device
         )
-        initial_hard = jax.device_get(initial_hard_device)
-    colors = build_orientation_bank(
-        int(experiment["problem"]["config"].num_orientations), seed=1
-    ).ipf_z_colors
-    forward_states_path = paths["numpy"] / "morphology_forward_states.npz"
-    _save_forward_states(
-        forward_states_path,
-        experiment,
-        (
-            ("Initial u0", "initial", initial_hard),
-            (f"Best u{best_update}", "best", best_hard),
-            (f"Final u{N_UPDATES}", "final", final_hard),
-            ("Target", "target", experiment["target"]),
-        ),
-        colors,
-    )
+        final_hard_device, final_hard_seconds = _run_compiled(
+            experiment["power_hard_compiled"], parameters
+        )
+        best_hard = jax.device_get(best_hard_device)
+        final_hard = jax.device_get(final_hard_device)
+        if best_update == 0:
+            initial_hard = best_hard
+            initial_hard_seconds = 0.0
+        else:
+            initial_hard_device, initial_hard_seconds = _run_compiled(
+                experiment["power_hard_compiled"],
+                experiment["initial_parameters"],
+            )
+            initial_hard = jax.device_get(initial_hard_device)
+        colors = build_orientation_bank(
+            int(experiment["problem"]["config"].num_orientations), seed=1
+        ).ipf_z_colors
+        forward_states_path = paths["numpy"] / "morphology_forward_states.npz"
+        _save_forward_states(
+            forward_states_path,
+            experiment,
+            (
+                ("Initial u0", "initial", initial_hard),
+                (f"Best u{best_update}", "best", best_hard),
+                (f"Final u{N_UPDATES}", "final", final_hard),
+                ("Target", "target", experiment["target"]),
+            ),
+            colors,
+        )
     losses = np.asarray([float(row["L_VGG"]) for row in rows])
     decrease_fraction = float(np.mean(np.diff(losses) <= 0.0))
     steady_rows = rows[1:N_UPDATES]
@@ -1441,6 +1473,19 @@ def _run_optimization(output, paths, experiment, configuration):
         [float(row["state_wall_seconds"]) for row in steady_rows],
         dtype=np.float64,
     )
+    outputs = {
+        "trajectory": history_path,
+        getattr(
+            controller,
+            "PARAMETER_HISTORY_OUTPUT_KEY",
+            "mlp_params_history",
+        ): params_path,
+        "control_curves": controls_path,
+        "latest_checkpoint": latest_path,
+        "best_checkpoint": best_path,
+    }
+    if forward_states_path is not None:
+        outputs["forward_states"] = forward_states_path
     summary = {
         "complete": True,
         "software_valid": bool(all(row["software_valid"] for row in rows)),
@@ -1476,18 +1521,7 @@ def _run_optimization(output, paths, experiment, configuration):
             "final_hard_forward_seconds": final_hard_seconds,
             "total_seconds": time.perf_counter() - started,
         },
-        "outputs": {
-            "trajectory": history_path,
-            getattr(
-                controller,
-                "PARAMETER_HISTORY_OUTPUT_KEY",
-                "mlp_params_history",
-            ): params_path,
-            "control_curves": controls_path,
-            "latest_checkpoint": latest_path,
-            "best_checkpoint": best_path,
-            "forward_states": forward_states_path,
-        },
+        "outputs": outputs,
     }
     _atomic_json(summary_path, summary)
     print(json.dumps({"event": "complete", **_jsonable(summary)}), flush=True)
@@ -1512,6 +1546,7 @@ def run(
     vgg_normalizers=None,
     target_process_description=None,
     normalizer_source_description=None,
+    retain_morphology_states=True,
 ):
     """Run one frozen host configuration or its forward-only parity stage."""
     configure_global_fp32()
@@ -1542,12 +1577,15 @@ def run(
         }
     else:
         controller_configuration = controller.controller_configuration()
+    power_max = getattr(controller, "POWER_MAX_W", None)
     configuration = {
         **controller_configuration,
-        "control_parameterization": "bounded_tanh",
+        "control_parameterization": getattr(
+            controller, "CONTROL_PARAMETERIZATION", "bounded_tanh"
+        ),
         "power_bounds_W": [
             float(controller.POWER_MIN_W),
-            float(controller.POWER_MAX_W),
+            None if power_max is None else float(power_max),
         ],
         "fixed_velocity_mm_per_s": FIXED_VELOCITY_MM_PER_S,
         "normalizer_reference_process": list(INITIAL_PROCESS),
@@ -1615,6 +1653,7 @@ def run(
         ),
         "guard_and_mask": "monitor_only",
         "startup_only": bool(startup_only),
+        "retain_morphology_states": bool(retain_morphology_states),
     }
     experiment = _build_experiment(
         initial_tesr,
@@ -1651,7 +1690,13 @@ def run(
     )
     if startup_only:
         return _run_startup(output, paths, experiment, configuration)
-    return _run_optimization(output, paths, experiment, configuration)
+    return _run_optimization(
+        output,
+        paths,
+        experiment,
+        configuration,
+        retain_morphology_states=retain_morphology_states,
+    )
 
 
 def parse_common_args(description):
