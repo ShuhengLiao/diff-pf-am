@@ -198,15 +198,22 @@ def output_head_probe(hidden2, production_network):
     }
 
 
-def controller_jacobian(parameters, tau):
-    flat_parameters, unravel = ravel_pytree(parameters["P"])
+def pytree_jacobian(parameters, tau, apply_power):
+    """Return a dense function Jacobian for one arbitrary parameter pytree."""
+    flat_parameters, unravel = ravel_pytree(parameters)
 
     def power_from_flat(flat):
-        raw = controller.apply_mlp(unravel(flat), tau)
-        return mapped_power(raw)
+        return apply_power(unravel(flat), tau)
 
     jacobian = jax.jit(jax.jacrev(power_from_flat))(flat_parameters)
     return flat_parameters, unravel, power_from_flat, jacobian
+
+
+def controller_jacobian(parameters, tau):
+    def apply_power(network, values):
+        return mapped_power(controller.apply_mlp(network, values))
+
+    return pytree_jacobian(parameters["P"], tau, apply_power)
 
 
 def _normalized_directions(tau):
@@ -227,9 +234,10 @@ def _normalized_directions(tau):
     return {name: values / np.linalg.norm(values) for name, values in directions.items()}
 
 
-def analyze_jacobian(jacobian, tau):
+def analyze_jacobian(jacobian, tau, *, expected_parameter_count=689):
     matrix = np.asarray(jacobian, dtype=np.float64)
-    if matrix.shape != (controller.ACTIVE_GRID_SIZE, 689):
+    expected_shape = (controller.ACTIVE_GRID_SIZE, int(expected_parameter_count))
+    if matrix.shape != expected_shape:
         raise RuntimeError(f"unexpected controller Jacobian shape {matrix.shape}")
     if not np.all(np.isfinite(matrix)):
         raise RuntimeError("controller Jacobian contains nonfinite values")
