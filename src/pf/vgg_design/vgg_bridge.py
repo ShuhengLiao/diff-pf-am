@@ -43,6 +43,7 @@ def configure(
     input_shape=config.VGG_INPUT_SHAPE,
     microbatch=config.DEFAULT_MICROBATCH,
     vertical_flip=False,
+    preprocessing="current",
 ):
     """Set the fixed target and clear all cached Torch features."""
     global _SETTINGS
@@ -51,9 +52,17 @@ def configure(
         raise ValueError(
             "target_boundaries must have shape (sections, height, width)"
         )
-    input_shape = tuple(int(value) for value in input_shape)
-    if len(input_shape) != 2 or min(input_shape) < 32:
-        raise ValueError(f"invalid VGG input shape {input_shape}")
+    preprocessing = str(preprocessing)
+    if preprocessing not in ("current", "native"):
+        raise ValueError("preprocessing must be 'current' or 'native'")
+    if preprocessing == "current":
+        input_shape = tuple(int(value) for value in input_shape)
+        if len(input_shape) != 2 or min(input_shape) < 32:
+            raise ValueError(f"invalid VGG input shape {input_shape}")
+    else:
+        input_shape = tuple(int(value) for value in target.shape[-2:])
+        if min(input_shape) < 32:
+            raise ValueError(f"invalid native VGG input shape {input_shape}")
     microbatch = int(microbatch)
     if microbatch < 1:
         raise ValueError("microbatch must be positive")
@@ -65,6 +74,7 @@ def configure(
         "input_shape": input_shape,
         "microbatch": microbatch,
         "vertical_flip": vertical_flip,
+        "preprocessing": preprocessing,
     }
 
 
@@ -120,16 +130,20 @@ def _prepare_images(
     input_shape,
     device,
     vertical_flip=False,
+    preprocessing="current",
 ):
     values = boundaries.clamp(0.0, 1.0)[:, None]
     if vertical_flip:
         values = torch.flip(values, dims=(2,))
-    values = torch.nn.functional.interpolate(
-        values,
-        size=input_shape,
-        mode="bilinear",
-        align_corners=False,
-    )
+    if preprocessing == "current":
+        values = torch.nn.functional.interpolate(
+            values,
+            size=input_shape,
+            mode="bilinear",
+            align_corners=False,
+        )
+    elif preprocessing != "native":
+        raise ValueError("preprocessing must be 'current' or 'native'")
     values = values.repeat(1, 3, 1, 1)
     mean = torch.tensor(
         [0.485, 0.456, 0.406],
@@ -246,6 +260,7 @@ def _ensure_cache():
                 settings["input_shape"],
                 device,
                 settings["vertical_flip"],
+                settings["preprocessing"],
             )
             features = _extract_features(model, images)
             for name in config.STYLE_LAYERS:
@@ -323,6 +338,7 @@ def _torch_components_and_grad(
                 settings["input_shape"],
                 cache["device"],
                 settings["vertical_flip"],
+                settings["preprocessing"],
             )
             candidate_features = _extract_features(cache["model"], images)
             target_style_grams = {
@@ -449,6 +465,7 @@ def layer_components_np(boundaries, *, reference_boundaries=None):
                 settings["input_shape"],
                 cache["device"],
                 settings["vertical_flip"],
+                settings["preprocessing"],
             )
             candidate_features = _extract_features(
                 cache["model"], candidate_images
@@ -477,6 +494,7 @@ def layer_components_np(boundaries, *, reference_boundaries=None):
                     settings["input_shape"],
                     cache["device"],
                     settings["vertical_flip"],
+                    settings["preprocessing"],
                 )
                 reference_features = _extract_features(
                     cache["model"], reference_images
@@ -660,6 +678,7 @@ def metadata():
         "content_weight": config.CONTENT_WEIGHT,
         "target_shape": list(settings["target"].shape),
         "input_shape": list(settings["input_shape"]),
+        "preprocessing": settings["preprocessing"],
         "microbatch": settings["microbatch"],
         "vertical_flip": settings["vertical_flip"],
         "feature_shapes": cache["feature_shapes"],

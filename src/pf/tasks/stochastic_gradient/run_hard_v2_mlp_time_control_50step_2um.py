@@ -52,6 +52,8 @@ CSV_FIELDS = (
     "P_min",
     "P_max",
     "P_mean",
+    "P_std",
+    "P_peak_to_peak",
     "P_front_mean",
     "P_back_mean",
     "P_front_minus_back",
@@ -323,6 +325,8 @@ def _build_experiment(
     remat_chunks_per_block,
     compile_gradient,
     controller_module=None,
+    vgg_preprocessing="current",
+    vgg_normalizers=None,
 ):
     import jax
     import jax.numpy as jnp
@@ -527,7 +531,12 @@ def _build_experiment(
         if frozen_target is None
         else frozen_target["boundary"]
     )
-    configure_vgg_target(target_boundary, device="cpu", vertical_flip=True)
+    configure_vgg_target(
+        target_boundary,
+        device="cpu",
+        vertical_flip=True,
+        preprocessing=vgg_preprocessing,
+    )
     initial_components = vgg_bridge.components_np(initial_boundary[None, ...])
     target_components = vgg_bridge.components_np(target_boundary[None, ...])
     observed_normalizers = np.asarray(
@@ -539,6 +548,10 @@ def _build_experiment(
         dtype=np.float64,
     )
     if frozen_target is None:
+        if vgg_normalizers is not None:
+            raise ValueError(
+                "explicit VGG normalizers require a frozen Target archive"
+            )
         if not np.allclose(
             observed_normalizers,
             BASELINE_NORMALIZERS,
@@ -550,13 +563,40 @@ def _build_experiment(
                 f"{observed_normalizers.tolist()}"
             )
         normalizers = observed_normalizers.copy()
-    else:
+    elif vgg_normalizers is None:
+        if vgg_preprocessing != "current":
+            raise ValueError(
+                "non-current VGG preprocessing requires explicit normalizers"
+            )
         normalizers = np.asarray(
             (
                 frozen_target["S0"],
                 frozen_target["C0"],
                 observed_normalizers[2],
             ),
+            dtype=np.float64,
+        )
+    else:
+        supplied = np.asarray(vgg_normalizers, dtype=np.float64)
+        if (
+            supplied.shape != (2,)
+            or not np.all(np.isfinite(supplied))
+            or np.any(supplied <= 0.0)
+        ):
+            raise ValueError("VGG normalizers must be two positive finite values")
+        if not np.allclose(
+            supplied,
+            observed_normalizers[:2],
+            rtol=1.0e-5,
+            atol=1.0e-6,
+        ):
+            raise RuntimeError(
+                "supplied VGG normalizers do not match the retained scalar "
+                f"reference: supplied={supplied.tolist()}, "
+                f"observed={observed_normalizers[:2].tolist()}"
+            )
+        normalizers = np.asarray(
+            (supplied[0], supplied[1], observed_normalizers[2]),
             dtype=np.float64,
         )
     morphology_weights = CONTENT_HEAVY_VGG_MORPHOLOGY_WEIGHTS
@@ -784,6 +824,7 @@ def _build_experiment(
         },
         "control_curves": control_curves,
         "controller_module": controller,
+        "vgg_preprocessing": str(vgg_preprocessing),
     }
 
 
@@ -1078,6 +1119,8 @@ def _record(
         "P_min": float(np.min(P_active)),
         "P_max": float(np.max(P_active)),
         "P_mean": float(np.mean(P_active)),
+        "P_std": float(np.std(P_active)),
+        "P_peak_to_peak": float(np.ptp(P_active)),
         "P_front_mean": P_front_mean,
         "P_back_mean": P_back_mean,
         "P_front_minus_back": P_front_mean - P_back_mean,
@@ -1465,6 +1508,8 @@ def run(
     remat_chunks_per_block,
     startup_only=False,
     controller_module=None,
+    vgg_preprocessing="current",
+    vgg_normalizers=None,
     target_process_description=None,
     normalizer_source_description=None,
 ):
@@ -1523,6 +1568,7 @@ def run(
             else str(Path(reference_archive).resolve())
         ),
         "fixed_bbox_z0_z1_x0_x1": list(FIXED_OBSERVATION_BBOX),
+        "vgg_preprocessing": str(vgg_preprocessing),
         "style_content_weights": [0.5, 1.5],
         "Adam": {
             "learning_rate": float(learning_rate),
@@ -1581,6 +1627,8 @@ def run(
         remat_chunks_per_block=remat_chunks_per_block,
         compile_gradient=not startup_only,
         controller_module=controller,
+        vgg_preprocessing=vgg_preprocessing,
+        vgg_normalizers=vgg_normalizers,
     )
     configuration["initial_target_sources"] = experiment["source_metadata"]
     configuration["normalizers"] = {
