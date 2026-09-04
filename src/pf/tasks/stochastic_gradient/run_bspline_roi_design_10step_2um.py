@@ -1,4 +1,4 @@
-"""Run one formal 10-update 12-DoF B-spline ROI design at 2 um."""
+"""Run one formal fixed-update 12-DoF B-spline ROI design at 2 um."""
 
 from __future__ import annotations
 
@@ -398,6 +398,61 @@ def _print_state_and_update(state, update_row=None):
         f"front-back={state['P_front_minus_back']:.8f} W",
         flush=True,
     )
+
+
+def _invalid_state_reasons(state, gradient=None):
+    reasons = []
+    if not np.isfinite(state["total_loss"]):
+        reasons.append("nonfinite_loss")
+    if not state["finite"]:
+        reasons.append("forward_finite_false")
+    for field in (
+        "overflow_count",
+        "invalid_time_count",
+        "ordering_error_count",
+    ):
+        if state[field] != 0:
+            reasons.append(f"{field}={state[field]}")
+    if not all(
+        np.isfinite(state[field])
+        for field in ("P_min", "P_mean", "P_max")
+    ):
+        reasons.append("nonfinite_power")
+    if gradient is not None:
+        nonfinite = np.flatnonzero(~np.isfinite(np.asarray(gradient)))
+        if nonfinite.size:
+            indices = ",".join(str(int(index + 1)) for index in nonfinite)
+            reasons.append(f"nonfinite_gradient_coefficients={indices}")
+    if not state["software_valid"] and not reasons:
+        reasons.append("software_valid_false")
+    return reasons
+
+
+def _record_fail_closed(path, update, state, reasons):
+    payload = {
+        "fail_closed": True,
+        "attempted_update": int(update),
+        "reasons": tuple(reasons),
+        "state_health": {
+            field: state[field]
+            for field in (
+                "total_loss",
+                "finite",
+                "overflow_count",
+                "invalid_time_count",
+                "ordering_error_count",
+                "software_valid",
+                "P_min",
+                "P_mean",
+                "P_max",
+                "P_front_mean",
+                "P_back_mean",
+                "P_front_minus_back",
+            )
+        },
+    }
+    _atomic_json(path, payload)
+    print(json.dumps({"event": "fail_closed", **_jsonable(payload)}), flush=True)
 
 
 def _save_checkpoint(path, coefficients, optimizer_state, update, loss):
@@ -992,6 +1047,7 @@ def _run_optimization(paths, arguments, experiment, configuration):
     states_path = paths["reports"] / "states.csv"
     updates_path = paths["reports"] / "updates.csv"
     summary_path = paths["reports"] / "summary.json"
+    failure_path = paths["reports"] / "failure.json"
     latest_path = paths["checkpoints"] / "latest.npz"
     best_path = paths["checkpoints"] / "best.npz"
     run_started = time.perf_counter()
@@ -1022,8 +1078,13 @@ def _run_optimization(paths, arguments, experiment, configuration):
             gate = _u0_check(value, auxiliary, experiment, arguments.roi_mode)
             if not gate["passed"]:
                 raise RuntimeError(f"{arguments.roi_mode} full-run u0 gate failed")
-        if not state_row["software_valid"] or not np.all(np.isfinite(gradient_host)):
-            raise RuntimeError(f"invalid optimization state u{update}")
+        invalid_reasons = _invalid_state_reasons(state_row, gradient_host)
+        if invalid_reasons:
+            _record_fail_closed(failure_path, update, state_row, invalid_reasons)
+            raise RuntimeError(
+                f"invalid optimization state u{update}: "
+                + "; ".join(invalid_reasons)
+            )
         if value < best_loss:
             best_loss = value
             best_update = update
@@ -1082,8 +1143,15 @@ def _run_optimization(paths, arguments, experiment, configuration):
         final_auxiliary,
         final_runtime,
     )
-    if not final_row["software_valid"]:
-        raise RuntimeError("invalid terminal state u10")
+    invalid_reasons = _invalid_state_reasons(final_row)
+    if invalid_reasons:
+        _record_fail_closed(
+            failure_path, N_UPDATES, final_row, invalid_reasons
+        )
+        raise RuntimeError(
+            f"invalid terminal state u{N_UPDATES}: "
+            + "; ".join(invalid_reasons)
+        )
     if final_value < best_loss:
         best_loss = final_value
         best_update = N_UPDATES
@@ -1101,8 +1169,11 @@ def _run_optimization(paths, arguments, experiment, configuration):
         latest_path, coefficients, optimizer_state, N_UPDATES, final_value
     )
     _print_state_and_update(final_row)
-    if len(state_rows) != 11 or len(update_rows) != 10:
-        raise RuntimeError("formal run must contain 11 states and 10 transitions")
+    if len(state_rows) != N_UPDATES + 1 or len(update_rows) != N_UPDATES:
+        raise RuntimeError(
+            f"formal run must contain {N_UPDATES + 1} states and "
+            f"{N_UPDATES} transitions"
+        )
     if best_coefficients is None or best_update is None:
         raise RuntimeError("no valid best state")
 
@@ -1123,7 +1194,7 @@ def _run_optimization(paths, arguments, experiment, configuration):
     panels = (
         ("Initial u0", "initial", hard_states[0]),
         (f"Best u{best_update}", "best", hard_states[1]),
-        ("Final u10", "final", hard_states[2]),
+        (f"Final u{N_UPDATES}", "final", hard_states[2]),
         ("Target", "target", target_state),
     )
     save_morphology_archive(
@@ -1145,7 +1216,7 @@ def _run_optimization(paths, arguments, experiment, configuration):
         "configuration": configuration,
         "u0": state_rows[0],
         "best": state_rows[best_update],
-        "u10": state_rows[-1],
+        f"u{N_UPDATES}": state_rows[-1],
         "best_update": int(best_update),
         "best_loss": float(best_loss),
         "history_state_count": len(state_rows),

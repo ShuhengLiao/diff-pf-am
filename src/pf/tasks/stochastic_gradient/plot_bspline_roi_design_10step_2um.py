@@ -106,10 +106,15 @@ def load_run(output_dir):
         raise RuntimeError("plotting requires a complete software-valid run")
     states = _read_csv(output / "reports" / "states.csv")
     transitions = _read_csv(output / "reports" / "updates.csv")
-    if [int(row["update"]) for row in states] != list(range(11)):
-        raise RuntimeError("states.csv must contain ordered u0 through u10")
-    if [int(row["from_update"]) for row in transitions] != list(range(10)):
-        raise RuntimeError("updates.csv must contain ten ordered transitions")
+    n_updates = design.N_UPDATES
+    if [int(row["update"]) for row in states] != list(range(n_updates + 1)):
+        raise RuntimeError(
+            f"states.csv must contain ordered u0 through u{n_updates}"
+        )
+    if [int(row["from_update"]) for row in transitions] != list(range(n_updates)):
+        raise RuntimeError(
+            f"updates.csv must contain {n_updates} ordered transitions"
+        )
     coefficients = np.asarray(
         [
             [float(row[f"c_{index:02d}_W"]) for index in range(1, 13)]
@@ -131,9 +136,12 @@ def load_run(output_dir):
         ],
         dtype=np.float64,
     )
-    if coefficients.shape != (11, 12) or power.shape != (11, 134):
+    if coefficients.shape != (n_updates + 1, 12) or power.shape != (
+        n_updates + 1,
+        134,
+    ):
         raise RuntimeError("retained controller history has the wrong shape")
-    if gradients.shape != (10, 12):
+    if gradients.shape != (n_updates, 12):
         raise RuntimeError("retained gradient history has the wrong shape")
     if not all(np.all(np.isfinite(values)) for values in (coefficients, power, gradients)):
         raise RuntimeError("plotting input contains non-finite values")
@@ -150,7 +158,8 @@ def load_run(output_dir):
 
 def render_loss(run, path):
     _configure_style()
-    updates = np.arange(11)
+    n_updates = design.N_UPDATES
+    updates = np.arange(n_updates + 1)
     losses = np.asarray([float(row["total_loss"]) for row in run["states"]])
     best_update = int(run["summary"]["best_update"])
     figure, axis = plt.subplots(figsize=(82.0 / 25.4, 58.0 / 25.4))
@@ -165,8 +174,9 @@ def render_loss(run, path):
         zorder=3,
         label=f"Best u{best_update}",
     )
-    axis.set_xlim(0, 10)
-    axis.set_xticks(np.arange(0, 11, 2))
+    tick_step = max(1, n_updates // 5)
+    axis.set_xlim(0, n_updates)
+    axis.set_xticks(np.arange(0, n_updates + 1, tick_step))
     axis.set_xlabel("Update")
     axis.set_ylabel(r"$L_{\mathrm{VGG}}$")
     axis.legend(loc="best", frameon=False)
@@ -193,7 +203,13 @@ def render_power(run, path):
     )
     axis.plot(tau, power[0], color=INITIAL_COLOR, linestyle="--", label="u0")
     axis.plot(tau, power[best_update], color=BEST_COLOR, linewidth=1.65, label=f"Best u{best_update}")
-    axis.plot(tau, power[10], color=FINAL_COLOR, linewidth=1.45, label="u10")
+    axis.plot(
+        tau,
+        power[design.N_UPDATES],
+        color=FINAL_COLOR,
+        linewidth=1.45,
+        label=f"u{design.N_UPDATES}",
+    )
     axis.set_xlim(0.0, 1.0)
     axis.set_ylim(0.0, 700.0)
     axis.set_xlabel(r"Normalized time $\tau$")
@@ -207,7 +223,8 @@ def render_power(run, path):
 
 def render_coefficients(run, path):
     _configure_style()
-    updates = np.arange(11)
+    n_updates = design.N_UPDATES
+    updates = np.arange(n_updates + 1)
     coefficients = run["coefficients"]
     colors = plt.get_cmap("tab20")(np.arange(12))
     linestyles = ("-", "--", "-.")
@@ -227,9 +244,10 @@ def render_coefficients(run, path):
     if upper - lower < 0.5:
         lower = max(0.0, float(np.min(coefficients)) - 0.3)
         upper = min(700.0, float(np.max(coefficients)) + 0.3)
-    axis.set_xlim(0, 10)
+    tick_step = max(1, n_updates // 5)
+    axis.set_xlim(0, n_updates)
     axis.set_ylim(lower, upper)
-    axis.set_xticks(np.arange(0, 11, 2))
+    axis.set_xticks(np.arange(0, n_updates + 1, tick_step))
     axis.set_xlabel("Update")
     axis.set_ylabel(r"Coefficient $c_i$ (W)")
     axis.legend(loc="upper center", bbox_to_anchor=(0.5, 1.19), ncol=6, frameon=False)
@@ -255,7 +273,15 @@ def render_signed_gradients(run, path):
         norm=TwoSlopeNorm(vmin=-maximum, vcenter=0.0, vmax=maximum),
     )
     axis.set_xticks(np.arange(12), [rf"$c_{{{index}}}$" for index in range(1, 13)])
-    axis.set_yticks(np.arange(10), [f"u{index}→u{index + 1}" for index in range(10)])
+    n_updates = design.N_UPDATES
+    tick_step = max(1, n_updates // 10)
+    tick_indices = np.arange(0, n_updates, tick_step)
+    if tick_indices[-1] != n_updates - 1:
+        tick_indices = np.append(tick_indices, n_updates - 1)
+    axis.set_yticks(
+        tick_indices,
+        [f"u{index}→u{index + 1}" for index in tick_indices],
+    )
     axis.set_xlabel("Coefficient")
     axis.set_ylabel("Update")
     _style_axis(axis)
