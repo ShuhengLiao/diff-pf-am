@@ -560,7 +560,13 @@ def load_morphology_archive(path):
     return values
 
 
-def _build_experiment(arguments, compile_gradient):
+def _build_experiment(
+    arguments,
+    compile_gradient,
+    *,
+    initial_controller=None,
+    power_scale=1.0,
+):
     import jax
     import jax.numpy as jnp
 
@@ -633,14 +639,25 @@ def _build_experiment(arguments, compile_gradient):
     if not np.allclose(np.sum(basis_host, axis=1), 1.0, rtol=0.0, atol=1e-12):
         raise RuntimeError("B-spline partition of unity changed")
     basis_device = jax.lax.stop_gradient(jnp.asarray(basis_host, dtype=jnp.float32))
-    initial_coefficients = jnp.full(
-        (NUM_COEFFICIENTS,), INITIAL_COEFFICIENT_W, dtype=jnp.float32
-    )
-    initial_power = basis_device @ initial_coefficients
-    if not np.allclose(
-        np.asarray(initial_power), INITIAL_COEFFICIENT_W, rtol=1e-6, atol=1e-5
+    power_scale = float(power_scale)
+    if not np.isfinite(power_scale) or power_scale <= 0.0:
+        raise ValueError("power_scale must be finite and positive")
+    if initial_controller is None:
+        initial_controller = np.full(
+            NUM_COEFFICIENTS, INITIAL_COEFFICIENT_W, dtype=np.float32
+        )
+    initial_controller_host = np.asarray(initial_controller, dtype=np.float32)
+    if initial_controller_host.shape != (NUM_COEFFICIENTS,) or not np.all(
+        np.isfinite(initial_controller_host)
     ):
-        raise RuntimeError("constant coefficients do not reconstruct constant power")
+        raise ValueError("initial_controller must contain 12 finite values")
+    initial_coefficients = jnp.asarray(initial_controller_host, dtype=jnp.float32)
+    initial_power = power_scale * (basis_device @ initial_coefficients)
+    expected_initial_power = power_scale * (basis_host @ initial_controller_host)
+    if not np.allclose(
+        np.asarray(initial_power), expected_initial_power, rtol=1e-6, atol=1e-5
+    ):
+        raise RuntimeError("controller-to-power mapping changed")
 
     fixed_roi, bbox, _ = fixed_rectangle_observation(
         shape,
@@ -690,7 +707,7 @@ def _build_experiment(arguments, compile_gradient):
     )
 
     def objective(coefficients):
-        power = basis_device @ coefficients
+        power = power_scale * (basis_device @ coefficients)
         result = time_forward(power, parameters)
         rectangular = roi_soft_boundary(
             _eta_xz(result["eta"], shape),
@@ -750,6 +767,7 @@ def _build_experiment(arguments, compile_gradient):
         "basis_host": basis_host,
         "greville_host": greville_host,
         "basis_device": basis_device,
+        "power_scale": power_scale,
         "initial_coefficients": initial_coefficients,
         "forward_compiled": forward_compiled,
         "gradient_compiled": gradient_compiled,
@@ -914,8 +932,11 @@ def _hard_forward_states(experiment, coefficient_states):
     )
     basis = experiment["basis_device"]
     parameters = experiment["parameters"]
+    power_scale = float(experiment.get("power_scale", 1.0))
     compiled = jax.jit(
-        lambda coefficients: hard_forward(basis @ coefficients, parameters)
+        lambda coefficients: hard_forward(
+            power_scale * (basis @ coefficients), parameters
+        )
     ).lower(jnp.asarray(coefficient_states[0], dtype=jnp.float32)).compile()
     states = []
     runtimes = []
