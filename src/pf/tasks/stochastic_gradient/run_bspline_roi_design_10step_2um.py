@@ -566,6 +566,8 @@ def _build_experiment(
     *,
     initial_controller=None,
     power_scale=1.0,
+    visual_loss=None,
+    retain_eta=False,
 ):
     import jax
     import jax.numpy as jnp
@@ -670,12 +672,13 @@ def _build_experiment(
     target_boundary_objective = apply_roi_mode(
         target_boundary_rectangular, edge_support, arguments.roi_mode
     ).astype(np.float32)
-    configure_vgg_target(
-        target_boundary_objective,
-        device="cpu",
-        vertical_flip=True,
-        preprocessing="native",
-    )
+    if visual_loss is None:
+        configure_vgg_target(
+            target_boundary_objective,
+            device="cpu",
+            vertical_flip=True,
+            preprocessing="native",
+        )
     fixed_roi_device = jax.lax.stop_gradient(jnp.asarray(fixed_roi, dtype=jnp.float32))
     edge_support_device = jax.lax.stop_gradient(
         jnp.asarray(edge_support, dtype=jnp.float32)
@@ -720,12 +723,15 @@ def _build_experiment(
             if arguments.roi_mode == "rectangular"
             else rectangular * edge_support_device
         )
-        total, (style, content) = vgg_bridge.weighted_vgg_loss_with_aux(
-            rendered[None, ...], weights_device
-        )
-        return total, {
-            "style_raw": style,
-            "content_raw": content,
+        if visual_loss is None:
+            total, (style, content) = vgg_bridge.weighted_vgg_loss_with_aux(
+                rendered[None, ...], weights_device
+            )
+            loss_auxiliary = {"style_raw": style, "content_raw": content}
+        else:
+            total, loss_auxiliary = visual_loss(rendered[None, ...])
+        auxiliary = {
+            **loss_auxiliary,
             "rectangular_boundary": rectangular,
             "objective_boundary_mse": jnp.mean(
                 (rendered - target_boundary_device) ** 2
@@ -738,6 +744,9 @@ def _build_experiment(
             "invalid_time_count": result["invalid_time_count"],
             "ordering_error_count": result["ordering_error_count"],
         }
+        if retain_eta:
+            auxiliary.update(eta=result["eta"], power_W=power)
+        return total, auxiliary
 
     forward_compile_started = time.perf_counter()
     forward_compiled = jax.jit(objective).lower(initial_coefficients).compile()

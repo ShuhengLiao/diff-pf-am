@@ -504,13 +504,15 @@ def _configuration(arguments, experiment):
     }
 
 
-def _build_experiment(arguments, compile_gradient):
+def _build_experiment(arguments, compile_gradient, *, visual_loss=None, retain_eta=False):
     initial_q = np.full(NUM_COEFFICIENTS, INITIAL_Q, dtype=np.float32)
     experiment = base._build_experiment(
         arguments,
         compile_gradient,
         initial_controller=initial_q,
         power_scale=POWER_SCALE_W,
+        visual_loss=visual_loss,
+        retain_eta=retain_eta,
     )
     power = power_from_q(initial_q, experiment["basis_host"])
     if not np.allclose(power, INITIAL_POWER_W, rtol=1.0e-6, atol=1.0e-4):
@@ -573,7 +575,8 @@ def _run_startup(paths, arguments, experiment, configuration):
     return report
 
 
-def save_morphology_archive(path, experiment, panels, q_states, *, final_update=N_UPDATES):
+def save_morphology_archive(path, experiment, panels, q_states, *, final_update=N_UPDATES,
+                            candidate_powers=None, temperature_sources=None):
     labels = tuple(panel[0] for panel in panels)
     roles = tuple(panel[1] for panel in panels)
     if roles != ("initial", "best", "final", "target"):
@@ -581,12 +584,19 @@ def save_morphology_archive(path, experiment, panels, q_states, *, final_update=
     q_values = np.asarray(q_states, dtype=np.float32)
     if q_values.shape != (3, NUM_COEFFICIENTS):
         raise ValueError("morphology archive requires three candidate q states")
-    candidate_powers = [
-        power_from_q(q, experiment["basis_host"]) for q in q_values
-    ]
+    if candidate_powers is None:
+        candidate_powers = np.asarray([power_from_q(q, experiment["basis_host"]) for q in q_values], dtype=np.float32)
+    candidate_powers = np.asarray(candidate_powers)
+    if candidate_powers.shape != (3, NUM_TIME_BINS) or candidate_powers.dtype != np.float32:
+        raise ValueError("candidate powers must retain three FP32 134-bin schedules")
+    provenance = {} if temperature_sources is None else {
+        "temperature_sources": np.asarray(temperature_sources),
+        "eta_source": np.asarray("actual optimization forward auxiliary output"),
+    }
     target_power = np.asarray(experiment["target"]["P_active"], dtype=np.float32)
     base._atomic_savez(
         path,
+        **provenance,
         schema_version=np.asarray(MORPHOLOGY_SCHEMA_VERSION, dtype=np.int32),
         labels=np.asarray(labels),
         state_roles=np.asarray(roles),
