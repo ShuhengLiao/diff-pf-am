@@ -203,6 +203,12 @@ def final(args, cfg, target, target_boundary):
         archive = root / "numpy/morphology_forward_states.npz"
         summary[kind].update(software=software, morphology_archive_available=archive.exists(),
                              status=old.run_status(software, len(states), archive.exists(), (root / "reports/failure.json").exists()))
+        recovery_path = root / "reports/archive_recovery.json"
+        if recovery_path.exists():
+            recovery = json.loads(recovery_path.read_text())
+            summary[kind]["archive_recovery"] = recovery
+            if archive.exists() and recovery.get("complete"):
+                summary[kind]["status"] = "complete_after_archive_recovery"
         series[kind] = {"loss": losses, "power": powers}
     reports = args.output_dir / "reports"
     reports.mkdir(exist_ok=True)
