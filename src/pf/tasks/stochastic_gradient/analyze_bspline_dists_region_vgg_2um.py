@@ -239,6 +239,48 @@ def plot_morphology(output):
         save_figure(fig, axes, output / "figures" / f"{kind}_initial_best_target.png")
 
 
+def export_morphology_metadata(archive, output):
+    """Transfer Tmax and metadata once; large eta arrays travel by unique state."""
+    from src.pf.tasks.stochastic_gradient import diagnose_bspline_loss_geometry_first_step_2um as geometry
+    output = Path(output)
+    if output.exists():
+        raise FileExistsError(output)
+    with np.load(archive, allow_pickle=False) as source:
+        metadata = {k: source[k] for k in source.files if k != "eta"}
+    geometry.save_arrays(output, metadata)
+
+
+def assemble_morphology_archive(metadata_path, candidate_paths, target_path, output):
+    """Reassemble exact retained arrays locally, without a model or PF forward."""
+    from src.pf.tasks.stochastic_gradient import diagnose_bspline_loss_geometry_first_step_2um as geometry
+    output = Path(output)
+    if output.exists():
+        raise FileExistsError(output)
+    if len(candidate_paths) != 3:
+        raise ValueError("three Initial/Best/Final eta paths are required")
+    metadata = old.arrays(metadata_path)
+    if tuple(metadata["state_roles"]) != ("initial", "best", "final", "target"):
+        raise ValueError("unexpected morphology roles")
+    etas = []
+    for index, path in enumerate(candidate_paths):
+        retained = old.arrays(path)
+        for source_key, reference in (("q", metadata["candidate_q"][index]),
+                                      ("power_W", metadata["power_schedules_W"][index]),
+                                      ("update", metadata["candidate_updates"][index])):
+            value = retained[source_key]
+            if value.dtype != reference.dtype or not np.array_equal(value, reference):
+                raise ValueError(f"retained eta {source_key} association differs for role {index}")
+        etas.append(retained["eta"])
+    with np.load(target_path, allow_pickle=False) as target:
+        etas.append(target["eta"])
+    expected_shape = (int(np.prod(metadata["shape_zyx"])), len(metadata["colors"]))
+    if any(a.shape != expected_shape or a.dtype != np.float32 for a in etas):
+        raise ValueError("retained eta shape/dtype differs")
+    metadata["eta"] = np.stack(etas)
+    # One read-back compares every field, including all full eta values and dtypes.
+    geometry.save_arrays(output, metadata)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ab-root", type=Path, required=True)

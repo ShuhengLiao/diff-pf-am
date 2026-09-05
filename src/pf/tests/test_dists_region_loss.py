@@ -97,6 +97,28 @@ def test_actual_eta_and_power_archive_roundtrip(tmp_path):
     assert full["eta"].dtype == full["maximum_temperature"].dtype == full["power_schedules_W"].dtype == np.float32
     assert list(full["temperature_sources"]) == ["pure thermal"] * 3 + ["target"]
 
+    from src.pf.tasks.stochastic_gradient.analyze_bspline_dists_region_vgg_2um import (
+        export_morphology_metadata, assemble_morphology_archive,
+    )
+    metadata_path = tmp_path / "metadata.npz"
+    export_morphology_metadata(full_path, metadata_path)
+    candidate_paths = []
+    for update in (0, 3, 10):
+        candidate_path = tmp_path / f"actual_u{update}.npz"
+        runner.save_actual_eta(candidate_path, eta, {**small, "update": np.asarray(update, np.int32)})
+        candidate_paths.append(candidate_path)
+    target_path = tmp_path / "target.npz"
+    np.savez_compressed(target_path, eta=eta)
+    assembled_path = tmp_path / "assembled.npz"
+    assemble_morphology_archive(metadata_path, candidate_paths, target_path, assembled_path)
+    assembled = geometry.read_arrays(assembled_path)
+    assert set(assembled) == set(full)
+    for key in full:
+        np.testing.assert_array_equal(assembled[key], full[key])
+        assert assembled[key].dtype == full[key].dtype
+    with pytest.raises(ValueError, match="update association"):
+        assemble_morphology_archive(metadata_path, candidate_paths[::-1], target_path, tmp_path / "bad.npz")
+
 
 def test_dists_state_logging_requires_no_style_content_components():
     visual = SimpleNamespace(kind="dists", names=("dists_loss",))
