@@ -106,7 +106,7 @@ def save_actual_eta(path, eta, small_state):
 
 
 
-def run(args):
+def run(args, *, num_updates=10, learning_rate=0.01, physical_gpu=None, resume_run=None):
     import jax
     import jax.numpy as jnp
     import optax
@@ -115,7 +115,7 @@ def run(args):
 
     if jax.config.jax_enable_x64 or jax.devices()[0].platform != "gpu":
         raise RuntimeError("STOP: frozen global-FP32 GPU execution required")
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != PHYSICAL_GPU[args.variant]:
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != (physical_gpu or PHYSICAL_GPU[args.variant]):
         raise RuntimeError("STOP: variant is not bound to its specified physical GPU")
     root, output = Path(args.ab_root).resolve(), Path(args.output_dir).resolve()
     paths = {name: output / name for name in ("reports", "numpy", "checkpoints")}
@@ -163,7 +163,7 @@ def run(args):
               "variant": args.variant, "visual_loss": visual.metadata,
               "loss": {**rebuilt["loss"], "formula": "DISTS" if args.variant == "dists" else
                        "0.5*S_region/S_region_0 + 1.5*C_region/C_region_0"},
-              "optimizer": {**rebuilt["optimizer"], "updates": NUM_UPDATES}}
+              "optimizer": {**rebuilt["optimizer"], "updates": num_updates, "learning_rate_q": learning_rate}}
     base._atomic_json(paths["reports"] / "run_config.json", config)
     summary["configuration"] = config
     shape, index = experiment["shape"], int(experiment["problem"]["xz_index"])
@@ -178,23 +178,33 @@ def run(args):
     temperature = roi.make_differentiable_temperature(points, 134, kernel="separable",
                         shape_zyx=(shape[0], 1, shape[2]), fixed_velocity_mm_per_s=700.0)
     thermal = jax.jit(lambda power: geometry.streaming_maximum(temperature, power, cfg["physics"]["n_steps"])[0].reshape((50, 260)))
-    optimizer = optax.adam(0.01, b1=0.9, b2=0.999, eps=1e-8)
+    optimizer = optax.adam(learning_rate, b1=0.9, b2=0.999, eps=1e-8)
     q = jnp.asarray(experiment["initial_coefficients"], dtype=jnp.float32)
     optimizer_state = optimizer.init(q)
     state_rows, update_rows, q_history = [], [], []
     best_loss, best_update = np.inf, None
+    start_update, resume_reference = 0, None
+    if resume_run is not None:
+        from src.pf.tasks.stochastic_gradient.run_bspline_dists_50step_2um import seed_continuation
+        resumed = seed_continuation(Path(resume_run), paths, optimizer)
+        q, optimizer_state, state_rows, update_rows, q_history, best_loss, best_update, resume_reference = resumed
+        start_update = 10
+        config["resume_run"] = str(Path(resume_run).resolve())
+        config["resume_update"] = start_update
+        base._atomic_json(paths["reports"] / "run_config.json", config)
+        summary["resume_run"] = config["resume_run"]
     summary["status"] = "optimizing"
     persist()
 
-    for update in range(NUM_UPDATES + 1):
+    for update in range(start_update, num_updates + 1):
         gradient = None
-        kind = "value_gradient" if update < NUM_UPDATES else "terminal_forward"
+        kind = "value_gradient" if update < num_updates else "terminal_forward"
         summary["active_update"] = update
         summary["counts"][f"{kind}_attempts"] += 1
         persist()
-        executable = experiment["gradient_compiled"] if update < NUM_UPDATES else experiment["forward_compiled"]
+        executable = experiment["gradient_compiled"] if update < num_updates else experiment["forward_compiled"]
         result, runtime = base._run_compiled(executable, q)
-        if update < NUM_UPDATES:
+        if update < num_updates:
             (value_device, aux_device), gradient = result
         else:
             value_device, aux_device = result
@@ -233,7 +243,7 @@ def run(args):
         # Persist actual endpoints before any later archival/temperature failure.
         if update == 0:
             save_actual_eta(paths["numpy"] / "initial_eta.npz", auxiliary["eta"], state)
-        if update == NUM_UPDATES:
+        if update == num_updates:
             save_actual_eta(paths["numpy"] / "final_eta.npz", auxiliary["eta"], state)
         if value < best_loss:
             save_actual_eta(paths["numpy"] / "best_eta.npz", auxiliary["eta"], state)
@@ -245,6 +255,13 @@ def run(args):
             persist()
             if not gate["passed"]:
                 raise RuntimeError(f"STOP: u0 startup parity failed: {gate}")
+        if resume_reference is not None and update == start_update:
+            from src.pf.tasks.stochastic_gradient.run_bspline_dists_50step_2um import continuation_gate
+            gate = continuation_gate(state, resume_reference)
+            summary["resume_gate"] = gate
+            persist()
+            if not gate["passed"]:
+                raise RuntimeError(f"STOP: resumed u10 parity failed: {gate}")
         if value < best_loss:
             best_loss, best_update = value, update
             normalized._save_checkpoint(paths["checkpoints"] / "best.npz", q, optimizer_state, update, value)
@@ -253,7 +270,7 @@ def run(args):
         state_rows.append(row)
         q_history.append(q_host.copy())
         update_row = None
-        if update < NUM_UPDATES:
+        if update < num_updates:
             raw_updates, optimizer_state = optimizer.update(gradient, optimizer_state, q)
             raw_next = optax.apply_updates(q, raw_updates)
             projection = normalized.projection_diagnostics(q_host, np.asarray(jax.device_get(raw_next)))
@@ -276,7 +293,7 @@ def run(args):
             update_rows.append(update_row)
             q = next_q
         normalized._save_checkpoint(paths["checkpoints"] / "latest.npz", q, optimizer_state,
-                                    min(update + 1, NUM_UPDATES), value if update == NUM_UPDATES else None)
+                                    min(update + 1, num_updates), value if update == num_updates else None)
         base._atomic_csv(paths["reports"] / "states.csv", state_rows, tuple(state_rows[0]))
         if update_rows:
             base._atomic_csv(paths["reports"] / "updates.csv", update_rows, tuple(update_rows[0]))
@@ -290,8 +307,8 @@ def run(args):
                           "completed_updates": len(update_rows), "runtime_seconds": runtime}), flush=True)
         del result, auxiliary, aux_device
 
-    if len(state_rows) != 11 or len(update_rows) != 10:
-        raise RuntimeError("STOP: expected 11 states and 10 updates")
+    if len(state_rows) != num_updates + 1 or len(update_rows) != num_updates:
+        raise RuntimeError(f"STOP: expected {num_updates + 1} states and {num_updates} updates")
     summary["status"] = "archiving"
     persist()
     # Reuse only the matched Initial temperature from the old archive, never its eta.
@@ -307,8 +324,8 @@ def run(args):
     full_thermal = jax.jit(lambda power: streaming_temperature_maximum(
         experiment["problem"]["temperature_for_process"], power, cfg["physics"]["n_steps"]))
     states_by_update, thermal_sources = {}, {}
-    actual_paths = {0: "initial_eta.npz", best_update: "best_eta.npz", NUM_UPDATES: "final_eta.npz"}
-    for update in dict.fromkeys((0, best_update, NUM_UPDATES)):
+    actual_paths = {0: "initial_eta.npz", best_update: "best_eta.npz", num_updates: "final_eta.npz"}
+    for update in dict.fromkeys((0, best_update, num_updates)):
         retained = geometry.read_arrays(paths["numpy"] / actual_paths[update])
         saved = geometry.read_arrays(paths["numpy"] / f"u{update:02d}.npz")
         eta = retained["eta"]
@@ -343,11 +360,11 @@ def run(args):
     target = {"eta": experiment["target"]["eta"], "maximum_temperature": experiment["target"]["maximum_temperature"]}
     experiment["best_update"] = best_update
     panels = (("Initial u0", "initial", states_by_update[0]), (f"Best u{best_update}", "best", states_by_update[best_update]),
-              ("Final u10", "final", states_by_update[10]), ("Target", "target", target))
-    candidate_updates = (0, best_update, NUM_UPDATES)
+              (f"Final u{num_updates}", "final", states_by_update[num_updates]), ("Target", "target", target))
+    candidate_updates = (0, best_update, num_updates)
     powers = [geometry.read_arrays(paths["numpy"] / f"u{i:02d}.npz")["power_W"] for i in candidate_updates]
     normalized.save_morphology_archive(paths["numpy"] / "morphology_forward_states.npz", experiment, panels,
-                                      [q_history[i] for i in candidate_updates], final_update=10,
+                                      [q_history[i] for i in candidate_updates], final_update=num_updates,
                                       candidate_powers=np.stack(powers),
                                       temperature_sources=[thermal_sources[i] for i in candidate_updates] + ["frozen target archive"])
     summary.update(complete=True, software_valid=True, status="complete", morphology_forward_states=str(paths["numpy"] / "morphology_forward_states.npz"))
