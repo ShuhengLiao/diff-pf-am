@@ -217,7 +217,25 @@ def final(args, cfg, target, target_boundary):
     if series:
         old.plot_results(args.output_dir, series, target["P_active"])
         plot_morphology(args.output_dir)
+        plot_common_metrics(args.output_dir, rows)
     print(json.dumps(summary, allow_nan=False))
+
+
+def plot_common_metrics(output, rows):
+    figure_style()
+    import matplotlib.pyplot as plt
+    fields = (("original_vgg_total", "Original VGG loss"), ("boundary_mse", "Boundary MSE"),
+              ("geometry_dice_loss", "Dice loss"), ("target_melt_iou", "Melt IoU"),
+              ("target_fit_rms_W", "Target-fit RMS (W)"), ("P_front_minus_back_W", "Front–back power (W)"))
+    fig, axes = plt.subplots(2, 3, figsize=(10.0, 5.8))
+    for ax, (field, label) in zip(axes.flat, fields):
+        for kind in dict.fromkeys(r["variant"] for r in rows):
+            selected = [r for r in rows if r["variant"] == kind]
+            ax.plot([int(r["update"]) for r in selected], [float(r[field]) for r in selected],
+                    marker="o", markersize=3, label=kind)
+        ax.set(xlabel="Update", ylabel=label)
+    axes.flat[0].legend(frameon=False)
+    save_figure(fig, list(axes.flat), output / "figures/common_metrics.png")
 
 
 def plot_morphology(output):
