@@ -49,8 +49,18 @@ def continuation_gate(state, reference):
 def seed_continuation(source, paths, optimizer):
     summary = json.loads((source / "reports/summary.json").read_text())
     config = summary["configuration"]
-    if not summary["complete"] or summary["status"] != "complete" or summary["completed_updates"] != 10:
-        raise RuntimeError("STOP: source 10-step run did not complete normally")
+    recovered = False
+    recovery_path = source / "reports/archive_recovery.json"
+    if recovery_path.exists():
+        recovery = json.loads(recovery_path.read_text())
+        recovered = (recovery["complete"] and recovery["pf_forward_calls"] == 0
+                     and Path(recovery["archive"]).is_file()
+                     and set(recovery["checks"]) == {str(i) for i in (0, summary["best_update"], 10)}
+                     and all(v["boundary_max_abs"] <= 1e-6 and v["thermal"]["passed"]
+                             for v in recovery["checks"].values())
+                     and summary.get("error") == "RuntimeError: STOP: read-back actual eta does not reproduce its boundary")
+    if summary["completed_updates"] != 10 or not ((summary["complete"] and summary["status"] == "complete") or recovered):
+        raise RuntimeError("STOP: source optimization/archive checks have not completed")
     if config["variant"] != "dists" or config["optimizer"]["learning_rate_q"] != 0.01:
         raise RuntimeError("STOP: expected lr=0.01 DISTS source")
     q, optimizer_state = restore_adam(source / "checkpoints/latest.npz", optimizer)

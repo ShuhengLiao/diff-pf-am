@@ -24,13 +24,15 @@ PHYSICAL_GPU = {"dists": "0", "region_vgg": "1"}
 
 
 def boundary_from_xz(eta_xz, bbox, beta):
+    import jax
     import jax.numpy as jnp
     from src.pf.ss316l_design.roi_vgg_design import roi_soft_boundary
 
     roi = np.zeros(eta_xz.shape[:2], np.float32)
     z0, z1, x0, x1 = bbox
     roi[z0:z1, x0:x1] = 1
-    return np.asarray(roi_soft_boundary(jnp.asarray(eta_xz), jnp.asarray(roi), bbox, beta=beta))
+    render = jax.jit(lambda eta: roi_soft_boundary(eta, jnp.asarray(roi), bbox, beta=beta))
+    return np.asarray(render(jnp.asarray(eta_xz)))
 
 
 def startup_gate(state, reference, expected_score, bbox, beta):
@@ -343,7 +345,7 @@ def run(args, *, num_updates=10, learning_rate=0.01, physical_gpu=None, resume_r
             summary["counts"]["full_thermal_attempts"] += 1
             persist()
             maximum, seconds = base._run_compiled(full_thermal, saved["power_W"])
-            maximum = np.asarray(jax.device_get(maximum))
+            maximum = np.asarray(jax.device_get(maximum)).reshape(old_temperature.shape)
             summary["counts"]["full_thermal_completed"] += 1
             summary.setdefault("full_thermal_seconds", {})[str(update)] = seconds
             persist()
