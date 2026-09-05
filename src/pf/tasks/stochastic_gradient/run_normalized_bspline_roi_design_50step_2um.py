@@ -573,7 +573,7 @@ def _run_startup(paths, arguments, experiment, configuration):
     return report
 
 
-def save_morphology_archive(path, experiment, panels, q_states):
+def save_morphology_archive(path, experiment, panels, q_states, *, final_update=N_UPDATES):
     labels = tuple(panel[0] for panel in panels)
     roles = tuple(panel[1] for panel in panels)
     if roles != ("initial", "best", "final", "target"):
@@ -604,7 +604,7 @@ def save_morphology_archive(path, experiment, panels, q_states):
         colors=np.asarray(experiment["target"]["colors"]),
         state_seeds=np.asarray((2, 2, 2, 1), dtype=np.int32),
         candidate_updates=np.asarray(
-            (0, experiment["best_update"], N_UPDATES), dtype=np.int32
+            (0, experiment["best_update"], int(final_update)), dtype=np.int32
         ),
         candidate_q=q_values,
         candidate_control_values_W=q_values * POWER_SCALE_W,

@@ -13,6 +13,7 @@ import numpy as onp
 
 from src.pf.calibration.vgg_bridge import VGG19_LAYER_INDEX
 from src.pf.vgg_design import config
+from src.pf.vgg_design.orthogonal_vgg_bridge import _blur_images
 
 
 _SETTINGS = None
@@ -44,6 +45,8 @@ def configure(
     microbatch=config.DEFAULT_MICROBATCH,
     vertical_flip=False,
     preprocessing="current",
+    gaussian_sigma_native_px=0.0,
+    pooling="max",
 ):
     """Set the fixed target and clear all cached Torch features."""
     global _SETTINGS
@@ -55,6 +58,14 @@ def configure(
     preprocessing = str(preprocessing)
     if preprocessing not in ("current", "native"):
         raise ValueError("preprocessing must be 'current' or 'native'")
+    gaussian_sigma_native_px = float(gaussian_sigma_native_px)
+    if not onp.isfinite(gaussian_sigma_native_px) or gaussian_sigma_native_px < 0:
+        raise ValueError("gaussian_sigma_native_px must be finite and nonnegative")
+    if gaussian_sigma_native_px > 0 and preprocessing != "native":
+        raise ValueError("Gaussian smoothing requires native preprocessing")
+    pooling = str(pooling)
+    if pooling not in ("max", "avg"):
+        raise ValueError("pooling must be 'max' or 'avg'")
     if preprocessing == "current":
         input_shape = tuple(int(value) for value in input_shape)
         if len(input_shape) != 2 or min(input_shape) < 32:
@@ -75,6 +86,8 @@ def configure(
         "microbatch": microbatch,
         "vertical_flip": vertical_flip,
         "preprocessing": preprocessing,
+        "gaussian_sigma_native_px": gaussian_sigma_native_px,
+        "pooling": pooling,
     }
 
 
@@ -118,10 +131,35 @@ def _load_torchvision_model():
     else:
         device = requested
     model = vgg19(weights=VGG19_Weights.DEFAULT).features.to(device=device)
+    _configure_pooling(torch, model, settings["pooling"])
     model.eval()
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     return torch, model, device, str(VGG19_Weights.DEFAULT)
+
+
+def _configure_pooling(torch, model, pooling):
+    """Replace only the four pools traversed by the configured VGG layers."""
+    if pooling == "max":
+        return
+    if pooling != "avg":
+        raise ValueError("pooling must be 'max' or 'avg'")
+    for index in (4, 9, 18, 27):
+        layer = model[index]
+        assert isinstance(layer, torch.nn.MaxPool2d), (index, layer)
+        assert layer.kernel_size in (2, (2, 2)), (index, layer)
+        assert layer.stride in (2, (2, 2)), (index, layer)
+        assert layer.padding in (0, (0, 0)), (index, layer)
+        assert layer.dilation in (1, (1, 1)), (index, layer)
+        assert not layer.ceil_mode and not layer.return_indices, (index, layer)
+        model[index] = torch.nn.AvgPool2d(
+            kernel_size=2,
+            stride=2,
+            padding=0,
+            ceil_mode=False,
+            count_include_pad=False,
+            divisor_override=None,
+        )
 
 
 def _prepare_images(
@@ -131,6 +169,7 @@ def _prepare_images(
     device,
     vertical_flip=False,
     preprocessing="current",
+    gaussian_sigma_native_px=0.0,
 ):
     values = boundaries.clamp(0.0, 1.0)[:, None]
     if vertical_flip:
@@ -144,6 +183,9 @@ def _prepare_images(
         )
     elif preprocessing != "native":
         raise ValueError("preprocessing must be 'current' or 'native'")
+    if gaussian_sigma_native_px > 0 and preprocessing != "native":
+        raise ValueError("Gaussian smoothing requires native preprocessing")
+    values = _blur_images(torch, values, gaussian_sigma_native_px)
     values = values.repeat(1, 3, 1, 1)
     mean = torch.tensor(
         [0.485, 0.456, 0.406],
@@ -261,6 +303,7 @@ def _ensure_cache():
                 device,
                 settings["vertical_flip"],
                 settings["preprocessing"],
+                settings["gaussian_sigma_native_px"],
             )
             features = _extract_features(model, images)
             for name in config.STYLE_LAYERS:
@@ -339,6 +382,7 @@ def _torch_components_and_grad(
                 cache["device"],
                 settings["vertical_flip"],
                 settings["preprocessing"],
+                settings["gaussian_sigma_native_px"],
             )
             candidate_features = _extract_features(cache["model"], images)
             target_style_grams = {
@@ -466,6 +510,7 @@ def layer_components_np(boundaries, *, reference_boundaries=None):
                 cache["device"],
                 settings["vertical_flip"],
                 settings["preprocessing"],
+                settings["gaussian_sigma_native_px"],
             )
             candidate_features = _extract_features(
                 cache["model"], candidate_images
@@ -495,6 +540,7 @@ def layer_components_np(boundaries, *, reference_boundaries=None):
                     cache["device"],
                     settings["vertical_flip"],
                     settings["preprocessing"],
+                    settings["gaussian_sigma_native_px"],
                 )
                 reference_features = _extract_features(
                     cache["model"], reference_images
@@ -679,6 +725,8 @@ def metadata():
         "target_shape": list(settings["target"].shape),
         "input_shape": list(settings["input_shape"]),
         "preprocessing": settings["preprocessing"],
+        "gaussian_sigma_native_px": settings["gaussian_sigma_native_px"],
+        "pooling": settings["pooling"],
         "microbatch": settings["microbatch"],
         "vertical_flip": settings["vertical_flip"],
         "feature_shapes": cache["feature_shapes"],
