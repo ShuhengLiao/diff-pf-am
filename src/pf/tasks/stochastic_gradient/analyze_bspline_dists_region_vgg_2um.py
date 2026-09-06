@@ -172,11 +172,12 @@ def preflight(args, cfg, target_boundary):
     print(json.dumps(report, allow_nan=False))
 
 
-def final(args, cfg, target, target_boundary):
+def final(args, cfg, target, target_boundary, *, runs=None):
+    runs = RUNS if runs is None else runs
     fit_power = old.load_fit_power(args)
     old.configure(target_boundary, "original")
     rows, summary, series = [], {}, {}
-    for kind, folder in RUNS.items():
+    for kind, folder in runs.items():
         root = args.output_dir / folder
         states = [old.arrays(p) for p in sorted((root / "numpy").glob("u[0-9][0-9].npz"))]
         if not states:
@@ -216,7 +217,7 @@ def final(args, cfg, target, target_boundary):
     old.write_json(reports / "comparison.json", summary)
     if series:
         old.plot_results(args.output_dir, series, target["P_active"])
-        plot_morphology(args.output_dir)
+        plot_morphology(args.output_dir, runs=runs)
         plot_common_metrics(args.output_dir, rows)
     print(json.dumps(summary, allow_nan=False))
 
@@ -238,12 +239,13 @@ def plot_common_metrics(output, rows):
     save_figure(fig, list(axes.flat), output / "figures/common_metrics.png")
 
 
-def plot_morphology(output):
+def plot_morphology(output, *, runs=None):
+    runs = RUNS if runs is None else runs
     figure_style()
     import matplotlib.pyplot as plt
     from src.pf.tasks.stochastic_gradient import run_normalized_bspline_roi_design_50step_2um as normalized
     from src.pf.tasks.stochastic_gradient.plot_normalized_bspline_roi_design_50step_2um import _morphology_fields
-    for kind, folder in RUNS.items():
+    for kind, folder in runs.items():
         path = output / folder / "numpy/morphology_forward_states.npz"
         if not path.exists():
             continue

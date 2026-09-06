@@ -229,7 +229,7 @@ def plot_results(output, series, target_power):
     for name, values in series.items():
         fig, ax = plt.subplots(figsize=(5.0, 3.3))
         for update, power in enumerate(values["power"]):
-            ax.plot(np.arange(134), power, color=plt.cm.viridis(update / 10), linewidth=1.2,
+            ax.plot(np.arange(134), power, color=plt.cm.viridis(update / max(1, len(values["power"]) - 1)), linewidth=1.2,
                     label=f"u{update}" if update in (0, len(values["power"]) - 1) else None)
         ax.plot(np.arange(134), target_power, color="#202124", linestyle="--", label="Target")
         ax.set(xlabel="Time bin", ylabel="Power (W)")
