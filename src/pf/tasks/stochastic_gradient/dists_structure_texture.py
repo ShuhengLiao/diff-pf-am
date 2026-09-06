@@ -1,4 +1,4 @@
-"""Frozen DISTS A/B diagnostics on retained boundaries; no production mutation."""
+"""Frozen DISTS A/B/C diagnostics on retained boundaries; no production mutation."""
 from __future__ import annotations
 
 import importlib.metadata
@@ -36,8 +36,8 @@ def require_score(condition, message):
 
 
 def normalized_weights(torch, alpha, beta, multiplier):
-    if multiplier not in (1, 2):
-        raise ValueError("only fixed A=1 and B=2 are allowed")
+    if multiplier not in (1, 2, 3):
+        raise ValueError("only fixed A=1, B=2 and C=3 are allowed")
     for weight in (alpha, beta):
         require_score(weight.dtype == torch.float32 and bool(torch.isfinite(weight).all())
                       and bool((weight >= 0).all()), "invalid DISTS weights")
@@ -119,7 +119,7 @@ def load_visual(target_boundary, output):
 def weight_rows(visual):
     torch, model = visual.torch, visual.model
     weights = {name: normalized_weights(torch, model.alpha, model.beta, multiplier)
-               for name, multiplier in (("A", 1), ("B", 2))}
+               for name, multiplier in (("A", 1), ("B", 2), ("C", 3))}
     raw_a, raw_b = model.alpha.detach().numpy().ravel(), model.beta.detach().numpy().ravel()
     arrays = {name: [v.detach().numpy().ravel() for v in pair] for name, pair in weights.items()}
     rows, index = [], 0
@@ -128,13 +128,13 @@ def weight_rows(visual):
             rows.append({"layer": layer, "channel": channel, "alpha": float(raw_a[index]),
                          "beta": float(raw_b[index]),
                          **{f"{kind}_{group}": float(arrays[group][i][index])
-                            for group in ("A", "B") for i, kind in enumerate(("alpha", "beta"))}})
+                            for group in ("A", "B", "C") for i, kind in enumerate(("alpha", "beta"))}})
             index += 1
     return rows
 
 
 def score_boundary(visual, boundary, *, state_name, recorded=None):
-    """One candidate extraction, two decompositions, and actual official reduction."""
+    """One candidate extraction, three decompositions, and official reductions."""
     from DISTS_pytorch import DISTS
 
     image = np.asarray(boundary)
@@ -156,7 +156,7 @@ def score_boundary(visual, boundary, *, state_name, recorded=None):
         row = {"state": state_name, "official_A": official}
         per_channel = []
         vectors = {}
-        for group, multiplier in (("A", 1), ("B", 2)):
+        for group, multiplier in (("A", 1), ("B", 2), ("C", 3)):
             values, tc, sc = contributions(torch, model.alpha, model.beta, texture, structure, multiplier)
             row.update({f"{key}_{group}": value for key, value in values.items()})
             vectors[group] = (tc, sc)
@@ -166,6 +166,11 @@ def score_boundary(visual, boundary, *, state_name, recorded=None):
         row["official_B"] = official_b
         row["decomposition_error_B"] = row["total_B"] - official_b
         require_score(abs(row["decomposition_error_B"]) <= TOLERANCE, "B decomposition does not close")
+        adapter_c = SimpleNamespace(alpha=model.alpha, beta=3 * model.beta, chns=model.chns,
+                                    forward_once=adapter.forward_once)
+        row["official_C"] = float(DISTS.forward(adapter_c, x, y, require_grad=True, batch_average=True))
+        row["decomposition_error_C"] = row["total_C"] - row["official_C"]
+        require_score(abs(row["decomposition_error_C"]) <= TOLERANCE, "C decomposition does not close")
         row["decomposition_error_A"] = row["total_A"] - official
         require_score(abs(row["decomposition_error_A"]) <= TOLERANCE, "A decomposition does not close")
         if recorded is not None:
@@ -177,7 +182,7 @@ def score_boundary(visual, boundary, *, state_name, recorded=None):
                                     "texture_similarity": float(texture[k][0, channel, 0, 0]),
                                     "structure_similarity": float(structure[k][0, channel, 0, 0]),
                                     **{f"{kind}_{group}": float(vectors[group][i][k][0, channel, 0, 0])
-                                       for group in ("A", "B") for i, kind in enumerate(("texture", "structure"))}})
+                                       for group in ("A", "B", "C") for i, kind in enumerate(("texture", "structure"))}})
     row["score_seconds"] = time.perf_counter() - started
     return row, per_channel
 

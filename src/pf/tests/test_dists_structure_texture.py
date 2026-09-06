@@ -29,7 +29,7 @@ def test_statistics_and_losses_match_independent_float64_equations():
         expected_s = (2 * ((a * b).mean((2, 3), keepdims=True) - ma * mb) + 1e-6) / (va + vb + 1e-6)
         np.testing.assert_allclose(t.numpy(), expected_t, rtol=2e-6, atol=2e-7)
         np.testing.assert_allclose(s.numpy(), expected_s, rtol=1e-5, atol=2e-6)
-    for multiplier in (1, 2):
+    for multiplier in (1, 2, 3):
         row, tc, sc = shared.contributions(torch, alpha, beta, ts, ss, multiplier)
         av, bv = alpha.double().numpy().ravel(), beta.double().numpy().ravel()
         z = av.sum() + multiplier * bv.sum()
@@ -50,13 +50,13 @@ def test_joint_weight_normalization_group_proportions_and_self_score():
     assert float(b2.sum()) > float(b1.sum())
     assert abs(float(a2.sum() + b2.sum()) - 1) < 1e-6
     ts, ss = shared.feature_statistics(torch, target, target)
-    for multiplier in (1, 2):
+    for multiplier in (1, 2, 3):
         row, _, _ = shared.contributions(torch, alpha, beta, ts, ss, multiplier)
         assert abs(row['total']) < 1e-6
     with pytest.raises(shared.ScoreContractError):
         shared.normalized_weights(torch, -alpha, beta, 1)
     with pytest.raises(ValueError):
-        shared.normalized_weights(torch, alpha, beta, 3)
+        shared.normalized_weights(torch, alpha, beta, 4)
 
 
 def test_official_reduction_uses_same_features_once_and_keeps_model_unchanged():
