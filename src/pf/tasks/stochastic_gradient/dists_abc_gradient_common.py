@@ -267,6 +267,9 @@ def require_gpu(index):
         raise RuntimeError("physical GPU binding changed")
     if jax.config.jax_enable_x64 or len(jax.devices()) != 1 or jax.devices()[0].platform != "gpu":
         raise RuntimeError("exactly one global-FP32 GPU is required")
+    # A GPU-only backend list fails at the first host DISTS callback, after PF.
+    if not jax.devices("cpu"):
+        raise RuntimeError("CPU backend required for DISTS callbacks before any PF evaluation")
 
 
 def peer_decision(peer):

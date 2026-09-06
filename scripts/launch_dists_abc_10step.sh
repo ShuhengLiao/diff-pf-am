@@ -78,12 +78,12 @@ write_job() {
 write_job "$cpu" "" cpu 4 src.pf.tasks.stochastic_gradient.diagnose_dists_abc_u0_2um --phase cpu --output-dir "$cpu"
 bash "$cpu/logs/run.sh"
 check_free "$gpu0"
-write_job "$common_gpu" "$gpu0" cuda 4 src.pf.tasks.stochastic_gradient.diagnose_dists_abc_u0_2um --phase gpu --cpu-dir "$cpu" --output-dir "$common_gpu"
+write_job "$common_gpu" "$gpu0" cuda,cpu 4 src.pf.tasks.stochastic_gradient.diagnose_dists_abc_u0_2um --phase gpu --cpu-dir "$cpu" --output-dir "$common_gpu"
 bash "$common_gpu/logs/run.sh"
 # The common process has exited here. No graph is retained in the launcher.
 check_free "$gpu0" "$gpu1"
-write_job "$branch_b" "$gpu0" cuda 2 src.pf.tasks.stochastic_gradient.run_dists_structure_10step_2um --multiplier 2 --common-dir "$common_gpu" --peer-dir "$branch_c" --output-dir "$branch_b"
-write_job "$branch_c" "$gpu1" cuda 2 src.pf.tasks.stochastic_gradient.run_dists_structure_10step_2um --multiplier 3 --common-dir "$common_gpu" --peer-dir "$branch_b" --output-dir "$branch_c"
+write_job "$branch_b" "$gpu0" cuda,cpu 2 src.pf.tasks.stochastic_gradient.run_dists_structure_10step_2um --multiplier 2 --common-dir "$common_gpu" --peer-dir "$branch_c" --output-dir "$branch_b"
+write_job "$branch_c" "$gpu1" cuda,cpu 2 src.pf.tasks.stochastic_gradient.run_dists_structure_10step_2um --multiplier 3 --common-dir "$common_gpu" --peer-dir "$branch_b" --output-dir "$branch_c"
 tmux new-session -d -s "${prefix}_B" "bash $(printf '%q' "$branch_b/logs/run.sh")"
 if ! tmux new-session -d -s "${prefix}_C" "bash $(printf '%q' "$branch_c/logs/run.sh")"; then
     # Release B if C could not even start; do not retry or alter the peer's data.

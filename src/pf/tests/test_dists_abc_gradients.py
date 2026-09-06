@@ -238,3 +238,14 @@ def test_adam_checkpoint_restores_first_step_without_changing_second_step(tmp_pa
     for key in expected:
         assert expected[key].dtype == actual[key].dtype
         np.testing.assert_array_equal(expected[key], actual[key])
+
+
+def test_gpu_gate_requires_registered_cpu_callback_backend_before_pf(monkeypatch):
+    import jax
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', common.GPU_UUIDS[0])
+    device = SimpleNamespace(platform='gpu')
+    monkeypatch.setattr(jax, 'devices', lambda backend=None: [] if backend == 'cpu' else [device])
+    with pytest.raises(RuntimeError, match='CPU backend required'):
+        common.require_gpu(0)
+    monkeypatch.setattr(jax, 'devices', lambda backend=None: [SimpleNamespace(platform='cpu')] if backend == 'cpu' else [device])
+    common.require_gpu(0)
