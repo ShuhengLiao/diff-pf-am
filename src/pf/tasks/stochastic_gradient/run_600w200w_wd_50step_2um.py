@@ -67,7 +67,7 @@ def build_experiment(args, target, control, q0, visual, reference_config):
     candidate, _, provenance = build_different_init_problems(args.input_dir / "seed2_raster.tesr")
     expected = reference_config["source_metadata"]
     for name in ("crn", "initial", "target"):
-        actual = {k: v for k, v in provenance[name].items() if k != "path"}
+        actual = base._jsonable({k: v for k, v in provenance[name].items() if k != "path"})
         frozen = {k: v for k, v in expected[name].items() if k != "path"}
         if actual != frozen:
             raise RuntimeError(f"STOP: changed frozen source metadata: {name}")
