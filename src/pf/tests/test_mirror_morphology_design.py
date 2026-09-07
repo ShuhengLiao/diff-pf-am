@@ -14,6 +14,24 @@ from src.pf.tasks.stochastic_gradient.build_mirror_morphology_target_2um import 
 from src.pf.tasks.stochastic_gradient.analyze_mirror_morphology_design_2um import validate_run
 
 
+def test_source_projection_retains_full_native_xz(tmp_path):
+    from src.pf.tasks.stochastic_gradient.analyze_mirror_morphology_design_2um import small_morphology
+    dominant = np.arange(50 * 260).reshape(50, 260) % 2
+    melted = dominant == 1
+    colors = np.eye(3, dtype=np.float32)[:2]
+    fields = dict(schema_version=np.asarray(1), state_role=np.asarray("source_projection"),
+                  dominant_xz=dominant, melted_xz=melted, colors=colors,
+                  source_archive=np.asarray("retained on original host"))
+    np.savez_compressed(tmp_path / "source_projection.npz", **fields)
+    restored = small_morphology(tmp_path / "source.npz")
+    for key in ("dominant_xz", "melted_xz", "colors"):
+        np.testing.assert_array_equal(restored[key], fields[key])
+    fields["dominant_xz"] = dominant[:, 4:253]
+    np.savez_compressed(tmp_path / "source_projection.npz", **fields)
+    with pytest.raises(ValueError, match="full-XZ"):
+        small_morphology(tmp_path / "source.npz")
+
+
 def test_power_mapping_and_image_chain_scale():
     basis = mirror.basis_data()["basis_matrix"]
     for q, expected in ((np.zeros(12, np.float32), 0.), (np.ones(12, np.float32), 800.), (mirror.initial_q(), 150.)):

@@ -94,6 +94,10 @@ def build(selection, output_dir):
                     seed=np.asarray(selection["seed"], np.int32), label=np.asarray(selection["label"]),
                     boundary=target["source_boundary"], provenance_json=np.asarray(json.dumps(provenance)))
     base._atomic_savez(output_dir / "numpy/source.npz", **retained)
+    base._atomic_savez(output_dir / "numpy/source_projection.npz",
+        schema_version=np.asarray(1, np.int32), state_role=np.asarray("source_projection"),
+        source_archive=np.asarray(str(output_dir / "numpy/source.npz")),
+        **{key: source[key] for key in ("dominant_xz", "melted_xz", "colors")})
     base._atomic_savez(output_dir / "numpy/mirror_target.npz", **target)
     mirror.validate_target(mirror.read(output_dir / "numpy/mirror_target.npz"))
     base._atomic_json(output_dir / "reports/target.json", dict(

@@ -85,6 +85,14 @@ def source_text(provenance):
 
 
 def small_morphology(path):
+    projection = path.with_name("source_projection.npz")
+    if path.name == "source.npz" and projection.exists():
+        state = mirror.read(projection)
+        if (int(state["schema_version"]) != 1 or str(state["state_role"]) != "source_projection"
+                or state["dominant_xz"].shape != (50, 260) or state["melted_xz"].shape != (50, 260)
+                or state["melted_xz"].dtype != np.bool_):
+            raise ValueError("invalid native full-XZ Source projection")
+        return {key: state[key] for key in ("dominant_xz", "melted_xz", "colors")}
     state = mirror.read(path)
     if state["eta"].dtype != np.float32 or tuple(state["shape_zyx"]) != mirror.SHAPE:
         raise ValueError("invalid retained morphology")
