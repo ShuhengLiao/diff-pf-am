@@ -11,17 +11,17 @@ import numpy as np
 from src.pf.tasks.stochastic_gradient import mirror_morphology_2um as mirror
 
 
-def validate_run(run_dir, *, complete):
+def validate_run(run_dir, *, complete, n_updates=mirror.N_UPDATES, initial_q=None, milestones=mirror.MILESTONES, trajectory_name="states.csv"):
     """Only published evaluated states are read; no PF/gradient evaluation."""
     import jax.numpy as jnp
     import optax
     from src.pf.tasks.stochastic_gradient.run_mirror_morphology_design_2um import ADAM, LEARNING_RATE
-    with (run_dir / "reports/states.csv").open() as stream:
+    with (run_dir / "reports" / trajectory_name).open() as stream:
         rows = list(csv.DictReader(stream))
     if not rows:
         raise ValueError("no evaluated state is available yet")
     indices = [int(row["update"]) for row in rows]
-    if indices != list(range(len(rows))) or (complete and len(rows) != 51):
+    if indices != list(range(len(rows))) or (complete and len(rows) != n_updates + 1):
         raise RuntimeError("STOP: evaluated states are not contiguous u0 through terminal state")
     controls = mirror.read(run_dir / "numpy/controller.npz")
     if float(controls["power_scale_W"]) != mirror.POWER_SCALE_W:
@@ -29,7 +29,7 @@ def validate_run(run_dir, *, complete):
     states = [mirror.read(run_dir / f"numpy/u{u:02d}.npz") for u in indices]
     optimizer = optax.adam(LEARNING_RATE, **ADAM)
     optimizer_state = optimizer.init(jnp.asarray(states[0]["q"]))
-    expected_q = mirror.initial_q()
+    expected_q = mirror.initial_q() if initial_q is None else initial_q
     for u, state in enumerate(states):
         np.testing.assert_array_equal(state["q"], expected_q)
         if int(state["update"]) != u or int(state["adam_count"]) != u:
@@ -40,7 +40,7 @@ def validate_run(run_dir, *, complete):
                                    rtol=0, atol=mirror.POWER_ATOL_W)
         for key, actual in (("adam_mu", optimizer_state[0].mu), ("adam_nu", optimizer_state[0].nu)):
             np.testing.assert_allclose(state[key], np.asarray(actual), rtol=1.e-5, atol=1.e-7)
-        if bool(state["gradient_evaluated"]) != (u < mirror.N_UPDATES) or (("gradient_q" in state) != (u < mirror.N_UPDATES)):
+        if bool(state["gradient_evaluated"]) != (u < n_updates) or (("gradient_q" in state) != (u < n_updates)):
             raise RuntimeError("STOP: terminal gradient semantics violated")
         if u < len(states) - 1:
             update = mirror.read(run_dir / f"numpy/update_{u:02d}.npz")
@@ -58,14 +58,14 @@ def validate_run(run_dir, *, complete):
             expected_q = update["next_q"]
     if complete:
         actual_updates = sorted(p.name for p in (run_dir / "numpy").glob("update_*.npz"))
-        if actual_updates != [f"update_{u:02d}.npz" for u in range(50)]:
-            raise RuntimeError("STOP: expected exactly 50 saved updates")
+        if actual_updates != [f"update_{u:02d}.npz" for u in range(n_updates)]:
+            raise RuntimeError("STOP: expected the configured number of saved updates")
         checkpoint = mirror.read(run_dir / "checkpoints/latest.npz")
-        if int(checkpoint["update"]) != 50 or int(checkpoint["adam_count"]) != 50 or float(checkpoint["power_scale_W"]) != mirror.POWER_SCALE_W:
+        if int(checkpoint["update"]) != n_updates or int(checkpoint["adam_count"]) != n_updates or float(checkpoint["power_scale_W"]) != mirror.POWER_SCALE_W:
             raise RuntimeError("STOP: terminal checkpoint offset/power scale")
         for key in ("q", "adam_mu", "adam_nu"):
             np.testing.assert_array_equal(checkpoint[key], states[-1][key])
-        for u in mirror.MILESTONES:
+        for u in milestones:
             with np.load(run_dir / f"numpy/morphology/u{u:02d}.npz", allow_pickle=False) as archive:
                 for key in ("q", "power_W", "update", "adam_count"):
                     np.testing.assert_array_equal(archive[key], states[u][key])

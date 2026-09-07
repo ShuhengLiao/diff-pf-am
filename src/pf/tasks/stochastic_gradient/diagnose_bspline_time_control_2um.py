@@ -53,10 +53,10 @@ def _configure_style():
     )
 
 
-def _build_basis():
+def _build_basis(num_coefficients=NUM_COEFFICIENTS):
     tau = np.linspace(0.0, 1.0, NUM_TIME_BINS, dtype=np.float64)
-    interior_knots = np.arange(1, NUM_COEFFICIENTS - DEGREE, dtype=np.float64)
-    interior_knots /= NUM_COEFFICIENTS - DEGREE
+    interior_knots = np.arange(1, num_coefficients - DEGREE, dtype=np.float64)
+    interior_knots /= num_coefficients - DEGREE
     knots = np.concatenate(
         (
             np.zeros(DEGREE + 1, dtype=np.float64),
@@ -73,7 +73,7 @@ def _build_basis():
     greville = np.array(
         [
             np.mean(knots[index + 1 : index + DEGREE + 1])
-            for index in range(NUM_COEFFICIENTS)
+            for index in range(num_coefficients)
         ],
         dtype=np.float64,
     )

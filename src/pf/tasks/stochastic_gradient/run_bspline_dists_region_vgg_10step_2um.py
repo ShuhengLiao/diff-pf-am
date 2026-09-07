@@ -55,8 +55,8 @@ def startup_gate(state, reference, expected_score, bbox, beta):
             "expected_variant_score": expected_score}
 
 
-def validate_small_state(state, event_shape):
-    expected = {"q": ((12,), np.float32), "power_W": ((134,), np.float32),
+def validate_small_state(state, event_shape, num_coefficients=12):
+    expected = {"q": ((num_coefficients,), np.float32), "power_W": ((134,), np.float32),
                 "boundary": ((101, 499), np.float32),
                 "maximum_temperature_xz": ((50, 260), np.float32),
                 "fired": (event_shape, np.bool_), "blocked": (event_shape, np.bool_)}

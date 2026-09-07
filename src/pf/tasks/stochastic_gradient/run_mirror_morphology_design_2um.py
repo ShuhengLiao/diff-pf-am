@@ -65,13 +65,13 @@ def update_record(u, q, gradient, raw, next_q, adam_state):
     return arrays, row
 
 
-def save_checkpoint(path, q, optimizer_state, u, loss, config):
+def save_checkpoint(path, q, optimizer_state, u, loss, config, *, kind="mirror_morphology_adam"):
     state = optimizer_state[0]
     fields = dict(q=np.asarray(q), adam_mu=np.asarray(state.mu), adam_nu=np.asarray(state.nu),
                   adam_count=np.asarray(state.count))
     schema = {k: dict(shape=list(v.shape), dtype=str(v.dtype)) for k, v in fields.items()}
     base._atomic_savez(path, schema_version=np.asarray(1, np.int32),
-        checkpoint_kind=np.asarray("mirror_morphology_adam"), update=np.asarray(u, np.int32),
+        checkpoint_kind=np.asarray(kind), update=np.asarray(u, np.int32),
         loss=np.asarray(loss, np.float32), power_scale_W=np.asarray(mirror.POWER_SCALE_W, np.float32),
         c_equivalent_W=np.asarray(q) * np.float32(mirror.POWER_SCALE_W),
         configuration_json=np.asarray(json.dumps(base._jsonable(config))),
@@ -131,7 +131,7 @@ def build_experiment(args, target, visual):
                 liquidus_temperature=problem["config"].nucleation.liquidus_temperature)
 
 
-def save_morphology(args, exp, state, eta, *, milestone, best):
+def save_morphology(args, exp, state, eta, *, milestone, best, terminal_update=mirror.N_UPDATES):
     import jax
     maximum, seconds = base._run_compiled(exp["full_maximum"], state["power_W"])
     maximum = np.asarray(jax.device_get(maximum)).reshape(-1)
@@ -149,7 +149,7 @@ def save_morphology(args, exp, state, eta, *, milestone, best):
     u = int(state["update"])
     destinations = []
     if milestone:
-        role = "initial" if u == 0 else "final" if u == mirror.N_UPDATES else "candidate"
+        role = "initial" if u == 0 else "final" if u == terminal_update else "candidate"
         destinations.append((f"u{u:02d}.npz", role, f"u{u}"))
     if best:
         destinations.append(("best.npz", "best", f"Best u{u}"))
