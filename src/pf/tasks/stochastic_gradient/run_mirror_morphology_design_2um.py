@@ -155,7 +155,7 @@ def save_morphology(args, exp, state, eta, *, milestone, best, terminal_update=m
         destinations.append(("best.npz", "best", f"Best u{u}"))
     for name, role, label in destinations:
         path = args.output_dir / "numpy/morphology" / name
-        base._atomic_savez(path, **values, state_role=np.asarray(role), label=np.asarray(label))
+        base._atomic_savez(path, **dict(values, state_role=np.asarray(role), label=np.asarray(label)))
         with np.load(path, allow_pickle=False) as saved:
             for key in ("q", "power_W", "update", "adam_count", "shape_zyx"):
                 np.testing.assert_array_equal(saved[key], state[key])

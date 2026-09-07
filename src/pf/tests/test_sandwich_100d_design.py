@@ -177,3 +177,22 @@ def test_production_capture_accepts_100_controls_and_roundtrips_projection(tmp_p
         assert saved[key].dtype==np.asarray(value).dtype
         np.testing.assert_array_equal(saved[key],value)
     assert row['P_std'] < 1e-4
+    # Exercise the real archive writer with the real captured state, including
+    # its existing state_role, and verify per-destination metadata overrides.
+    exp['full_maximum']=None
+    monkeypatch.setattr(run.base,'_run_compiled',lambda thermal,p:(np.full(np.prod(s.SHAPE),1800,np.float32),0.))
+    args=SimpleNamespace(output_dir=tmp_path,source_commit='test')
+    original_role=state['state_role'].copy()
+    for u,role in [(0,'initial'),(10,'final')]:
+        archived_state=dict(state,update=np.asarray(u,np.int32),adam_count=np.asarray(u,np.int32))
+        run.production.save_morphology(args,exp,archived_state,aux['eta'],milestone=True,best=True,terminal_update=10)
+        for name,expected_role in [(f'u{u:02d}.npz',role),('best.npz','best')]:
+            archive=m.read(tmp_path/'numpy/morphology'/name)
+            assert str(archive['state_role'])==expected_role
+            assert str(archive['label'])==(f'Best u{u}' if name=='best.npz' else f'u{u}')
+            for key in ('q','power_W','eta_xz','adam_mu','adam_nu'):
+                np.testing.assert_array_equal(archive[key],archived_state[key])
+                assert archive[key].dtype==archived_state[key].dtype
+            np.testing.assert_array_equal(archive['eta'],aux['eta'])
+            assert archive['maximum_temperature'].dtype==np.float32
+    np.testing.assert_array_equal(state['state_role'],original_role)
