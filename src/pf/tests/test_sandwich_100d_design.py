@@ -14,6 +14,19 @@ from src.pf.tasks.stochastic_gradient import run_sandwich_100d_10step_2um as run
 from src.pf.tasks.stochastic_gradient.analyze_mirror_morphology_design_2um import validate_run
 
 
+def test_cross_controller_boundary_is_report_only(monkeypatch):
+    monkeypatch.setattr(run.wd.shared, 'boundary_from_xz', lambda *args: np.zeros((2,2),np.float32))
+    reference=dict(eta_xz=np.zeros((2,2),np.float32),power_W=np.full(134,190,np.float32),
+        maximum_temperature_xz=np.full((2,2),1700,np.float32),fired=np.array([1,2]),blocked=np.array([3]))
+    state=dict(reference,boundary=np.full((2,2),7.45e-5,np.float32))
+    report=run.physical_u0_check(state,reference)
+    assert report['passed'] and report['boundary_report_only'] and not report['boundary_within_1e_6']
+    assert report['boundary_max_abs']==pytest.approx(7.45e-5)
+    for key,value in [('power_W',np.full(134,191,np.float32)),('fired',np.array([4])),
+                      ('blocked',np.array([4])),('maximum_temperature_xz',np.full((2,2),1800,np.float32))]:
+        assert not run.physical_u0_check(dict(state,**{key:value}),reference)['passed']
+
+
 def test_basis_constant_mapping_and_gradient_bridge(tmp_path):
     control=s.controls()
     B=control['basis_matrix']

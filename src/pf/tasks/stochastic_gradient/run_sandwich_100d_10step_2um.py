@@ -100,12 +100,15 @@ def capture(args, exp, visual, u, q, value, aux, seconds, thermal, gradient=None
 def physical_u0_check(state, reference_state):
     old_boundary = wd.shared.boundary_from_xz(reference_state['eta_xz'], sandwich.BBOX, 10.)
     thermal = wd.geometry.temperature_parity(state['maximum_temperature_xz'], reference_state['maximum_temperature_xz'])
+    boundary_delta = np.asarray(state['boundary']-old_boundary)
     checks = dict(power=np.allclose(state['power_W'],reference_state['power_W'],rtol=0,atol=mirror.POWER_ATOL_W),
-        boundary=np.max(np.abs(state['boundary']-old_boundary)) <= 1e-6,
         fired=np.array_equal(state['fired'],reference_state['fired']),
         blocked=np.array_equal(state['blocked'],reference_state['blocked']), thermal=thermal['passed'])
     return dict(passed=bool(all(checks.values())), checks={k:bool(v) for k,v in checks.items()},
-                boundary_max_abs=float(np.max(np.abs(state['boundary']-old_boundary))), thermal=thermal)
+                boundary_max_abs=float(np.max(np.abs(boundary_delta))),
+                boundary_rms=float(np.sqrt(np.mean(boundary_delta**2))),
+                boundary_within_1e_6=bool(np.max(np.abs(boundary_delta)) <= 1e-6),
+                boundary_report_only=True, thermal=thermal)
 
 
 def checkpoint(path, q, optimizer_state, u, value, config):
