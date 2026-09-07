@@ -72,7 +72,7 @@ def build_experiment(args, target, visual):
 def capture(args, exp, visual, u, q, value, aux, seconds, thermal, gradient=None, optimizer_state=None):
     state, row = wd.capture(args, exp, visual, u, q, value, aux, seconds, thermal, gradient)
     state.update(schema_name=np.asarray('sandwich_100d_state'),
-                 state_role=np.asarray('initial' if u==0 else 'final' if u==10 else 'candidate'),
+                 state_role=np.asarray('initial' if u==0 else 'final' if u==getattr(args,'total_updates',10) else 'candidate'),
                  eta_xz=np.asarray(aux['eta']).reshape((*sandwich.SHAPE, -1))[:,50].copy(),
                  colors=exp['colors'], liquidus_temperature=np.asarray(exp['liquidus_temperature']),
                  gradient_evaluated=np.asarray(gradient is not None), power_scale_W=np.asarray(800., np.float32))
@@ -82,6 +82,7 @@ def capture(args, exp, visual, u, q, value, aux, seconds, thermal, gradient=None
                gradient_positive_fraction=None if gradient is None else float(np.mean(np.asarray(gradient)>0)),
                q_at_zero_count=int(np.count_nonzero(np.asarray(q)==0)),
                q_at_one_count=int(np.count_nonzero(np.asarray(q)==1)))
+    row['zero_power_sample_count'] = int(np.count_nonzero(state['power_W']==0))
     if optimizer_state is not None:
         state.update(adam_mu=np.asarray(optimizer_state[0].mu), adam_nu=np.asarray(optimizer_state[0].nu),
                      adam_count=np.asarray(optimizer_state[0].count))
@@ -115,7 +116,7 @@ def checkpoint(path, q, optimizer_state, u, value, config):
     production.save_checkpoint(path,q,optimizer_state,u,value,config,kind='sandwich_100d_adam')
 
 
-def run_updates(args, exp, visual, config, summary, u0):
+def run_updates(args, exp, visual, config, summary, u0, *, resume=None, total_updates=10):
     import jax
     import jax.numpy as jnp
     import optax
@@ -126,8 +127,14 @@ def run_updates(args, exp, visual, config, summary, u0):
     thermal = wd.thermal_functions(exp)
     rows, updates = [], []
     best_loss, best_update = float('inf'), 0
-    for u in range(sandwich.N_UPDATES+1):
-        terminal = u == sandwich.N_UPDATES
+    start = 0
+    if resume is not None:
+        q, optimizer_state = resume['q'], resume['optimizer_state']
+        start = resume['update']
+        rows, updates = resume['rows'][:start], resume['updates'][:start]
+        best_loss, best_update = resume['best_loss'], resume['best_update']
+    for u in range(start,total_updates+1):
+        terminal = u == total_updates
         summary.update(active_update=u, stage='terminal_forward' if terminal else 'optimizing')
         summary['terminal_forward_calls' if terminal else 'pf_value_gradient_calls'] += 1
         persist(args, summary)
@@ -142,6 +149,12 @@ def run_updates(args, exp, visual, config, summary, u0):
         if u == 0:
             np.testing.assert_allclose(state['boundary'],u0['boundary'],rtol=0,atol=1e-6)
             np.testing.assert_allclose(value,u0['total_loss'],rtol=1e-5,atol=1e-6)
+        if resume is not None and u == start:
+            np.testing.assert_allclose(state['boundary'],resume['state']['boundary'],rtol=0,atol=1e-6)
+            np.testing.assert_allclose(value,resume['state']['total_loss'],rtol=1e-5,atol=1e-6)
+            base._atomic_json(args.output_dir/'reports/resume_check.json',dict(passed=True,update=u,
+                boundary_max_abs=float(np.max(np.abs(state['boundary']-resume['state']['boundary']))),
+                loss_abs=float(abs(value-resume['state']['total_loss'])),adam_count=int(state['adam_count'])))
         if int(state['adam_count']) != u:
             raise RuntimeError('STOP: state/Adam count mismatch')
         is_best = float(value)<best_loss
@@ -149,8 +162,9 @@ def run_updates(args, exp, visual, config, summary, u0):
             best_loss,best_update=float(value),u
             checkpoint(args.output_dir/'checkpoints/best.npz',q,optimizer_state,u,value,config)
         checkpoint(args.output_dir/'checkpoints/latest.npz',q,optimizer_state,u,value,config)
-        if u in (0,10) or is_best:
-            production.save_morphology(args,exp,state,aux['eta'],milestone=u in (0,10),best=is_best,terminal_update=10)
+        milestone = u % 10 == 0 and not (resume is not None and u == start)
+        if milestone or is_best:
+            production.save_morphology(args,exp,state,aux['eta'],milestone=milestone,best=is_best,terminal_update=total_updates)
         state_plots(args.output_dir,u,args.target_archive)
         row.update(best_loss_so_far=best_loss,best_update_so_far=best_update)
         rows.append(row)
@@ -181,8 +195,8 @@ def run_updates(args, exp, visual, config, summary, u0):
         summary.update(completed_updates=u+1,active_update=u+1)
         persist(args,summary)
         del result,aux
-    if len(rows)!=11 or len(updates)!=10:
-        raise RuntimeError('STOP: expected 11 states and 10 updates')
+    if len(rows)!=total_updates+1 or len(updates)!=total_updates:
+        raise RuntimeError('STOP: unexpected state/update count')
     summary.update(complete=True,stage='complete')
     persist(args,summary)
 

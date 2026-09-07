@@ -80,8 +80,10 @@ def analyze(run_dir,target_archive,snapshot_dir=None):
     import matplotlib.pyplot as plt
     style()
     summary=json.loads((run_dir/'reports/summary.json').read_text())
-    states,rows,control=validate_run(run_dir,complete=summary['complete'],n_updates=10,
-        initial_q=sandwich.initial_q(),milestones=(0,10),trajectory_name='trajectory.csv')
+    total_updates=summary.get('total_updates',10)
+    milestones=tuple(range(0,total_updates+1,10))
+    states,rows,control=validate_run(run_dir,complete=summary['complete'],n_updates=total_updates,
+        initial_q=sandwich.initial_q(),milestones=milestones,trajectory_name='trajectory.csv')
     analysis_root=run_dir if snapshot_dir is None else snapshot_dir
     destination=analysis_root/'figures'
     destination.mkdir(parents=True,exist_ok=True)
@@ -91,6 +93,12 @@ def analyze(run_dir,target_archive,snapshot_dir=None):
     u=np.arange(n)
     best=int(np.argmin([float(r['total_loss']) for r in rows]))
     last=n-1
+    if total_updates>10:
+        chosen=[i for i in milestones if i<n]
+        if best not in chosen:
+            chosen.append(best)
+        plate([states[i] for i in chosen],[f'Best u{i}' if i==best else f'u{i}' for i in chosen],target,
+              destination/'milestones_target_morphology.png')
     plate([states[0],states[best],states[-1]],['Initial u0',f'Best u{best}',f'u{last}'],target,
           destination/('u0_best_u10_target_morphology.png' if last==10 else 'u0_best_current_target_morphology.png'))
     plate([states[0],states[best],states[-1]],['Initial u0',f'Best u{best}',f'u{last}'],target,
@@ -101,7 +109,7 @@ def analyze(run_dir,target_archive,snapshot_dir=None):
     for size in (5,15,31):
         axes[1].plot(u,[float(r[f'density_{size}px']) for r in rows],label=f'{size} px')
     for ax,label in zip(axes,('Normalized loss','Density loss'),strict=True):
-        ax.set(xlabel='Update',ylabel=label,xlim=(0,10));ax.legend(frameon=False,ncol=3)
+        ax.set(xlabel='Update',ylabel=label,xlim=(0,total_updates));ax.legend(frameon=False,ncol=3)
     save_figure(fig,axes,destination/'loss.png')
     colors=plt.get_cmap('viridis')(np.linspace(0,.9,n))
     t=control['time_active_s']*1e6
@@ -112,19 +120,19 @@ def analyze(run_dir,target_archive,snapshot_dir=None):
         ax.set(xlabel='Scan time (µs)',xlim=(0,float(control['emission_dt_s'])*134*1e6))
     fig,ax=plt.subplots(figsize=(8,3.4))
     for i,(s,color) in enumerate(zip(states,colors,strict=True)):
-        ax.plot(t,s['power_W'],label=f'u{i}',color=color)
+        ax.plot(t,s['power_W'],label=f'u{i}' if n<=11 or i in milestones or i in (best,last) else None,color=color)
     seams(ax);ax.set(ylabel='Power (W)',ylim=(0,800));ax.legend(frameon=False,ncol=6,fontsize=7,loc='upper center')
     save_figure(fig,[ax],destination/'P_trajectory.png')
     fig,ax=plt.subplots(figsize=(7,3.5))
     image=ax.imshow(np.stack([s['q'] for s in states]).T,origin='lower',aspect='auto',vmin=0,vmax=1,
                     extent=(-.5,n-.5,.5,100.5),cmap='viridis',interpolation='nearest')
-    ax.set(xlabel='Update',ylabel='Control point',xticks=u)
+    ax.set(xlabel='Update',ylabel='Control point',xticks=u if n<=11 else np.arange(0,n,5))
     fig.colorbar(image,ax=ax,label=r'$q$')
     save_figure(fig,[ax],destination/'q_trajectory.png')
     fig,ax=plt.subplots(figsize=(7,3))
     for name in sandwich.SEGMENTS:
         ax.plot(u,[float(r[f'P_{name}_mean']) for r in rows],label=name.capitalize())
-    ax.set(xlabel='Update',ylabel='Mean power (W)',xlim=(0,10),ylim=(0,800));ax.legend(frameon=False,ncol=3)
+    ax.set(xlabel='Update',ylabel='Mean power (W)',xlim=(0,total_updates),ylim=(0,800));ax.legend(frameon=False,ncol=3)
     save_figure(fig,[ax],destination/'segment_power_evolution.png')
     fig,axes=plt.subplots(3,1,figsize=(8,7))
     diagnostics=[]
@@ -132,7 +140,7 @@ def analyze(run_dir,target_archive,snapshot_dir=None):
         if not bool(s['gradient_evaluated']):
             continue
         gradient=s['gradient_q']
-        axes[0].plot(np.arange(1,101),gradient,color=colors[i],label=f'u{i}')
+        axes[0].plot(np.arange(1,101),gradient,color=colors[i],label=f'u{i}' if n<=11 or i in milestones or i in (best,last) else None)
         axes[1].plot(t,s['minus_gradient_power_direction'],color=colors[i])
         update_path=run_dir/f'numpy/update_{i:02d}.npz'
         if update_path.exists():
