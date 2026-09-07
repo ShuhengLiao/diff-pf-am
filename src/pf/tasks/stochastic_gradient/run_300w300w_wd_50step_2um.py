@@ -48,7 +48,7 @@ def load_inputs(path):
     return config, control, scores, target, q0
 
 
-def build_experiment(args, target, control, q0, visual, reference_config):
+def build_experiment(args, target, control, q0, visual, reference_config, *, compile_gradient=True):
     import jax
     import jax.numpy as jnp
     from src.pf.tasks.stochastic_gradient.run_hard_v2_fixed_bbox_different_init_50step_2um import build_different_init_problems
@@ -84,7 +84,8 @@ def build_experiment(args, target, control, q0, visual, reference_config):
     wd.event("building", physical_gpu=args.physical_gpu, beta1=args.beta1)
     q = jnp.asarray(q0)
     forward = jax.jit(objective).lower(q).compile()
-    gradient = jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(q).compile()
+    gradient = (jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(q).compile()
+                if compile_gradient else None)
     return dict(problem=problem, shape=reference.SHAPE, target=target,
                 basis_host=control["basis_matrix"], initial_coefficients=q0,
                 forward_compiled=forward, gradient_compiled=gradient,
