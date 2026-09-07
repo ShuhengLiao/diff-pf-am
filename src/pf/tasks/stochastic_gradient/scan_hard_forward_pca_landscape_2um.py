@@ -97,16 +97,12 @@ def forbid_differentiation():
     """Fail immediately if this process accidentally requests differentiation."""
     import jax
     import optax
-    import torch
 
     def forbidden(*args, **kwargs):
         raise RuntimeError("STOP: differentiation/Adam is forbidden in this forward-only scan")
 
     for name in ("grad", "value_and_grad", "vjp", "jvp", "jacrev", "jacfwd", "hessian", "linearize"):
         setattr(jax, name, forbidden)
-    torch.autograd.grad = forbidden
-    torch.autograd.backward = forbidden
-    torch.Tensor.backward = forbidden
     optax.adam = forbidden
 
 
@@ -174,6 +170,14 @@ def run(args):
             raise RuntimeError("Expected exactly one visible GPU and FP32")
         reference, control, _, target, q0 = production.load_inputs(args.input_dir)
         visual = production.wd.LocalWassersteinDensity(target["boundary"][None], config["normalization"])
+        original_evaluate = visual.evaluate
+
+        def evaluate_without_gradient(boundary, need_grad=False):
+            if need_grad:
+                raise RuntimeError("STOP: image backward is forbidden in this forward-only scan")
+            return original_evaluate(boundary, need_grad=False)
+
+        visual.evaluate = evaluate_without_gradient
         for key, value in config["visual_loss"].items():
             if visual.metadata[key] != value:
                 raise ValueError(f"Visual loss mismatch: {key}")
@@ -196,7 +200,7 @@ def run(args):
                         dtype="float32 evaluator; float64 PCA coordinates", timestamp=datetime.now(timezone.utc).isoformat(),
                         feasible_rule="all 12 affine q coordinates in [0,1]; no clip; invalid loss is NaN",
                         replay_tolerance=dict(rtol=LOSS_RTOL, atol=LOSS_ATOL),
-                        differentiation="disabled; grad/VJP/JVP/Torch backward/Adam runtime guards installed",
+                        differentiation="disabled; JAX grad/VJP/JVP and Adam guarded; image callback rejects need_grad=True",
                         trajectory_3d="height interpolation only inside grid cells with four valid evaluated corners")
         save_json(args.output_dir / "config.json", metadata)
         print(json.dumps(dict(event="forward_ready", gpu=gpu, logical_gpu=str(jax.devices("gpu")[0]), seed=metadata["seed"])), flush=True)
