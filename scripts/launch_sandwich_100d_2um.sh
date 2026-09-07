@@ -7,10 +7,11 @@ target_archive=$4
 reference_u0=$5
 source_commit=$6
 torch_home=$7
+physical_gpu=${8:-1}
 set -u
 mkdir -p "$run_root/logs" "$run_root/cache/mpl"
 code_root=$(realpath "$run_root/../code")
-export CUDA_VISIBLE_DEVICES=1
+export CUDA_VISIBLE_DEVICES="$physical_gpu"
 export JAX_ENABLE_X64=0 JAX_PLATFORMS=cuda,cpu
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export XLA_PYTHON_CLIENT_MEM_FRACTION=0.95
@@ -22,7 +23,7 @@ export PYTHONPATH="$code_root" PYTHONUNBUFFERED=1
 cd "$code_root" || exit 2
 "$python_bin" -u -m src.pf.tasks.stochastic_gradient.run_sandwich_100d_10step_2um \
     --input-dir "$input_dir" --target-archive "$target_archive" --reference-u0 "$reference_u0" \
-    --output-dir "$run_root/output" --source-commit "$source_commit" \
+    --output-dir "$run_root/output" --source-commit "$source_commit" --physical-gpu "$physical_gpu" \
     2>&1 | tee "$run_root/logs/run.log"
 run_exit_code=${PIPESTATUS[0]}
 printf '%s\n' "$run_exit_code" > "$run_root/logs/run.exit"

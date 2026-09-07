@@ -197,8 +197,8 @@ def run(args):
     from src.pf.tasks.stochastic_gradient.analyze_sandwich_100d_2um import state_plots
     if jax.config.jax_enable_x64 or jax.devices()[0].platform!='gpu' or not jax.devices('cpu'):
         raise RuntimeError('STOP: FP32 GPU plus CPU backend required')
-    if os.environ.get('CUDA_VISIBLE_DEVICES')!='1':
-        raise RuntimeError('STOP: expected compute physical GPU1')
+    if os.environ.get('CUDA_VISIBLE_DEVICES')!=str(args.physical_gpu):
+        raise RuntimeError('STOP: physical GPU selection mismatch')
     target=mirror.read(args.target_archive)
     sandwich.validate_target(target)
     wd.event('target_loaded',shape=target['boundary'].shape,dtype=str(target['boundary'].dtype),finite=True,
@@ -206,7 +206,7 @@ def run(args):
     visual=production.InitialNormalizedLoss(target['boundary'][None],args.output_dir/'reports/normalization.json')
     config=dict(source_commit=args.source_commit,production_base='d02d963',target_archive=str(args.target_archive),
         target_provenance=json.loads(str(target['provenance_json'])),target_kind='locked synthetic observation only',
-        input_dir=str(args.input_dir),physics=reference.PHYSICS,physical_gpu=1,
+        input_dir=str(args.input_dir),physics=reference.PHYSICS,physical_gpu=args.physical_gpu,
         initial=dict(seed=2,q=sandwich.initial_q().tolist(),power_W=190.),
         controller=dict(dof=100,bins=134,degree=3,power_scale_W=800.,mapping='P=800*(B@q)',clip=[0.,1.],
                         knots='production clamped uniform',basis_tau='linspace(0,1,134)',tau_active='midpoints (i+0.5)/134'),
@@ -255,8 +255,8 @@ def main():
     parser.add_argument('--reference-u0',type=Path,required=True)
     parser.add_argument('--output-dir',type=Path,required=True)
     parser.add_argument('--source-commit',required=True)
+    parser.add_argument('--physical-gpu',type=int,choices=(0,1),default=1)
     args=parser.parse_args()
-    args.physical_gpu=1
     args.output_dir.mkdir(parents=True,exist_ok=False)
     for sub in ('reports','numpy/morphology','checkpoints','figures'):
         (args.output_dir/sub).mkdir(parents=True)
