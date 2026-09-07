@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from src.pf.tasks.stochastic_gradient.scan_hard_forward_pca_landscape_2um import (
-    load_or_create, make_plane, save_npz,
+    forbid_differentiation, load_or_create, make_plane, save_npz,
 )
 from src.pf.tasks.stochastic_gradient.plot_hard_forward_pca_landscape_2um import (
     feasible_polygon, point_height, surface_path, valid_cells,
@@ -76,3 +76,28 @@ def test_surface_path_never_crosses_invalid_cells():
 def test_constant_trajectory_is_rejected():
     with pytest.raises(ValueError):
         make_plane(np.full((5, 12), .5, np.float32), np.ones(5), 21)
+
+
+def test_only_existing_physics_energy_gradient_is_allowed(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fake_jax = SimpleNamespace(grad=lambda f: "physical derivative")
+    fake_optax = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+    monkeypatch.setitem(sys.modules, "optax", fake_optax)
+    counts = forbid_differentiation()
+
+    def local_energy(x):
+        return x
+
+    with pytest.raises(RuntimeError):
+        fake_jax.grad(local_energy)
+    local_energy.__module__ = "src.pf.allen_cahn"
+    local_energy.__qualname__ = "make_allen_cahn_rhs.<locals>.rhs.<locals>.local_energy"
+    assert fake_jax.grad(local_energy) == "physical derivative"
+    assert counts["physics_local_energy_grad_traces"] == 1
+    with pytest.raises(RuntimeError):
+        fake_jax.value_and_grad(local_energy)
+    with pytest.raises(RuntimeError):
+        fake_optax.adam(.1)

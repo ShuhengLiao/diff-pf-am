@@ -94,16 +94,28 @@ def load_or_create(path, expected, resume):
 
 
 def forbid_differentiation():
-    """Fail immediately if this process accidentally requests differentiation."""
+    """Allow only the original local-energy derivative inside the physical RHS."""
     import jax
     import optax
+
+    physical_grad = jax.grad
+    counts = {"physics_local_energy_grad_traces": 0}
 
     def forbidden(*args, **kwargs):
         raise RuntimeError("STOP: differentiation/Adam is forbidden in this forward-only scan")
 
-    for name in ("grad", "value_and_grad", "vjp", "jvp", "jacrev", "jacfwd", "hessian", "linearize"):
+    def grad_only_for_physics(function, *args, **kwargs):
+        if (function.__module__ != "src.pf.allen_cahn" or
+                function.__qualname__ != "make_allen_cahn_rhs.<locals>.rhs.<locals>.local_energy" or args or kwargs):
+            return forbidden()
+        counts["physics_local_energy_grad_traces"] += 1
+        return physical_grad(function)
+
+    jax.grad = grad_only_for_physics
+    for name in ("value_and_grad", "vjp", "jvp", "jacrev", "jacfwd", "hessian", "linearize"):
         setattr(jax, name, forbidden)
     optax.adam = forbidden
+    return counts
 
 
 def load_source(source):
@@ -165,7 +177,7 @@ def run(args):
         import jax.numpy as jnp
         from src.pf.tasks.stochastic_gradient import run_300w300w_wd_50step_2um as production
 
-        forbid_differentiation()
+        guard_counts = forbid_differentiation()
         if jax.config.jax_enable_x64 or len(jax.devices("gpu")) != 1:
             raise RuntimeError("Expected exactly one visible GPU and FP32")
         reference, control, _, target, q0 = production.load_inputs(args.input_dir)
@@ -200,7 +212,8 @@ def run(args):
                         dtype="float32 evaluator; float64 PCA coordinates", timestamp=datetime.now(timezone.utc).isoformat(),
                         feasible_rule="all 12 affine q coordinates in [0,1]; no clip; invalid loss is NaN",
                         replay_tolerance=dict(rtol=LOSS_RTOL, atol=LOSS_ATOL),
-                        differentiation="disabled; JAX grad/VJP/JVP and Adam guarded; image callback rejects need_grad=True",
+                        differentiation="only existing Allen-Cahn local-energy grad allowed; loss gradients/VJP/JVP/Adam forbidden; image callback rejects need_grad=True",
+                        guard_counts=guard_counts,
                         trajectory_3d="height interpolation only inside grid cells with four valid evaluated corners")
         save_json(args.output_dir / "config.json", metadata)
         print(json.dumps(dict(event="forward_ready", gpu=gpu, logical_gpu=str(jax.devices("gpu")[0]), seed=metadata["seed"])), flush=True)
