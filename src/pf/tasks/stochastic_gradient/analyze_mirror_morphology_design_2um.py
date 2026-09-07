@@ -29,7 +29,7 @@ def validate_run(run_dir, *, complete):
     states = [mirror.read(run_dir / f"numpy/u{u:02d}.npz") for u in indices]
     optimizer = optax.adam(LEARNING_RATE, **ADAM)
     optimizer_state = optimizer.init(jnp.asarray(states[0]["q"]))
-    expected_q = mirror.initial_q()
+    expected_q = mirror.initial_q(controls["basis_matrix"].shape[1])
     for u, state in enumerate(states):
         np.testing.assert_array_equal(state["q"], expected_q)
         if int(state["update"]) != u or int(state["adam_count"]) != u:

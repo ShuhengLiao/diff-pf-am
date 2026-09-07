@@ -32,13 +32,14 @@ def test_source_projection_retains_full_native_xz(tmp_path):
         small_morphology(tmp_path / "source.npz")
 
 
-def test_power_mapping_and_image_chain_scale():
-    basis = mirror.basis_data()["basis_matrix"]
-    for q, expected in ((np.zeros(12, np.float32), 0.), (np.ones(12, np.float32), 800.), (mirror.initial_q(), 150.)):
+@pytest.mark.parametrize("num_coefficients", [12, 100])
+def test_power_mapping_and_image_chain_scale(num_coefficients):
+    basis = mirror.basis_data(num_coefficients)["basis_matrix"]
+    for q, expected in ((np.zeros(num_coefficients, np.float32), 0.), (np.ones(num_coefficients, np.float32), 800.), (mirror.initial_q(num_coefficients), 150.)):
         actual = np.asarray(mirror.power_from_q(basis, jnp.asarray(q)))
         assert actual.shape == (134,) and actual.dtype == np.float32
         np.testing.assert_allclose(actual, expected, rtol=0, atol=mirror.POWER_ATOL_W)
-    jacobian = jax.jacrev(lambda q: mirror.power_from_q(basis, q))(jnp.asarray(mirror.initial_q()))
+    jacobian = jax.jacrev(lambda q: mirror.power_from_q(basis, q))(jnp.asarray(mirror.initial_q(num_coefficients)))
     np.testing.assert_allclose(jacobian, 800. * basis, rtol=1.e-6, atol=1.e-6)
 
 
@@ -118,13 +119,14 @@ def test_clip_keeps_moments_and_checkpoint_continues_same_adam(tmp_path):
         np.testing.assert_array_equal(a, b)
 
 
-def test_fifty_updates_and_terminal_archive_audit(tmp_path):
+@pytest.mark.parametrize("num_coefficients", [12, 100])
+def test_fifty_updates_and_terminal_archive_audit(tmp_path, num_coefficients):
     for folder in ("reports", "numpy/morphology", "checkpoints"):
         (tmp_path / folder).mkdir(parents=True)
-    controls = mirror.basis_data()
+    controls = mirror.basis_data(num_coefficients)
     run.base._atomic_savez(tmp_path / "numpy/controller.npz", **controls, power_scale_W=np.asarray(800., np.float32))
     optimizer = optax.adam(run.LEARNING_RATE, **run.ADAM)
-    q = jnp.asarray(mirror.initial_q())
+    q = jnp.asarray(mirror.initial_q(num_coefficients))
     state = optimizer.init(q)
     rows = []
     for u in range(51):
@@ -132,7 +134,7 @@ def test_fifty_updates_and_terminal_archive_audit(tmp_path):
                      power_scale_W=np.asarray(800., np.float32), adam_count=np.asarray(state[0].count),
                      adam_mu=np.asarray(state[0].mu), adam_nu=np.asarray(state[0].nu), gradient_evaluated=np.asarray(u < 50))
         if u < 50:
-            gradient = jnp.asarray(np.sin(np.arange(12) + u), jnp.float32)
+            gradient = jnp.asarray(np.sin(np.arange(num_coefficients) + u), jnp.float32)
             saved["gradient_q"] = np.asarray(gradient)
         run.base._atomic_savez(tmp_path / f"numpy/u{u:02d}.npz", **saved)
         if u in mirror.MILESTONES:
@@ -150,7 +152,7 @@ def test_fifty_updates_and_terminal_archive_audit(tmp_path):
     run.base._atomic_csv(tmp_path / "reports/states.csv", rows, ("update",))
     states, _, _ = validate_run(tmp_path, complete=True)
     assert len(states) == 51 and "gradient_q" not in states[-1]
-    invalid = dict(states[-1], gradient_q=np.zeros(12, np.float32))
+    invalid = dict(states[-1], gradient_q=np.zeros(num_coefficients, np.float32))
     run.base._atomic_savez(tmp_path / "numpy/u50.npz", **invalid)
     with pytest.raises(RuntimeError, match="terminal gradient"):
         validate_run(tmp_path, complete=True)

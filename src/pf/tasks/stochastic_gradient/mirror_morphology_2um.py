@@ -23,14 +23,14 @@ def read(path):
         return {key: archive[key] for key in archive.files}
 
 
-def basis_data():
+def basis_data(num_coefficients=12):
     from src.pf.tasks.stochastic_gradient.diagnose_bspline_time_control_2um import _build_basis
-    tau, knots, basis, greville = _build_basis()
+    tau, knots, basis, greville = _build_basis(num_coefficients)
     return dict(basis_tau=tau, knots=knots, basis_matrix=basis.astype(np.float32), greville=greville)
 
 
-def initial_q():
-    return np.full(12, INITIAL_POWER_W / POWER_SCALE_W, np.float32)
+def initial_q(num_coefficients=12):
+    return np.full(num_coefficients, INITIAL_POWER_W / POWER_SCALE_W, np.float32)
 
 
 def power_from_q(basis, q):

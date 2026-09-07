@@ -105,7 +105,7 @@ def capture(args, exp, visual, update, q, value, aux, runtime, thermal, gradient
                  spacing_mm=np.asarray(exp["problem"]["config"].spacing, np.float64),
                  fired=np.asarray(aux["fired"]), blocked=np.asarray(aux["blocked"]),
                  **{key: np.asarray(aux[key]) for key in (*visual.names, *geometry.HEALTH)})
-    shared.validate_small_state(state, exp["problem"]["bank"].site_linear_indices.shape)
+    shared.validate_small_state(state, exp["problem"]["bank"].site_linear_indices.shape, num_coefficients=q.size)
     base._atomic_savez(args.output_dir / "numpy" / f"u{update:02d}.npz", **state)
     return state, row
 

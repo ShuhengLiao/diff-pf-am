@@ -78,7 +78,7 @@ def save_checkpoint(path, q, optimizer_state, u, loss, config):
         field_schema_json=np.asarray(json.dumps(schema)), **fields)
 
 
-def build_experiment(args, target, visual):
+def build_experiment(args, target, visual, *, num_coefficients=12):
     import jax
     import jax.numpy as jnp
     from src.pf.orientations import build_orientation_bank
@@ -91,9 +91,10 @@ def build_experiment(args, target, visual):
     for key, value in frozen["loss_settings"].items():
         if visual.metadata[key] != value:
             raise RuntimeError(f"STOP: visual setting changed: {key}")
-    controls = mirror.basis_data()
+    controls = mirror.basis_data(num_coefficients)
     with np.load(args.input_dir / "forward/controls/power_fit.npz", allow_pickle=False) as saved:
-        np.testing.assert_array_equal(controls["basis_matrix"], saved["basis_matrix"].astype(np.float32))
+        np.testing.assert_array_equal(mirror.basis_data()["basis_matrix"], saved["basis_matrix"].astype(np.float32))
+        np.testing.assert_array_equal(controls["basis_tau"], saved["basis_tau"])
     candidate, _, provenance = build_different_init_problems(args.input_dir / "seed2_raster.tesr")
     for name in ("crn", "initial", "target"):
         actual = base._jsonable({k: v for k, v in provenance[name].items() if k != "path"})
@@ -120,7 +121,7 @@ def build_experiment(args, target, visual):
                            maximum_opportunities=result["maximum_opportunities"],
                            **{key: result[key] for key in reference.HEALTH})
 
-    q0 = jnp.asarray(mirror.initial_q())
+    q0 = jnp.asarray(mirror.initial_q(num_coefficients))
     wd.event("building", physical_gpu=args.physical_gpu, power_scale_W=mirror.POWER_SCALE_W)
     forward = jax.jit(objective).lower(q0).compile()
     gradient = jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(q0).compile()
@@ -162,7 +163,7 @@ def save_morphology(args, exp, state, eta, *, milestone, best):
     wd.event("morphology_saved", update=u, milestone=milestone, best=best, thermal_seconds=seconds)
 
 
-def run(args):
+def run(args, *, num_coefficients=12, frozen_scales=None, startup_smoke=None):
     import jax
     import jax.numpy as jnp
     import optax
@@ -175,16 +176,21 @@ def run(args):
     target_path = args.target_dir / "numpy/mirror_target.npz"
     target = mirror.read(target_path)
     mirror.validate_target(target)
-    visual = InitialNormalizedLoss(target["boundary"][None], args.output_dir / "reports/normalization.json")
+    if frozen_scales is None:
+        visual = InitialNormalizedLoss(target["boundary"][None], args.output_dir / "reports/normalization.json")
+    else:
+        visual = wd.LocalWassersteinDensity(target["boundary"][None], frozen_scales)
+        base._atomic_json(args.output_dir / "reports/normalization.json", dict(scales=visual.scales,
+            source="frozen 12D formal run configuration", reference_config=str(args.reference_config), extra_pf_calls=0))
     config = dict(source_commit=args.source_commit, target_archive=str(target_path),
         source_provenance=json.loads(str(target["provenance_json"])), target_kind="synthetic morphology target",
         input_dir=str(args.input_dir), physical_gpu=args.physical_gpu, physics=reference.PHYSICS,
-        initial=dict(seed=2, q=mirror.initial_q().tolist(), power_W=mirror.INITIAL_POWER_W),
-        controller=dict(dof=12, bins=134, power_scale_W=mirror.POWER_SCALE_W, mapping="P=800*(B@q)", clip=[0., 1.]),
+        initial=dict(seed=2, q=mirror.initial_q(num_coefficients).tolist(), power_W=mirror.INITIAL_POWER_W),
+        controller=dict(dof=num_coefficients, bins=134, power_scale_W=mirror.POWER_SCALE_W, mapping="P=800*(B@q)", clip=[0., 1.]),
         optimizer=dict(name="Adam", beta1=ADAM["b1"], beta2=ADAM["b2"], epsilon=ADAM["eps"],
                        learning_rate_q=LEARNING_RATE, updates=mirror.N_UPDATES, fresh=True, retain_moments_after_clip=True),
         loss=dict(fixed_bbox=list(mirror.BBOX), boundary_beta=10., vertical_flip=True,
-                  formula="WD/WD0 + density/density0", normalization=None), visual_loss=visual.metadata,
+                  formula="WD/WD0 + density/density0", normalization=visual.scales), visual_loss=visual.metadata,
         morphology_updates=list(mirror.MILESTONES), best_definition="minimum total; earliest tie",
         independent_metrics=dict(boundary_mse="native 101x499 canvas", melt="hard ROI IoU/Dice, evaluation only"),
         environment={key: os.environ.get(key) for key in ("JAX_ENABLE_X64", "JAX_PLATFORMS", "CUDA_VISIBLE_DEVICES",
@@ -198,16 +204,24 @@ def run(args):
         base._atomic_json(args.output_dir / "reports/summary.json", summary)
     base._atomic_json(args.output_dir / "reports/run_config.json", config)
     persist()
-    exp = build_experiment(args, target, visual)
+    exp = build_experiment(args, target, visual, num_coefficients=num_coefficients)
     provenance = exp["source_metadata"]
     config["candidate_inputs"] = dict(seed2_initial=provenance["initial"],
                                      seed1_reference=provenance["target"], crn=provenance["crn"])
     base._atomic_savez(args.output_dir / "numpy/controller.npz", **exp["controls"],
                        power_scale_W=np.asarray(mirror.POWER_SCALE_W, np.float32))
+    base._atomic_json(args.output_dir / "reports/run_config.json", config)
+    if startup_smoke is not None:
+        summary.update(stage="smoke", smoke_forward_calls=0, smoke_value_gradient_calls=0)
+        persist()
+        startup_smoke(args, exp, visual, summary, persist)
     thermal = wd.thermal_functions(exp)
-    q = jnp.asarray(mirror.initial_q())
+    q = jnp.asarray(mirror.initial_q(num_coefficients))
     optimizer = optax.adam(LEARNING_RATE, **ADAM)
     optimizer_state = optimizer.init(q)
+    if startup_smoke is not None:
+        wd.event("formal_fresh_start", dof=num_coefficients, adam_count=int(optimizer_state[0].count),
+                 q_min=float(q.min()), q_mean=float(q.mean()), q_max=float(q.max()))
     rows, updates = [], []
     best_loss, best_update = float("inf"), 0
     for u in range(mirror.N_UPDATES + 1):
@@ -231,7 +245,8 @@ def run(args):
             raise RuntimeError(f"STOP: nonfinite state metrics u{u}")
         if state["power_W"].min() < -mirror.POWER_ATOL_W or state["power_W"].max() > mirror.POWER_SCALE_W + mirror.POWER_ATOL_W:
             raise RuntimeError("STOP: power mapping outside configured bounds")
-        row.update(adam_count=int(optimizer_state[0].count), q_at_zero_count=int(np.count_nonzero(np.asarray(q) == 0)),
+        row.update(q_min=float(np.min(q)), q_mean=float(np.mean(q)), q_max=float(np.max(q)),
+                   adam_count=int(optimizer_state[0].count), q_at_zero_count=int(np.count_nonzero(np.asarray(q) == 0)),
                    q_at_one_count=int(np.count_nonzero(np.asarray(q) == 1)),
                    power_at_zero_count=int(np.count_nonzero(state["power_W"] <= mirror.POWER_ATOL_W)),
                    power_at_upper_count=int(np.count_nonzero(state["power_W"] >= mirror.POWER_SCALE_W - mirror.POWER_ATOL_W)),
@@ -249,7 +264,7 @@ def run(args):
         if int(state["adam_count"]) != u:
             raise RuntimeError("STOP: state and Adam count disagree")
         if u == 0:
-            np.testing.assert_array_equal(state["q"], mirror.initial_q())
+            np.testing.assert_array_equal(state["q"], mirror.initial_q(num_coefficients))
             np.testing.assert_allclose(state["power_W"], mirror.INITIAL_POWER_W, rtol=0, atol=mirror.POWER_ATOL_W)
             np.testing.assert_allclose([value, row["wd_normalized"], row["density_normalized"]], [2., 1., 1.], rtol=1.e-5, atol=1.e-6)
             config["loss"]["normalization"] = visual.scales
@@ -274,7 +289,8 @@ def run(args):
                        best_update=best_update, best_loss=best_loss, software_valid=True)
         persist()
         wd.event("state", update=u, total=float(value), best_update=best_update, **{k:row[k] for k in
-            ("wd_raw", "wd_normalized", "density_raw", "density_normalized", "P_front_mean", "P_back_mean",
+            ("wd_raw", "wd_normalized", "density_raw", "density_normalized", "q_gradient_l2",
+             "P_min", "P_mean", "P_max", "q_min", "q_mean", "q_max", "P_front_mean", "P_back_mean",
              "mirror_melt_iou", "mirror_melt_dice", "boundary_mse", "power_at_zero_count", "power_at_upper_count")})
         if u == 1:
             direction_path = args.output_dir / "reports/initial_direction.json"
