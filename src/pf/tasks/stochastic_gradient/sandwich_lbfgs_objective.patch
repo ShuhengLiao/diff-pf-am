@@ -1,0 +1,11 @@
+--- a/src/pf/tasks/stochastic_gradient/run_sandwich_100d_10step_2um.py
++++ b/src/pf/tasks/stochastic_gradient/run_sandwich_100d_10step_2um.py
+@@ -63,7 +63,7 @@
+     gradient = jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(q0).compile()
+     colors = np.asarray(build_orientation_bank(int(problem["config"].num_orientations), seed=1).ipf_z_colors)
+     return dict(problem=problem, shape=mirror.SHAPE, controls=controls,
+-                forward_compiled=forward, gradient_compiled=gradient, full_maximum=maximum,
++                forward_compiled=forward, gradient_compiled=gradient, full_maximum=maximum, objective=objective,
+                 source_metadata=provenance, colors=colors,
+                 liquidus_temperature=problem["config"].nucleation.liquidus_temperature)
+ 
