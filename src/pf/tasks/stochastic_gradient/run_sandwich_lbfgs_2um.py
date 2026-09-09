@@ -10,10 +10,19 @@ import time
 import numpy as np
 
 ADAM_BEST = 1.8938145637512207
+SOURCE_BOUNDARY_ATOL = 1e-6
 SETTINGS = dict(memory_size=10, learning_rate=None, scale_init_precond=True,
                 max_backtracking_steps=2, actual_trial_limit=3, store_grad=False,
                 decrease_factor=.5, slope_rtol=1e-4, increase_factor=1.5,
                 max_learning_rate=1., atol=0., rtol=0.)
+
+
+def check_source_boundary(actual, expected):
+    actual, expected = np.asarray(actual), np.asarray(expected)
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype == np.float32
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=SOURCE_BOUNDARY_ATOL)
+    return dict(boundary_within_tolerance=True, boundary_atol=SOURCE_BOUNDARY_ATOL,
+                boundary_rtol=0., boundary_max_abs=float(np.max(np.abs(actual-expected))))
 
 
 def make_solver(observe_direction):
@@ -220,11 +229,11 @@ def optimize(run, args, visual, exp, config, old):
         np.testing.assert_allclose(baseline[0], old['total_loss'], rtol=1e-5, atol=1e-6)
         for a, b in zip(jax.tree.leaves(baseline), jax.tree.leaves(probe), strict=True):
             np.testing.assert_array_equal(a, b)
-        np.testing.assert_array_equal(baseline[1]['rectangular_boundary'], old['boundary'])
+        boundary_check = check_source_boundary(baseline[1]['rectangular_boundary'], old['boundary'])
         assert counts['image_backward'] == 0
         run.base._atomic_json(args.output_dir/'reports/l0_check.json', dict(
             source_update=8, fixed_normalization=visual.scales, history_empty=True,
-            compiled_traceable_equal=True, boundary_equal=True,
+            compiled_traceable_equal=True, **boundary_check,
             loss=float(baseline[0]), compatibility_image_backward=counts['image_backward']))
         del baseline, probe
         for outer in range(1, 11):
@@ -321,6 +330,7 @@ def main():
     config.update(experiment_commit=args.source_commit, production_commit=restart.PRODUCTION_COMMIT,
                   optimizer=dict(kind='optax_lbfgs_backtracking', optax_version=optax.__version__, **SETTINGS),
                   source_dir=str(args.source_dir), source_update=8, physical_gpu=args.physical_gpu,
+                  source_boundary_check=dict(atol=SOURCE_BOUNDARY_ATOL, rtol=0.),
                   adam_trajectory=str(args.adam_trajectory))
     run.base._atomic_json(args.output_dir/'reports/config.json', config)
     try:

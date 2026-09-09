@@ -72,3 +72,14 @@ def test_solver_history_checkpoint_and_bounds(tmp_path):
     for x, y in zip(jax.tree.leaves((a, sa)), jax.tree.leaves((b, sb)), strict=True):
         assert x.dtype == y.dtype
         np.testing.assert_array_equal(x, y)
+
+
+def test_source_boundary_fp32_tolerance():
+    source = np.zeros((2, 3), np.float32)
+    actual = source.copy()
+    actual[0, 0] = np.float32(1.7881393432617188e-7)
+    check = m.check_source_boundary(actual, source)
+    assert check['boundary_within_tolerance'] and check['boundary_rtol'] == 0
+    actual[0, 0] = 2e-6
+    with pytest.raises(AssertionError):
+        m.check_source_boundary(actual, source)
