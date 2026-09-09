@@ -44,6 +44,21 @@ def make_solver(observe_direction):
         search.init, update))
 
 
+
+def trial_value_fn(objective, begin, finish):
+    """Count/save the candidate before PF, including trials that fail inside PF/loss."""
+    import jax
+    from jax.experimental import io_callback
+
+    def evaluate(candidate):
+        candidate = io_callback(begin, jax.ShapeDtypeStruct(candidate.shape, candidate.dtype),
+                                candidate, ordered=True)
+        value, aux = objective(candidate)
+        return io_callback(finish, jax.ShapeDtypeStruct((), value.dtype),
+                           candidate, value, aux, ordered=True)
+    return evaluate
+
+
 def step_status(search_state, candidate):
     if not np.isfinite(float(search_state.value)) or not np.isfinite(candidate).all():
         return 'nonfinite'
@@ -128,7 +143,7 @@ def optimize(run, args, visual, exp, config, old):
     import optax
 
     started = time.monotonic()
-    counts = dict(trial_forward=0, backward=0, image_backward=0,
+    counts = dict(trial_forward=0, trial_forward_completed=0, backward=0, image_backward=0,
                   compatibility_forward=0, thermal_slice=0, thermal_full=0)
     rows, trials, steps = [], [], []
     observed = dict(direction=None, last=None, outer=0, trial=0)
@@ -142,6 +157,8 @@ def optimize(run, args, visual, exp, config, old):
 
     def direction_observer(direction):
         observed['direction'] = np.asarray(direction).copy()
+        run.base._atomic_savez(args.output_dir/f'numpy/direction_l{observed["outer"]:02d}.npz',
+                               direction=observed['direction'], gradient_q=observed['gradient'])
         return np.asarray(direction)
 
     solver = make_solver(direction_observer)
@@ -163,23 +180,29 @@ def optimize(run, args, visual, exp, config, old):
         if steps:
             run.base._atomic_csv(args.output_dir/'reports/outer_iterations.csv', steps, tuple(steps[0]))
 
-    def observe_trial(candidate, value, aux):
+    def begin_trial(candidate):
         counts['trial_forward'] += 1
         observed['trial'] += 1
+        run.base._atomic_savez(args.output_dir/f'numpy/trial_l{observed["outer"]:02d}_{observed["trial"]:02d}.npz',
+                               q=np.asarray(candidate))
+        trials.append(dict(outer_iteration=observed['outer'], trial=observed['trial'],
+                           status='started', total_loss=None, wd_raw=None, density_raw=None,
+                           q_min=float(np.min(candidate)), q_max=float(np.max(candidate)),
+                           cumulative_forward=counts['trial_forward'],
+                           cumulative_backward=counts['backward'], wall_seconds=time.monotonic()-started))
+        persist()
+        return np.asarray(candidate)
+
+    def observe_trial(candidate, value, aux):
+        counts['trial_forward_completed'] += 1
         observed['last'] = (np.asarray(candidate).copy(), np.asarray(value),
                             jax.tree.map(lambda a: np.asarray(a).copy(), aux))
-        trials.append(dict(outer_iteration=observed['outer'], trial=observed['trial'],
-                           total_loss=float(value), wd_raw=float(aux['wd_raw']),
-                           density_raw=float(aux['density_raw']), q_min=float(np.min(candidate)),
-                           q_max=float(np.max(candidate)), cumulative_forward=counts['trial_forward'],
-                           cumulative_backward=counts['backward'], wall_seconds=time.monotonic()-started))
+        trials[-1].update(status='completed', total_loss=float(value), wd_raw=float(aux['wd_raw']),
+                          density_raw=float(aux['density_raw']), wall_seconds=time.monotonic()-started)
         persist()
         return np.asarray(value, np.float32)
 
-    def value_fn(candidate):
-        value, aux = exp['objective'](candidate)
-        return io_callback(observe_trial, jax.ShapeDtypeStruct((), jnp.float32),
-                           candidate, value, aux, ordered=True)
+    value_fn = trial_value_fn(exp['objective'], begin_trial, observe_trial)
 
     def capture(index, value, aux, seconds, gradient=None, incoming=None):
         nonlocal best_loss, best_index
@@ -251,7 +274,11 @@ def optimize(run, args, visual, exp, config, old):
             else:
                 np.testing.assert_allclose(value, rows[-1]['total_loss'], rtol=1e-6, atol=1e-7)
             del aux, result
-            observed.update(outer=outer, trial=0, last=None, direction=None)
+            run.base._atomic_savez(args.output_dir/f'numpy/gradient_l{outer-1:02d}.npz',
+                                   q=np.asarray(q), gradient_q=np.asarray(gradient), loss=np.asarray(value))
+            if not np.isfinite(gradient).all():
+                raise RuntimeError('Nonfinite production gradient')
+            observed.update(outer=outer, trial=0, last=None, direction=None, gradient=np.asarray(gradient))
             summary['stage'] = 'line_search'
             persist()
             before_trial_image = counts['image_backward']
@@ -295,6 +322,8 @@ def optimize(run, args, visual, exp, config, old):
         summary['finished'] = True
         persist()
     except Exception as e:
+        if trials and trials[-1]['status'] == 'started':
+            trials[-1]['status'] = 'failed'
         summary.update(stage='error', finished=True, error=f'{type(e).__name__}: {e}')
         persist()
         raise

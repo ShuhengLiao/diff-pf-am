@@ -83,3 +83,22 @@ def test_source_boundary_fp32_tolerance():
     actual[0, 0] = 2e-6
     with pytest.raises(AssertionError):
         m.check_source_boundary(actual, source)
+
+
+def test_failed_trial_is_counted_before_loss():
+    events = []
+    def begin(q):
+        events.append('begin')
+        return np.asarray(q)
+    def fail(q):
+        raise RuntimeError('nonfinite test loss')
+    def objective(q):
+        value = io_callback(fail, jax.ShapeDtypeStruct((), q.dtype), q, ordered=True)
+        return value, {}
+    def finish(q, value, aux):
+        events.append('finish')
+        return np.asarray(value)
+    fn = m.trial_value_fn(objective, begin, finish)
+    with pytest.raises(Exception, match='nonfinite test loss'):
+        jax.block_until_ready(jax.jit(fn)(jnp.ones(2, dtype=jnp.float32)))
+    assert events == ['begin']
