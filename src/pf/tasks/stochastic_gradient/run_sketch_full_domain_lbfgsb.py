@@ -215,7 +215,9 @@ def optimize(run, args, exp, visual, config, old):
         value, aux, _, _ = observed['gradient_result']
         np.testing.assert_allclose(value, 1., rtol=1e-6, atol=1e-7)
         assert aux['boundary_full'].shape == BOUNDARY_SHAPE
-        reference_boundary = np.asarray(full_boundary(jnp.asarray(old['eta_xz'])))
+        # Match the compiled production projection: eager FP32 primitives differ
+        # by 1.0125e-6 even on the identical retained u0 eta (pixel 38, 326).
+        reference_boundary = np.asarray(jax.jit(full_boundary)(jnp.asarray(old['eta_xz'])))
         np.testing.assert_allclose(aux['boundary_full'], reference_boundary, rtol=0, atol=1e-6)
         assert int(state.num_updates) == 0 and gradients() == 1 and visual.freeze_count == 1
         config['loss']['WD0_full'] = visual.scales['wd0']
