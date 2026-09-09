@@ -14,9 +14,9 @@ from sandwich_full_domain import (BOUNDARY_SHAPE, EXTENT, DOMAIN_STATEMENT,
 
 SETTINGS = dict(history_size=10, theta=1., use_gamma=True, maxiter=50,
                 linesearch_init='increase', increase_factor=1.5, min_stepsize=1e-6,
-                max_stepsize=1., tol=1e-3, jit=False, implicit_diff=False,
-                stop_if_linesearch_fails=True)
-SEARCH = dict(condition='armijo', maxiter=5, decrease_factor=.5,
+                max_stepsize=1., tol=0., jit=False, implicit_diff=False,
+                stop_if_linesearch_fails=True, restart_if_linesearch_fails=True)
+SEARCH = dict(condition='armijo', maxiter=20, decrease_factor=.5,
               max_stepsize=1., c1=1e-4, tol=0., jit=False)
 
 
@@ -54,6 +54,8 @@ def optimize(run, args, exp, visual, config, old):
     import jax.numpy as jnp
 
     started = time.monotonic()
+    np.testing.assert_array_equal(old['q'], np.full(100, .1875, np.float32))
+    np.testing.assert_allclose(old['power_W'], 150., rtol=0, atol=1e-4)
     q = jnp.asarray(old['q'])
     bounds = (jnp.zeros_like(q), jnp.ones_like(q))
     state = None
@@ -111,10 +113,13 @@ def optimize(run, args, exp, visual, config, old):
         x = check_q(candidate)
         counts['trial_forward'] += 1
         number = counts['trial_forward'] - observed['forward_before']
-        if number > 5:
-            raise RuntimeError('STOP: sixth line-search trial requested')
+        if number > 2*SEARCH['maxiter']:
+            raise RuntimeError('STOP: more than two bounded line searches requested')
+        restart = number > SEARCH['maxiter']
+        search_trial = number-SEARCH['maxiter'] if restart else number
         trials.append(dict(outer=observed['outer'], trial=number,
-            stepsize=observed['alpha0'] * .5**(number-1), status='started',
+            search='restart' if restart else 'normal', search_trial=search_trial,
+            stepsize=(1. if restart else observed['alpha0']) * .5**(search_trial-1), status='started',
             total_loss=None, wd_raw=None, density_raw=None,
             q_min=float(x.min()), q_max=float(x.max()), q38=float(x[37]),
             cumulative_trial_forward=counts['trial_forward'],
@@ -172,16 +177,19 @@ def optimize(run, args, exp, visual, config, old):
             near_bound_count=int(((x <= eps) | (x >= 1-eps)).sum()),
             projected_gradient_error=float(state.error),
             history_size=min(int(state.num_updates), SETTINGS['history_size']),
-            positive_curvature_pairs=int(state.num_updates),
+            positive_curvature_pairs=sum(int(s['pair_kept']) for s in steps),
             accepted_stepsize=None if incoming is None else incoming['accepted_stepsize'],
             forward_trials=0 if incoming is None else incoming['forward_trials'],
             curvature_sy=None if incoming is None else incoming['curvature_sy'],
+            line_search_failed_before_accept=False if incoming is None else incoming['line_search_failed_before_accept'],
+            history_reset=False if incoming is None else incoming['history_reset'],
+            restart_trial_count=0 if incoming is None else incoming['restart_trial_count'],
             other_controls_delta_l2=0. if incoming is None else incoming['other_controls_delta_l2'],
             cumulative_trial_forward=counts['trial_forward'], cumulative_backward=gradients(),
             cumulative_objective_forward=counts['trial_forward']+gradients(),
             best_loss_so_far=summary['best_loss'], best_raw_wd_so_far=summary['best_raw_wd'],
             best_iteration_so_far=summary['best_iteration'],
-            skipped_curvature_pairs=index-int(state.num_updates), wall_seconds=time.monotonic()-started)
+            skipped_curvature_pairs=sum(int(s['accepted'] and not s['pair_kept']) for s in steps), wall_seconds=time.monotonic()-started)
         rows.append(row)
         run.base._atomic_savez(args.output_dir/f'numpy/w{index:02d}.npz', **saved)
         for name in ['latest'] + (['best'] if improved or index == 0 else []):
@@ -202,8 +210,8 @@ def optimize(run, args, exp, visual, config, old):
                        state_role=np.asarray('initial' if name == 'w00' else
                                              'best' if name == 'best' else 'final')))
         summary.update(accepted_updates=index, final_loss=float(state.value), final_raw_wd=float(aux['wd_raw']),
-                       skipped_curvature_pairs=index-int(state.num_updates),
-                       history_size=row['history_size'], positive_curvature_pairs=int(state.num_updates))
+                       skipped_curvature_pairs=sum(int(s['accepted'] and not s['pair_kept']) for s in steps),
+                       history_size=row['history_size'], positive_curvature_pairs=sum(int(s['pair_kept']) for s in steps))
         persist()
         print(json.dumps(dict(iteration=f'w{index}', total=float(state.value),
                               best=summary['best_loss'], counts=counts)), flush=True)
@@ -214,8 +222,9 @@ def optimize(run, args, exp, visual, config, old):
         state = solver.init_state(q, bounds)
         value, aux, _, _ = observed['gradient_result']
         np.testing.assert_allclose(value, 1., rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(aux['power_W'], 150., rtol=0, atol=1e-4)
         assert aux['boundary_full'].shape == BOUNDARY_SHAPE
-        reference_boundary = np.asarray(full_boundary(jnp.asarray(old['eta_xz'])))
+        reference_boundary = np.asarray(jax.jit(full_boundary)(jnp.asarray(old['eta_xz'])))
         np.testing.assert_allclose(aux['boundary_full'], reference_boundary, rtol=0, atol=1e-6)
         assert int(state.num_updates) == 0 and gradients() == 1 and visual.freeze_count == 1
         config['loss']['WD0_full'] = visual.scales['wd0']
@@ -247,7 +256,8 @@ def optimize(run, args, exp, visual, config, old):
             candidate, next_state = solver.update(q, state, bounds)
             n = counts['trial_forward']-observed['forward_before']
             failed = bool(next_state.failed_linesearch)
-            assert 1 <= n <= 5
+            assert 1 <= n <= 2*SEARCH['maxiter']
+            assert n-int(next_state.restart_trial_count) <= SEARCH['maxiter']
             assert gradients()-before == int(not failed)
             assert int(next_state.num_fun_eval) == counts['trial_forward']+gradients()
             assert int(next_state.num_grad_eval) == gradients()
@@ -261,16 +271,24 @@ def optimize(run, args, exp, visual, config, old):
                 total_loss=float(next_state.value), accepted=not failed,
                 accepted_stepsize=None if failed else float(next_state.stepsize),
                 forward_trials=n, new_gradients=gradients()-before, curvature_sy=sy,
-                pair_kept=int(next_state.num_updates)>int(old_state.num_updates),
+                pair_kept=bool(not failed and sy > 0),
+                line_search_failed_before_accept=bool(next_state.line_search_failed_before_accept),
+                history_reset=bool(next_state.history_reset),
+                restart_trial_count=int(next_state.restart_trial_count),
                 q38_delta=float(delta[37]), other_controls_delta_l2=float(np.linalg.norm(np.delete(delta,37))),
                 history_size=min(int(next_state.num_updates),10), seconds=time.monotonic()-t0)
             steps.append(step)
             q, state = candidate, next_state
             if failed:
                 np.testing.assert_array_equal(q, old_q)
-                for field in ('value','grad','s_history','y_history','theta','num_updates','iter_num','stepsize','error'):
+                for field in ('value','grad','iter_num','error'):
                     np.testing.assert_array_equal(getattr(state,field), getattr(old_state,field))
-                summary.update(stage='stopped', stop_reason='line_search_failed')
+                assert int(state.num_updates) == 0 and float(state.theta) == SETTINGS['theta']
+                np.testing.assert_array_equal(state.s_history, 0.)
+                np.testing.assert_array_equal(state.y_history, 0.)
+                summary.update(stage='stopped', stop_reason='fresh-direction line-search stall',
+                               history_reset=bool(state.history_reset),
+                               restart_trial_count=int(state.restart_trial_count))
                 save_checkpoint(run, args.output_dir/'checkpoints/latest.npz', q, state, config)
                 break
             trials[-1]['status'] = 'accepted'
@@ -296,13 +314,13 @@ def optimize(run, args, exp, visual, config, old):
 
 def plot(run, args):
     import matplotlib.pyplot as plt
-    from src.pf.tasks.stochastic_gradient import analyze_sandwich_100d_2um as plots
+    from src.pf.tasks.stochastic_gradient.analyze_bspline_dists_region_vgg_2um import figure_style, save_figure
     from src.pf.calibration.boundary import hard_boundary_from_ids, EDGE_CENTERED_RENDERER
 
     paths = sorted((args.output_dir/'numpy').glob('w[0-9][0-9].npz'))
     if not paths:
         return
-    plots.style()
+    figure_style()
     states = [run.mirror.read(p) for p in paths]
     best = int(np.argmin([float(s['wd_raw']) for s in states]))
     target = run.mirror.read(args.target_archive)
@@ -324,52 +342,68 @@ def plot(run, args):
     for ax in axes:
         ax.set(xlim=(0,520),ylim=(0,100),xlabel='x (µm)',ylabel='z (µm)',
                xticks=(0,260,520),yticks=(0,50,100))
-    plots.save_figure(fig,axes,dest/'ipf_comparison.png')
+    save_figure(fig,axes,dest/'ipf_comparison.png')
     fig, axes = plt.subplots(2,1,figsize=(7,6))
     for ax,key,label in zip(axes,('wd_raw','wd_normalized'),('Full-domain WD','WD / WD0'),strict=True):
         ax.plot(range(len(states)),[float(s[key]) for s in states],marker='o')
         ax.set(xlabel='Accepted update',ylabel=label)
-    plots.save_figure(fig,axes,dest/'loss.png')
+    save_figure(fig,axes,dest/'loss.png')
     control = run.mirror.read(args.output_dir/'numpy/controller.npz')
     fig, ax = plt.subplots(figsize=(8,3.5))
     for i in sorted({0,best,len(states)-1}|set(range(10,len(states),10))):
-        ax.plot(control['time_active_s']*1e6,states[i]['power_W'],label=f'w{i}')
-    ax.set(xlabel='Scan time (µs)',ylabel='Power (W)',ylim=(0,800))
+        roles = [name for name, index in [('Initial 150 W',0),('Best',best),('Final',len(states)-1)] if index == i]
+        label = '/'.join(roles) + f' (u{i})' if roles else f'u{i}'
+        ax.plot(control['basis_tau'],states[i]['power_W'],label=label)
+    ax.set(xlabel='Normalized scan time',ylabel='Power (W)',ylim=(0,800))
     ax.legend(frameon=False,ncol=6)
-    plots.save_figure(fig,[ax],dest/'power.png')
+    save_figure(fig,[ax],dest/'power.png')
 
 
 def main():
-    import run_sandwich_best_restart_2um as restart
+    import importlib
+    import sys
 
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('production-code','source-dir','input-dir','target-archive','output-dir','jaxopt-source'):
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--source-commit',required=True)
     parser.add_argument('--jaxopt-commit',required=True)
+    parser.add_argument('--postprocess-only', action='store_true')
     parser.add_argument('--physical-gpu',type=int,default=1)
     args = parser.parse_args()
     started = time.monotonic()
-    run = restart.load_production(args.production_code)
+    sys.path.insert(0, str(args.production_code.resolve()))
+    run = importlib.import_module('src.pf.tasks.stochastic_gradient.run_mirror_morphology_design_2um')
+    assert Path(run.__file__).resolve().is_relative_to(args.production_code.resolve())
     import jax, jaxopt, optax, torch
     assert Path(jaxopt.__file__).resolve().is_relative_to(args.jaxopt_source.resolve())
+    if args.postprocess_only:
+        plot(run, args)
+        return
     assert not jax.config.jax_enable_x64 and jax.devices()[0].platform == 'gpu'
     assert os.environ['CUDA_VISIBLE_DEVICES'] == str(args.physical_gpu)
     args.output_dir.mkdir(parents=True,exist_ok=False)
     for name in ('reports','numpy/morphology','checkpoints','figures'):
         (args.output_dir/name).mkdir(parents=True)
-    source = json.loads((args.source_dir/'config.json').read_text())
-    old = run.mirror.read(args.source_dir/'u00.npz')
-    np.testing.assert_array_equal(old['q'],run.sandwich.initial_q())
+    source = json.loads((args.source_dir/'reports/run_config.json').read_text())
+    old = run.mirror.read(args.source_dir/'numpy/u00.npz')
+    with np.load(args.source_dir/'numpy/morphology/u00.npz', allow_pickle=False) as archive:
+        np.testing.assert_array_equal(archive['q'], old['q'])
+        shape = tuple(archive['shape_zyx'])
+        old['eta_xz'] = archive['eta'].reshape((*shape, -1))[:, int(archive['xz_index'])].copy()
+    np.testing.assert_array_equal(old['q'],run.mirror.initial_q(100))
     assert old['q'].dtype == np.float32 and int(old['update']) == 0
     assert source['physics'] == run.reference.PHYSICS
+    assert source['initial']['seed'] == 2
+    assert source['controller']['dof'] == 100
+    assert source['controller']['mapping'] == 'P=800*(B@q)'
     target = run.mirror.read(args.target_archive)
     validate_target(target)
     visual = make_visual(run,target,args.output_dir/'reports/normalization.json')
-    config = dict(experiment_commit=args.source_commit,production_commit=restart.PRODUCTION_COMMIT,
+    config = dict(experiment_commit=args.source_commit,production_commit=source['source_commit'],
         target_extension_commit='32e2c62',target_archive=str(args.target_archive),
         target_provenance=json.loads(str(target['provenance_json'])),
-        source_dir=str(args.source_dir),source_state='Original Sandwich u0',
+        source_dir=str(args.source_dir),source_state='Original unified seed-2 150 W u0; Sandwich target',
         physical_gpu=args.physical_gpu,physics=source['physics'],controller=source['controller'],
         initial=source['initial'],jaxopt_import=str(Path(jaxopt.__file__).resolve()),
         jaxopt_commit=args.jaxopt_commit,visual_loss=visual.metadata,
@@ -387,7 +421,7 @@ def main():
                           candidate_shape=list(BOUNDARY_SHAPE),target_shape=list(BOUNDARY_SHAPE))),flush=True)
     try:
         exp = build_experiment(run,args,target,visual)
-        control = run.mirror.read(args.source_dir/'controller.npz')
+        control = run.mirror.read(args.source_dir/'numpy/controller.npz')
         for key,value in exp['controls'].items():
             np.testing.assert_array_equal(value,control[key])
         run.base._atomic_savez(args.output_dir/'numpy/controller.npz',**control)

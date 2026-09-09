@@ -116,7 +116,7 @@ def build_experiment(run, args, target, visual):
 
     frozen = json.loads((args.input_dir/'forward/reports/run_config.json').read_text())
     assert frozen['physics'] == run.reference.PHYSICS
-    controls = run.sandwich.controls()
+    controls = run.mirror.basis_data(100)
     candidate, _, provenance = build_different_init_problems(args.input_dir/'seed2_raster.tesr')
     for name in ('crn', 'initial', 'target'):
         actual = run.base._jsonable({k:v for k,v in provenance[name].items() if k != 'path'})
@@ -138,7 +138,7 @@ def build_experiment(run, args, target, visual):
             maximum_opportunities=result['maximum_opportunities'],
             **{k:result[k] for k in run.reference.HEALTH})
 
-    q0 = jnp.asarray(run.sandwich.initial_q())
+    q0 = jnp.asarray(run.mirror.initial_q(100))
     forward = jax.jit(objective).lower(q0).compile()
     gradient = jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(q0).compile()
     colors = np.asarray(build_orientation_bank(20, seed=1).ipf_z_colors)
@@ -168,6 +168,6 @@ def capture_state(run, exp, visual, index, q, value, aux, seconds, gradient):
         **{k:float(aux[k]) for k in visual.names},
         P_min=float(power.min()), P_max=float(power.max()), P_mean=float(power.mean()),
         state_runtime_seconds=seconds, q_gradient_l2=float(np.linalg.norm(gradient)),
-        **run.sandwich.power_diagnostics(power, exp['controls']))
+        P_front_mean=float(power[:67].mean()), P_back_mean=float(power[67:].mean()))
     row.update({f'q_{i:02d}':float(v) for i,v in enumerate(q,1)})
     return state, row
