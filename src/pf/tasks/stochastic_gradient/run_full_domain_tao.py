@@ -110,15 +110,15 @@ def main():
     write_json(out/'config.json', e.metadata)
     print(json.dumps(dict(stage='initialization_passed', task=args.task, raw_wd=raw,
         normalized_wd=value, gradient_finite=True, G=1, F=0)), flush=True)
-    best_raw, best_update = np.inf, 0
+    best_raw, best_value, best_update = np.inf, np.inf, 0
 
     def on_model(evaluator, row):
-        nonlocal best_raw, best_update
+        nonlocal best_raw, best_value, best_update
         point = evaluator.points[row['point_id']]
         index = row['model_update']
         improved = point['raw_wd'] < best_raw
         if improved:
-            best_raw, best_update = point['raw_wd'], index
+            best_raw, best_value, best_update = point['raw_wd'], point['value'], index
         source = next(path for q, path in gradient_archives if np.array_equal(q, point['q']))
         saved = run.mirror.read(source)
         before = time.monotonic()
@@ -129,16 +129,18 @@ def main():
         counts['thermal_seconds'] += time.monotonic()-before
         saved.update(update=np.asarray(index, np.int32), total_loss=np.asarray(point['value'], np.float32),
             wd_raw=np.asarray(point['raw_wd'], np.float32), wd_normalized=np.asarray(point['value'], np.float32),
+            state_role=np.asarray('initial' if index == 0 else 'accepted'),
             maximum_temperature_xz=maximum.reshape(exp['shape'])[:,50].copy())
         eta = saved.pop('eta')
         run.base._atomic_savez(out/f'numpy/u{index:02d}.npz', **saved)
         roles = ['final'] + (['u00'] if index == 0 else []) + ([f'u{index:02d}'] if index and index % 10 == 0 else []) + (['best'] if improved else [])
         for role in roles:
+            state_role = 'initial' if role == 'u00' else role if role in ('best','final') else 'accepted'
             run.base._atomic_savez(out/f'numpy/morphology/{role}.npz', **dict(saved,
-                eta=eta, maximum_temperature=maximum, state_role=np.asarray(role)))
+                eta=eta, maximum_temperature=maximum, state_role=np.asarray(state_role)))
             small_checkpoint(out/f'checkpoints/{role}.npz', point)
         x, g = point['q'], point['gradient']
-        row.update(best_raw_wd=best_raw, best_normalized_wd=best_raw/wd0,
+        row.update(best_raw_wd=best_raw, best_normalized_wd=best_value,
             best_update=best_update, projected_gradient=float(np.max(np.abs(x-np.clip(x-g, 0, 1)))),
             active_bounds=int(np.sum(((x <= 0) & (g > 0)) | ((x >= 1) & (g < 0)))),
             q_min=float(x.min()), q_max=float(x.max()),
