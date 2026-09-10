@@ -1,0 +1,94 @@
+"""Native PETSc BQNLS from Mirror d1, with an external production budget."""
+import json
+import numpy as np
+
+from mirror_d1_evaluator import (EvaluationBudgetReached, NoPhysicalDisplacement,
+                                  production_evaluator, write_csv)
+
+
+OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
+    tao_ls_armijo_memory_size=5, tao_ls_armijo_reference_policy=1,
+    tao_ls_armijo_replacement_policy=1, tao_ls_armijo_beta=.5,
+    tao_ls_armijo_sigma=1e-4, tao_ls_armijo_alpha=1.,
+    tao_ls_armijo_nondescending=False)
+
+
+def solve_tao(evaluator):
+    from petsc4py import PETSc
+
+    q0 = evaluator.points[0]['q']
+    x = PETSc.Vec().createWithArray(q0.astype(np.float64), comm=PETSc.COMM_SELF)
+    lower, upper, gradient = x.duplicate(), x.duplicate(), x.duplicate()
+    lower.set(0.)
+    upper.set(1.)
+    tao = PETSc.TAO().create(comm=PETSc.COMM_SELF)
+    tao.setType('bqnls')
+    tao.setSolution(x)
+    tao.setVariableBounds((lower, upper))
+
+    def objective(t, point):
+        return evaluator.value(point.getArray(readonly=True))
+
+    def grad(t, point, output):
+        _, g = evaluator.value_and_grad(point.getArray(readonly=True))
+        output.getArray()[:] = g
+
+    def objective_gradient(t, point, output):
+        value, g = evaluator.value_and_grad(point.getArray(readonly=True))
+        output.getArray()[:] = g
+        return value
+
+    tao.setObjective(objective)
+    tao.setGradient(grad, gradient)
+    tao.setObjectiveGradient(objective_gradient, gradient)
+    for key, value in OPTIONS.items():
+        PETSc.Options()[key] = value
+    tao.setFromOptions()
+    models = []
+
+    def monitor(t):
+        iteration = t.getIterationNumber()
+        if models and iteration == models[-1]['native_iteration']:
+            return
+        q = np.asarray(t.getSolution().getArray(readonly=True), np.float32)
+        if models and np.array_equal(q, evaluator.points[models[-1]['point_id']]['q']):
+            if int(t.getConvergedReason()) < 0:
+                return  # A native failed search is not a new accepted point.
+            raise NoPhysicalDisplacement('FP32 no physical displacement')
+        row = dict(model_update=len(models), native_iteration=iteration, **evaluator.describe(q))
+        models.append(row)
+        if evaluator.output:
+            write_csv(evaluator.output/'models.csv', models)
+        print(json.dumps(dict(stage='tao_model', **row)), flush=True)
+
+    tao.setMonitor(monitor)
+    evaluator.metadata.update(optimizer='TAO BQNLS', petsc_version=list(PETSc.Sys.getVersion()),
+                              optimizer_options=OPTIONS)
+    failure = None
+    try:
+        tao.solve()
+        reason = 'native_convergence' if int(tao.getConvergedReason()) > 0 else 'native_solver_failure'
+    except (EvaluationBudgetReached, NoPhysicalDisplacement) as exc:
+        reason = str(exc)
+    except Exception as exc:
+        # petsc4py 3.25.5 wraps callback exceptions in PETSc.Error (101),
+        # preserving the original Python exception as its direct cause.
+        if isinstance(exc.__cause__, (EvaluationBudgetReached, NoPhysicalDisplacement)):
+            reason = str(exc.__cause__)
+        else:
+            reason = f'execution_failure: {type(exc).__name__}: {exc}'
+            failure = exc
+    native = dict(reason=int(tao.getConvergedReason()), iterations=tao.getIterationNumber())
+    if not models:
+        models.append(dict(model_update=0, native_iteration=0, **evaluator.describe(q0)))
+    summary = evaluator.finish(models, reason, native)
+    tao.destroy()
+    for vector in (lower, upper, gradient, x):
+        vector.destroy()
+    if failure is not None:
+        raise failure
+    return summary, models
+
+
+if __name__ == '__main__':
+    solve_tao(production_evaluator())
