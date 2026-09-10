@@ -13,7 +13,7 @@ OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
     tao_ls_armijo_nondescending=False)
 
 
-def solve_tao(evaluator):
+def solve_tao(evaluator, max_updates=None, on_model=None):
     from petsc4py import PETSc
 
     q0 = evaluator.points[0]['q']
@@ -44,6 +44,8 @@ def solve_tao(evaluator):
     for key, value in OPTIONS.items():
         PETSc.Options()[key] = value
     tao.setFromOptions()
+    if max_updates is not None:
+        tao.setMaximumIterations(max_updates)
     models = []
 
     def monitor(t):
@@ -57,6 +59,8 @@ def solve_tao(evaluator):
             raise NoPhysicalDisplacement('FP32 no physical displacement')
         row = dict(model_update=len(models), native_iteration=iteration, **evaluator.describe(q))
         models.append(row)
+        if on_model is not None:
+            on_model(evaluator, row)
         if evaluator.output:
             write_csv(evaluator.output/'models.csv', models)
         print(json.dumps(dict(stage='tao_model', **row)), flush=True)
@@ -64,10 +68,15 @@ def solve_tao(evaluator):
     tao.setMonitor(monitor)
     evaluator.metadata.update(optimizer='TAO BQNLS', petsc_version=list(PETSc.Sys.getVersion()),
                               optimizer_options=OPTIONS)
+    if max_updates is not None:
+        evaluator.metadata.update(max_model_updates=max_updates,
+                                  native_tolerances=list(tao.getTolerances()))
     failure = None
     try:
         tao.solve()
         reason = 'native_convergence' if int(tao.getConvergedReason()) > 0 else 'native_solver_failure'
+        if max_updates is not None and len(models)-1 == max_updates:
+            reason = 'model_update_limit_reached'
     except (EvaluationBudgetReached, NoPhysicalDisplacement) as exc:
         reason = str(exc)
     except Exception as exc:
@@ -78,7 +87,11 @@ def solve_tao(evaluator):
         else:
             reason = f'execution_failure: {type(exc).__name__}: {exc}'
             failure = exc
-    native = dict(reason=int(tao.getConvergedReason()), iterations=tao.getIterationNumber())
+    native_code = int(tao.getConvergedReason())
+    native = dict(reason=native_code, iterations=tao.getIterationNumber(),
+        reason_name=next((name for name in dir(PETSc.TAO.ConvergedReason)
+                          if name.isupper() and getattr(PETSc.TAO.ConvergedReason, name) == native_code),
+                         str(native_code)))
     if not models:
         models.append(dict(model_update=0, native_iteration=0, **evaluator.describe(q0)))
     summary = evaluator.finish(models, reason, native)

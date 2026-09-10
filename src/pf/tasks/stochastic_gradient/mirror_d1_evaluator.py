@@ -69,7 +69,8 @@ class Evaluator:
         self.requests += 1
         index, point = self.find(x)
         hit = point is not None and (not need_gradient or point['gradient'] is not None)
-        if not hit and (self.g_count >= self.max_g or self.f_count >= self.max_f):
+        if not hit and ((self.max_g is not None and self.g_count >= self.max_g)
+                        or (self.max_f is not None and self.f_count >= self.max_f)):
             raise EvaluationBudgetReached('evaluation_budget_reached')
         seconds = 0.
         gradient_value = gradient_raw = None
