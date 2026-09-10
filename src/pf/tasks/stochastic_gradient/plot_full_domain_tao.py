@@ -76,12 +76,16 @@ def plot_task(out, task, target_path):
 
 def compare_suite(root):
     import matplotlib.pyplot as plt
+    manifest=json.loads((root/'reports/submission.json').read_text())
+    references={j['task']:j['baseline_reference'] for j in manifest['jobs']}
     rows=[]
     for task in ('sketch','sandwich','recover','mirror'):
         s=json.loads((root/task/'output/summary.json').read_text())
         rows.append(dict(task=task, initial=s['initial_raw_wd'], best=s['model_best_raw_wd'],
             final=s['current_raw_wd'], best_update=s['best_update'], improvement=s['improvement_percent'],
-            F=s['F'], G=s['G'], cache_hits=s['cache_hits'], seconds=s['wall_seconds'], stop_reason=s['stop_reason']))
+            F=s['F'], G=s['G'], cache_hits=s['cache_hits'], seconds=s['wall_seconds'], stop_reason=s['stop_reason'],
+            baseline_best=references[task]['best_raw_wd'],
+            baseline_zero_displacement_records=references[task]['zero_displacement_records']))
     write_csv(root/'comparison.csv', rows); write_json(root/'comparison.json', rows)
     style(); fig,ax=plt.subplots(figsize=(9,3.6)); x=np.arange(4)
     for offset,key,label,color in [(-.24,'initial','Initial','#999999'),(0,'best','TAO Best','#2679ac'),(.24,'final','TAO Final','#444444')]:

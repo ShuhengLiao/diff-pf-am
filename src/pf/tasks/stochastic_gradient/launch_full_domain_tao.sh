@@ -22,6 +22,7 @@ if test -n "$runtime"; then
 fi
 export TORCH_HOME="$torch_home" MPLBACKEND=Agg MPLCONFIGDIR="$root/cache/mpl" PYTHONUNBUFFERED=1
 mkdir -p "$root/logs" "$root/cache/mpl"
+trap 'run_exit_code=$?; printf "%s\n" "$run_exit_code" > "$root/logs/run.exit"' EXIT
 cd "$baseline/production" || exit 2
 nvidia-smi -i 0 --query-compute-apps=pid --format=csv,noheader,nounits > "$root/logs/gpu_before.txt" || exit 3
 if test -s "$root/logs/gpu_before.txt"; then
