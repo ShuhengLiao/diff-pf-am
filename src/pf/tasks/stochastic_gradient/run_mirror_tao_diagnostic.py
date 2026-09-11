@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from mirror_d1_evaluator import (EvaluationBudgetReached, NoPhysicalDisplacement,
-                                  production_evaluator, write_csv)
+                                  production_evaluator, write_csv, write_json)
 
 
 OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
@@ -63,9 +63,43 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
             obj.view(viewer)
             viewer.destroy()
             value = path.read_text()
-        if evaluator.output:
+        if evaluator.output and name is not None:
             (evaluator.output/name).write_text(value)
         return value
+
+    import petsc4py
+    configured = PETSc.Options().getAll()
+    matrix = tao.getLMVMMat()
+    snapshot = dict(petsc_version=list(PETSc.Sys.getVersion()),
+        petsc4py_version=petsc4py.__version__, tao_type=tao.getType(),
+        variable_bounds=dict(lower=float(lower.getArray()[0]), upper=float(upper.getArray()[0])),
+        control_dimension=int(q0.size), max_updates=max_updates,
+        native_max_iterations=tao.getMaximumIterations(),
+        native_max_function_evaluations=tao.getMaximumFunctionEvaluations(),
+        native_tolerances=dict(zip(('gatol','grtol','gttol'), tao.getTolerances())),
+        line_search_type=tao.getLineSearch().getType(),
+        options={k:v for k,v in configured.items() if k.startswith(('tao_', 'mat_lmvm_'))},
+        lmvm=dict(type=matrix.getType(), options_prefix=matrix.getOptionsPrefix(),
+                  history_size_override=lmvm_history_size,
+                  defaults='Unspecified parameters use this PETSc version native defaults'),
+        **{k:evaluator.metadata.get(k) for k in
+           ('task','WD0','q0_source','target','controller','experiment_commit','production_import')},
+        production_precision=evaluator.metadata.get('physics',{}).get('precision'),
+        backward_kind=evaluator.metadata.get('physics',{}).get('backward_kind'))
+    if evaluator.output:
+        write_json(evaluator.output/'tao_config.json', snapshot)
+
+    def read_lmvm_configuration(t):
+        # The matrix may still be unallocated at u0. Only read after PETSc's own
+        # initialization; never allocate/reset it merely to complete a snapshot.
+        view = save_view(t.getLMVMMat(), None)
+        for line in view.splitlines():
+            key, separator, value = line.strip().partition(':')
+            if key == 'Max. storage' and separator:
+                snapshot['lmvm']['history_size'] = int(value)
+            elif 'scal' in key.lower() and separator:
+                snapshot['lmvm'].setdefault('scaling', {})[key] = value.strip()
+        write_json(evaluator.output/'tao_config.json', snapshot)
 
     if lmvm_history_size is not None:
         matrix = tao.getLMVMMat()
@@ -88,6 +122,8 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
             raise NoPhysicalDisplacement('FP32 no physical displacement')
         row = dict(model_update=len(models), native_iteration=iteration, **evaluator.describe(q))
         models.append(row)
+        if len(models) == 1 and evaluator.output:
+            read_lmvm_configuration(t)
         if on_model is not None:
             on_model(evaluator, row)
         if evaluator.output:
@@ -125,6 +161,8 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
         models.append(dict(model_update=0, native_iteration=0, **evaluator.describe(q0)))
     if lmvm_history_size is not None:
         save_view(tao, 'tao_final.txt')
+    if evaluator.output and 'history_size' not in snapshot['lmvm']:
+        read_lmvm_configuration(tao)
     summary = evaluator.finish(models, reason, native)
     tao.destroy()
     for vector in (lower, upper, gradient, x):

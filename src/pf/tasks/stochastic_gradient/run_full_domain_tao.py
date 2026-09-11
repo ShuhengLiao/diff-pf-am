@@ -18,13 +18,26 @@ def small_checkpoint(path, point):
         raw_wd=np.asarray(point['raw_wd'], np.float32), schema_version=np.int32(1))
 
 
+def read_q0_checkpoint(path, wd0):
+    with np.load(path, allow_pickle=False) as saved:
+        assert int(saved['schema_version']) == 1
+        q = saved['q'].copy()
+        assert q.shape == (100,) and q.dtype == np.float32
+        assert float(saved['raw_wd']) == wd0
+        np.testing.assert_array_equal(q, np.full(100, .1875, np.float32))
+    return q
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=('sketch', 'sandwich', 'recover', 'mirror'), required=True)
     parser.add_argument('--baseline-run', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--experiment-commit', required=True)
+    parser.add_argument('--max-updates', type=int, default=50)
+    parser.add_argument('--q0-checkpoint', type=Path)
     args = parser.parse_args()
+    assert args.max_updates > 0
     args.production_code = args.baseline_run/'production'
     args.source_dir = args.baseline_run/'source'
     args.input_dir = args.baseline_run/'inputs'
@@ -42,17 +55,21 @@ def main():
     from run_unified_full_domain_lbfgsb import compiled_call
 
     config = json.loads((args.baseline_run/'output/reports/config.json').read_text())
-    old = run.mirror.read(args.baseline_run/'output/numpy/w00.npz')
-    q0 = old['q'].copy()
+    wd0 = config['loss']['WD0_full']
+    q0_source = args.q0_checkpoint or args.baseline_run/'output/numpy/w00.npz'
+    if args.q0_checkpoint:
+        q0 = read_q0_checkpoint(q0_source, wd0)
+    else:
+        old = run.mirror.read(q0_source)
+        q0 = old['q'].copy()
+        assert int(old['update']) == 0 and float(old['wd_raw']) == wd0
+        np.testing.assert_allclose(old['power_W'], 150., rtol=0, atol=1e-4)
     np.testing.assert_array_equal(q0, np.full(100, .1875, np.float32))
-    assert q0.dtype == np.float32 and int(old['update']) == 0
-    np.testing.assert_allclose(old['power_W'], 150., rtol=0, atol=1e-4)
+    assert q0.dtype == np.float32
     assert config['physics'] == run.reference.PHYSICS
     assert config['controller']['mapping'] == 'P=800*(B@q)'
     assert config['loss']['formula'] == 'WD_full/WD0_full'
     assert config['loss']['candidate_shape'] == config['loss']['target_shape'] == [101, 521]
-    wd0 = config['loss']['WD0_full']
-    assert float(old['wd_raw']) == wd0
     target = run.mirror.read(args.target_archive)
     module.validate_target(target)
     out = args.output_dir
@@ -67,6 +84,7 @@ def main():
     print(json.dumps(dict(stage='compiling', task=args.task, WD0=wd0)), flush=True)
     compile_start = time.monotonic()
     exp = module.build_experiment(run, args, target, visual)
+    np.testing.assert_allclose(800*(exp['controls']['basis_matrix']@q0), 150., rtol=0, atol=1e-4)
     compile_seconds = time.monotonic()-compile_start
     run.base._atomic_savez(out/'numpy/controller.npz', **exp['controls'])
     counts = dict(initialization_G=1, thermal_only=0, thermal_seconds=0.)
@@ -102,6 +120,7 @@ def main():
     e.started = started
     e.points[0].update(gradient_value=value, gradient_raw_wd=raw)
     e.metadata.update(task=args.task, WD0=wd0, baseline_run=str(args.baseline_run),
+        q0_source=str(q0_source), continuation_method='continuous rerun from q0',
         target=str(args.target_archive), experiment_commit=args.experiment_commit,
         production_import=str(run.__file__), physics=config['physics'], loss=config['loss'],
         controller=config['controller'], compile_seconds=compile_seconds,
@@ -150,10 +169,12 @@ def main():
         evaluator.metadata.update(best_update=best_update, **counts)
         write_json(out/'progress.json', dict(row, stage='model_complete'))
 
-    summary, models = solve_tao(e, max_updates=50, on_model=on_model)
+    summary, models = solve_tao(e, max_updates=args.max_updates, on_model=on_model)
     summary.update(best_update=best_update, improvement_percent=100*(raw-best_raw)/raw, **counts)
+    from plot_full_domain_tao import plot_task, horizon_summary
+    if args.max_updates > 50:
+        summary.update(horizon_summary(models))
     write_json(out/'summary.json', summary)
-    from plot_full_domain_tao import plot_task
     plot_task(out, args.task, args.target_archive)
     write_json(out/'complete.json', dict(finished=True, stop_reason=summary['stop_reason']))
 

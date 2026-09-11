@@ -14,6 +14,19 @@ def read(path):
         return {k:data[k].copy() for k in data.files}
 
 
+def horizon_summary(models):
+    losses = {int(r['model_update']):float(r['raw_wd']) for r in models}
+    before = min(v for i,v in losses.items() if i <= 50)
+    best_update = min(losses, key=losses.get)
+    best = losses[best_update]
+    reached_50 = 50 in losses
+    return dict(wd_u50=losses.get(50), wd_u100=losses.get(100),
+        best_0_50=before if reached_50 else None, best_0_100=best,
+        actual_final_update=max(losses), late_best_improved=reached_50 and best < before,
+        late_improvement_raw=before-best if reached_50 else None,
+        late_improvement_percent=100*(before-best)/before if reached_50 and before else None)
+
+
 def plot_task(out, task, target_path):
     import matplotlib.pyplot as plt
     from src.pf.calibration.boundary import hard_boundary_from_ids, EDGE_CENTERED_RENDERER
@@ -21,20 +34,28 @@ def plot_task(out, task, target_path):
     out = Path(out)
     summary = json.loads((out/'summary.json').read_text())
     models = list(csv.DictReader((out/'models.csv').open()))
+    extended = summary.get('max_model_updates', 50) > 50
+    horizon = horizon_summary(models) if extended else None
     trials = [r for r in csv.DictReader((out/'evaluations.csv').open())
               if r['kind'] == 'F' and r['cache_hit'] == 'False']
     style()
     fig, axes = plt.subplots(2, 1, figsize=(7, 5.4))
-    x = np.array([int(r['evaluation']) for r in models])
+    x = np.array([int(r['model_update'] if extended else r['evaluation']) for r in models])
     for ax, key, label in zip(axes, ('raw_wd','normalized_wd'), ('Raw WD', 'WD / WD$_0$'), strict=True):
         wd = np.array([float(r[key]) for r in models])
-        ax.scatter([int(r['evaluation']) for r in trials], [float(r[key]) for r in trials],
-                   color='#999999', alpha=.4, s=12, label='F-only trial')
+        if not extended:
+            ax.scatter([int(r['evaluation']) for r in trials], [float(r[key]) for r in trials],
+                       color='#999999', alpha=.4, s=12, label='F-only trial')
         ax.plot(x, wd, 'o-', color='#2679ac', markersize=3, label='TAO model')
         ax.step(x, np.minimum.accumulate(wd), where='post', color='#222222', linestyle='--', label='Model best')
-        ax.set(xlabel='Production call (F + G)', ylabel=label)
+        ax.set(xlabel='Model update' if extended else 'Production call (F + G)', ylabel=label)
+        if extended:
+            ax.axvline(50, color='#888888', linestyle=':', label='u50')
+            ax.set_xlim(0, summary['max_model_updates'])
         ax.legend(frameon=False, fontsize=8)
     save(fig, axes, out/'figures/wd_trajectory.png')
+    if extended and not horizon['late_best_improved']:
+        return
 
     initial = read(out/'numpy/u00.npz')
     best = read(out/f'numpy/u{summary["best_update"]:02d}.npz')
@@ -61,6 +82,8 @@ def plot_task(out, task, target_path):
     for ax in axes:
         ax.set(xlim=(0,520), ylim=(0,100), xticks=(0,260,520), yticks=(0,50,100), xlabel=r'$x$ (µm)', ylabel=r'$z$ (µm)')
     save(fig, axes, out/'figures/ipf_comparison.png')
+    if extended:
+        return
     control = read(out/'numpy/controller.npz')
     final = len(models)-1
     indices = sorted({0, final, summary['best_update']} | set(range(10,final+1,10)))
@@ -77,6 +100,26 @@ def plot_task(out, task, target_path):
 def compare_suite(root):
     import matplotlib.pyplot as plt
     manifest=json.loads((root/'reports/submission.json').read_text())
+    if manifest.get('max_updates', 50) > 50:
+        rows=[]
+        for job in manifest['jobs']:
+            out=root/job['task']/'output'
+            s=json.loads((out/'summary.json').read_text())
+            models=list(csv.DictReader((out/'models.csv').open()))
+            h=horizon_summary(models)
+            rows.append(dict(task=job['task'], continuation_method=job['continuation_method'],
+                initial=s['initial_raw_wd'], wd_u50=h['wd_u50'], best_0_50=h['best_0_50'],
+                wd_u100=h['wd_u100'], final=s['current_raw_wd'],
+                final_update=h['actual_final_update'], best_0_100=h['best_0_100'],
+                best_update=min(models,key=lambda r:float(r['raw_wd']))['model_update'],
+                late_improvement_raw=h['late_improvement_raw'],
+                late_improvement_percent=h['late_improvement_percent'],
+                F=s['F'], G=s['G'], seconds=s['wall_seconds'],
+                thermal_only=s.get('thermal_only'), thermal_seconds=s.get('thermal_seconds'),
+                stop_reason=s['stop_reason'], native_reason=s['native']['reason_name']))
+        write_csv(root/'comparison.csv', rows)
+        write_json(root/'comparison.json', rows)
+        return
     references={j['task']:j['baseline_reference'] for j in manifest['jobs']}
     rows=[]
     for task in ('sketch','sandwich','recover','mirror'):

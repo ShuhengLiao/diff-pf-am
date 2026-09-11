@@ -19,7 +19,7 @@ def collect(manifest):
             continue
         exit_code = int(status.stdout.strip())
         candidates = ['logs/run.log', 'logs/run.exit', 'output/evaluations.csv',
-            'output/models.csv', 'output/summary.json', 'output/config.json',
+            'output/models.csv', 'output/summary.json', 'output/config.json', 'output/tao_config.json',
             'output/normalization.json', 'output/progress.json', 'output/complete.json',
             'output/checkpoints', 'output/figures']
         # Check only this explicit allowlist; never recurse into output/numpy.
