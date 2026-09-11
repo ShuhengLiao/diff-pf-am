@@ -13,14 +13,8 @@ from run_full_domain_tao import small_checkpoint
 from run_mirror_tao_diagnostic import solve_tao
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--source-run', type=Path, required=True)
-    p.add_argument('--plateau-state', type=Path, required=True)
-    p.add_argument('--output-dir', type=Path, required=True)
-    p.add_argument('--history-size', type=int, choices=(1, 2, 3), required=True)
-    p.add_argument('--experiment-commit', required=True)
-    a = p.parse_args()
+def build_plateau_evaluator(a):
+    """Compile the frozen u25 production and seed its exact-q32 cache."""
     a.production_code = a.source_run/'production'
     a.input_dir = a.source_run/'inputs'
     a.source_dir = a.source_run/'source'
@@ -83,6 +77,20 @@ def main():
         physics=config['physics'], controller=config['controller'], loss=config['loss'],
         starting_F=0, starting_G=0, compile_seconds=compile_seconds,
         escape_threshold_raw_wd=raw*.99, thermal_only=0)
+    return e
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--source-run', type=Path, required=True)
+    p.add_argument('--plateau-state', type=Path, required=True)
+    p.add_argument('--output-dir', type=Path, required=True)
+    p.add_argument('--history-size', type=int, choices=(1, 2, 3), required=True)
+    p.add_argument('--experiment-commit', required=True)
+    a = p.parse_args()
+    e = build_plateau_evaluator(a)
+    q = e.points[0]["q"]
+    raw = e.points[0]["raw_wd"]
     previous = q.copy()
     best, best_update, first_escape = raw, 0, None
 
