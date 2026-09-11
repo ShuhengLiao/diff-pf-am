@@ -1,5 +1,7 @@
 """Native PETSc BQNLS from Mirror d1, with an external production budget."""
 import json
+import tempfile
+from pathlib import Path
 import numpy as np
 
 from mirror_d1_evaluator import (EvaluationBudgetReached, NoPhysicalDisplacement,
@@ -13,7 +15,7 @@ OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
     tao_ls_armijo_nondescending=False)
 
 
-def solve_tao(evaluator, max_updates=None, on_model=None):
+def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None):
     from petsc4py import PETSc
 
     q0 = evaluator.points[0]['q']
@@ -43,10 +45,37 @@ def solve_tao(evaluator, max_updates=None, on_model=None):
     tao.setObjectiveGradient(objective_gradient, gradient)
     for key, value in OPTIONS.items():
         PETSc.Options()[key] = value
+    history_key = 'tao_bqnls_mat_lmvm_hist_size'
+    previous_history = (PETSc.Options().getString(history_key)
+                        if PETSc.Options().hasName(history_key) else None)
+    if lmvm_history_size is not None:
+        assert lmvm_history_size in (1, 2, 3)
+        PETSc.Options()[history_key] = lmvm_history_size
     tao.setFromOptions()
     if max_updates is not None:
         tao.setMaximumIterations(max_updates)
     models = []
+
+    def save_view(obj, name):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'view.txt'
+            viewer = PETSc.Viewer().createASCII(str(path), comm=PETSc.COMM_SELF)
+            obj.view(viewer)
+            viewer.destroy()
+            value = path.read_text()
+        if evaluator.output:
+            (evaluator.output/name).write_text(value)
+        return value
+
+    if lmvm_history_size is not None:
+        matrix = tao.getLMVMMat()
+        matrix.allocateLMVM(x, gradient)
+        matrix.setUp()
+        initial_view = save_view(matrix, 'lmvm_initial.txt')
+        assert f'Max. storage: {lmvm_history_size}\n' in initial_view
+        assert 'Used storage: 0\n' in initial_view
+        evaluator.metadata.update(lmvm_history_size=lmvm_history_size,
+                                  lmvm_initial_used_storage=0)
 
     def monitor(t):
         iteration = t.getIterationNumber()
@@ -94,10 +123,17 @@ def solve_tao(evaluator, max_updates=None, on_model=None):
                          str(native_code)))
     if not models:
         models.append(dict(model_update=0, native_iteration=0, **evaluator.describe(q0)))
+    if lmvm_history_size is not None:
+        save_view(tao, 'tao_final.txt')
     summary = evaluator.finish(models, reason, native)
     tao.destroy()
     for vector in (lower, upper, gradient, x):
         vector.destroy()
+    if lmvm_history_size is not None:
+        if previous_history is None:
+            del PETSc.Options()[history_key]
+        else:
+            PETSc.Options()[history_key] = previous_history
     if failure is not None:
         raise failure
     return summary, models
