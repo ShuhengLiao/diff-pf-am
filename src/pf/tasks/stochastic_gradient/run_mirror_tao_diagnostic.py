@@ -83,7 +83,8 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
                   history_size_override=lmvm_history_size,
                   defaults='Unspecified parameters use this PETSc version native defaults'),
         **{k:evaluator.metadata.get(k) for k in
-           ('task','WD0','q0_source','target','controller','experiment_commit','production_import')},
+           ('task','WD0','q0_source','target','target_source','target_shape','target_dtype',
+            'fresh_target','controller','experiment_commit','production_import')},
         production_precision=evaluator.metadata.get('physics',{}).get('precision'),
         backward_kind=evaluator.metadata.get('physics',{}).get('backward_kind'))
     if evaluator.output:

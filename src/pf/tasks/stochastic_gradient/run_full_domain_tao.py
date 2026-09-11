@@ -28,6 +28,13 @@ def read_q0_checkpoint(path, wd0):
     return q
 
 
+def configure_normalization(visual, baseline_wd0, fresh_target):
+    """A replacement target freezes its own scale in the existing u0 callback."""
+    if not fresh_target:
+        visual.freeze_scales(dict(wd0=baseline_wd0, density0=1.))
+        visual.freeze_count = 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=('sketch', 'sandwich', 'recover', 'mirror'), required=True)
@@ -36,12 +43,18 @@ def main():
     parser.add_argument('--experiment-commit', required=True)
     parser.add_argument('--max-updates', type=int, default=50)
     parser.add_argument('--q0-checkpoint', type=Path)
+    parser.add_argument('--target-archive', type=Path,
+                        help='Replacement Sketch target; freeze WD0 from its original u0 callback')
     args = parser.parse_args()
     assert args.max_updates > 0
     args.production_code = args.baseline_run/'production'
     args.source_dir = args.baseline_run/'source'
     args.input_dir = args.baseline_run/'inputs'
-    args.target_archive = args.baseline_run/f'{args.task}_target_full_domain_0_520.npz'
+    fresh_target = args.target_archive is not None
+    if fresh_target:
+        assert args.task == 'sketch', 'Replacement target initialization is validated for Sketch'
+    else:
+        args.target_archive = args.baseline_run/f'{args.task}_target_full_domain_0_520.npz'
     sys.path.insert(0, str(args.production_code.resolve()))
     # Preserve production import order; isolated NVIDIA libraries must be visible to JAX.
     from petsc4py import PETSc
@@ -55,14 +68,15 @@ def main():
     from run_unified_full_domain_lbfgsb import compiled_call
 
     config = json.loads((args.baseline_run/'output/reports/config.json').read_text())
-    wd0 = config['loss']['WD0_full']
+    baseline_wd0 = config['loss']['WD0_full']
+    wd0 = None if fresh_target else baseline_wd0
     q0_source = args.q0_checkpoint or args.baseline_run/'output/numpy/w00.npz'
     if args.q0_checkpoint:
-        q0 = read_q0_checkpoint(q0_source, wd0)
+        q0 = read_q0_checkpoint(q0_source, baseline_wd0)
     else:
         old = run.mirror.read(q0_source)
         q0 = old['q'].copy()
-        assert int(old['update']) == 0 and float(old['wd_raw']) == wd0
+        assert int(old['update']) == 0 and float(old['wd_raw']) == baseline_wd0
         np.testing.assert_allclose(old['power_W'], 150., rtol=0, atol=1e-4)
     np.testing.assert_array_equal(q0, np.full(100, .1875, np.float32))
     assert q0.dtype == np.float32
@@ -72,15 +86,22 @@ def main():
     assert config['loss']['candidate_shape'] == config['loss']['target_shape'] == [101, 521]
     target = run.mirror.read(args.target_archive)
     module.validate_target(target)
+    provenance = json.loads(str(target['provenance_json'])) if 'provenance_json' in target else {}
+    target_metadata = dict(target_source=provenance.get('source_png', str(args.target_archive)),
+        target_shape=list(target['boundary'].shape) if args.task == 'sketch' else config['loss']['target_shape'],
+        target_dtype=str(target['boundary'].dtype) if args.task == 'sketch' else None,
+        fresh_target=fresh_target)
+    print(json.dumps(dict(stage='target_loaded', target=str(args.target_archive),
+        q0_source=str(q0_source), baseline_WD0=baseline_wd0, **target_metadata)), flush=True)
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=False)
     for name in ('numpy/morphology', 'numpy/gradient', 'checkpoints', 'figures'):
         (out/name).mkdir(parents=True)
     visual = module.make_visual(run, target, out/'normalization.json')
-    visual.freeze_scales(dict(wd0=wd0, density0=1.))
-    visual.freeze_count = 1
-    write_json(out/'normalization.json', dict(WD0_full=wd0,
-        source=str(args.baseline_run/'output/reports/normalization.json'), normalization_freeze_count=1))
+    configure_normalization(visual, baseline_wd0, fresh_target)
+    if not fresh_target:
+        write_json(out/'normalization.json', dict(WD0_full=wd0,
+            source=str(args.baseline_run/'output/reports/normalization.json'), normalization_freeze_count=1))
     print(json.dumps(dict(stage='compiling', task=args.task, WD0=wd0)), flush=True)
     compile_start = time.monotonic()
     exp = module.build_experiment(run, args, target, visual)
@@ -112,6 +133,13 @@ def main():
 
     print(json.dumps(dict(stage='initialization_gradient', task=args.task, G=1, F=0)), flush=True)
     value, raw, grad = evaluate(q0, True)
+    if fresh_target:
+        wd0 = visual.scales['wd0']
+        config['loss']['WD0_full'] = wd0
+        config['loss']['normalization_source'] = 'V4 original u0 initialization callback'
+        normalization = json.loads((out/'normalization.json').read_text())
+        normalization.update(target=str(args.target_archive), q0_source=str(q0_source), **target_metadata)
+        write_json(out/'normalization.json', normalization)
     np.testing.assert_allclose(raw, wd0, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(value, 1., rtol=1e-6, atol=1e-7)
     e = Evaluator(lambda q:evaluate(q, False), lambda q:evaluate(q, True),
@@ -125,7 +153,7 @@ def main():
         production_import=str(run.__file__), physics=config['physics'], loss=config['loss'],
         controller=config['controller'], compile_seconds=compile_seconds,
         initialization_G=1, starting_history='empty', numpy_version=np.__version__,
-        jax_version=jax.__version__, torch_version=visual.torch.__version__)
+        jax_version=jax.__version__, torch_version=visual.torch.__version__, **target_metadata)
     write_json(out/'config.json', e.metadata)
     print(json.dumps(dict(stage='initialization_passed', task=args.task, raw_wd=raw,
         normalized_wd=value, gradient_finite=True, G=1, F=0)), flush=True)

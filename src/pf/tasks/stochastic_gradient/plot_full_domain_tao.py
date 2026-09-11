@@ -54,14 +54,16 @@ def plot_task(out, task, target_path):
             ax.set_xlim(0, summary['max_model_updates'])
         ax.legend(frameon=False, fontsize=8)
     save(fig, axes, out/'figures/wd_trajectory.png')
-    if extended and not horizon['late_best_improved']:
+    fresh_sketch = task == 'sketch' and summary.get('fresh_target', False)
+    if extended and not horizon['late_best_improved'] and not fresh_sketch:
         return
 
     initial = read(out/'numpy/u00.npz')
     best = read(out/f'numpy/u{summary["best_update"]:02d}.npz')
     target = read(target_path)
     fig, axes = plt.subplots(1, 3, figsize=(14, 2.35))
-    for ax, data, label in zip(axes[:2], (initial,best), ('Initial','TAO Best'), strict=True):
+    for ax, data, label in zip(axes[:2], (initial,best),
+            ('Initial','Designed Best' if fresh_sketch else 'TAO Best'), strict=True):
         if task == 'sandwich':
             ids = data['eta_xz'].argmax(-1)
             ax.imshow(data['colors'][ids], origin='lower', extent=EXTENT, interpolation='nearest', aspect='equal')
@@ -76,7 +78,7 @@ def plot_task(out, task, target_path):
         img = 1-target['boundary'] if task == 'sketch' else target['morphology_rgb_feathered']
         ax.imshow(img, cmap='gray' if task == 'sketch' else None, vmin=0, vmax=1,
                   origin='lower', extent=EXTENT, interpolation='nearest', aspect='equal')
-        ax.set_title('Target', loc='left', fontsize=11)
+        ax.set_title('Target V4' if fresh_sketch else 'Target', loc='left', fontsize=11)
     else:
         morphology(ax, target, 'Target')
     for ax in axes:
