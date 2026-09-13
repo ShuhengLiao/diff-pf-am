@@ -17,7 +17,7 @@ DENSITY_SIZES = (5, 15, 31)
 class LocalWassersteinDensity(VisualLoss):
     """Reuse only the existing host callback and main-scalar custom VJP."""
 
-    def __init__(self, target, scales=None, *, density_enabled=True):
+    def __init__(self, target, scales=None, *, density_enabled=True, vertical_flip=True):
         import torch
         from src.pf.vgg_design._wasserstein_distortion_official import (
             MultiscaleTruncatedVGG16, WassersteinDistortionFeature,
@@ -26,10 +26,12 @@ class LocalWassersteinDensity(VisualLoss):
         torch.set_num_threads(4)
         self.torch = torch
         self.density_enabled = density_enabled
+        self.vertical_flip = bool(vertical_flip)
         self.kind = "local_wd_density" if density_enabled else "local_wd_only"
         self.target_boundary = np.asarray(target, np.float32)
-        if self.target_boundary.shape != (1, 101, 499):
-            raise ValueError("expected one native 101x499 boundary")
+        if self.target_boundary.ndim != 3 or self.target_boundary.shape[0] != 1:
+            raise ValueError("expected one native boundary with shape (1, H, W)")
+        height, width = self.target_boundary.shape[1:]
         self.model = MultiscaleTruncatedVGG16().eval().requires_grad_(False)
         self.feature_wd = WassersteinDistortionFeature(num_levels=5).eval()
         self.names = ("wd_raw", "wd_normalized", "density_raw", "density_normalized",
@@ -38,7 +40,7 @@ class LocalWassersteinDensity(VisualLoss):
         self.metadata = dict(kind=self.kind, device="cpu", threads=4,
                              official_commit=OFFICIAL_COMMIT, log2_sigma=4,
                              num_scales=3, num_levels=5, pooling="average",
-                             input_shape=[101, 499], vertical_flip=True,
+                             input_shape=[height, width], vertical_flip=self.vertical_flip,
                              preprocessing="official ImageNet mean/std; grayscale expansion",
                              density_sizes_px=list(DENSITY_SIZES), density_padding="zero",
                              target_statistics_cached=True)
@@ -47,12 +49,12 @@ class LocalWassersteinDensity(VisualLoss):
             self.target_features = self.model(self.prepare(target_tensor), num_scales=3)
             self.target_stats = [self.feature_wd.multi_level_stats(f) for f in self.target_features]
             self.target_density = self.density_maps(target_tensor) if density_enabled else ()
-            sigma = torch.full((1, 1, 101, 499), 4.0)
+            sigma = torch.full((1, 1, height, width), 4.0)
             self.weights = []
             for feature in self.target_features:
                 ls = torch.nn.functional.interpolate(sigma, size=feature.shape[-2:],
                                                      mode="bilinear", antialias=True)
-                ratio = (np.log2(101 / feature.shape[-2]) + np.log2(499 / feature.shape[-1])) / 2
+                ratio = (np.log2(height / feature.shape[-2]) + np.log2(width / feature.shape[-1])) / 2
                 ls = torch.relu(ls - ratio)
                 weights = []
                 for level in range(6):
@@ -68,7 +70,10 @@ class LocalWassersteinDensity(VisualLoss):
 
     def prepare(self, boundary):
         # Gradient is always taken with respect to boundary before this transform.
-        return self.torch.flip(boundary[:, None], (2,)).expand(-1, 3, -1, -1)
+        image = boundary[:, None]
+        if self.vertical_flip:
+            image = self.torch.flip(image, (2,))
+        return image.expand(-1, 3, -1, -1)
 
     def density_maps(self, boundary):
         return tuple(self.torch.nn.functional.avg_pool2d(
@@ -133,8 +138,10 @@ def official_consistency(visual, boundary):
     official.wasserstein_distortion_feature = visual.feature_wd
     x = torch.tensor(np.asarray(boundary), dtype=torch.float32, requires_grad=True)
     target = torch.tensor(visual.target_boundary)
-    value = official(torch.flip(x[:, None], (2,)), torch.flip(target[:, None], (2,)),
-                     torch.full((1, 1, 101, 499), 4.0), num_scales=3)
+    a, b = x[:, None], target[:, None]
+    if visual.vertical_flip:
+        a, b = torch.flip(a, (2,)), torch.flip(b, (2,))
+    value = official(a, b, torch.full((1, 1, *x.shape[-2:]), 4.0), num_scales=3)
     gradient = torch.autograd.grad(value, x)[0]
     cached, _, _ = visual.raw_terms(x)
     cached_gradient = torch.autograd.grad(cached, x)[0]
