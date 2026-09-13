@@ -61,7 +61,8 @@ def full_domain_properties(ref, bundle):
     return all_tables, np.stack(all_maps), donor_maps
 
 
-def plot_outputs(tables, maps, target, bins, probabilities, directory):
+def plot_outputs(tables, maps, target, bins, probabilities, directory,
+                 titles=TITLES, target_caption="Full target display; shapes fitted on source donors"):
     plot_style()
     import matplotlib.pyplot as plt
     from src.pf.calibration.boundary import hard_boundary_from_ids, EDGE_CENTERED_RENDERER
@@ -71,11 +72,11 @@ def plot_outputs(tables, maps, target, bins, probabilities, directory):
         fig, ax = plt.subplots(figsize=(6.4, 4.3), layout='constrained')
         for i, ar in enumerate(distributions):
             if kind == 'hist':
-                ax.stairs(probabilities[i], bins, color=COLORS[i], label=TITLES[i], linewidth=1.5)
+                ax.stairs(probabilities[i], bins, color=COLORS[i], label=titles[i], linewidth=1.5)
             else:
                 ax.step(np.r_[1., np.sort(ar), bins[-1]],
                         np.r_[0., np.arange(1, len(ar)+1)/len(ar), 1.], where='post',
-                        color=COLORS[i], label=TITLES[i], linewidth=1.5)
+                        color=COLORS[i], label=titles[i], linewidth=1.5)
         ax.set(xlabel='2D grain aspect ratio', xlim=(1., bins[-1]),
                ylabel='Probability per bin' if kind == 'hist' else 'Cumulative probability')
         ax.legend(frameon=False)
@@ -95,13 +96,14 @@ def plot_outputs(tables, maps, target, bins, probabilities, directory):
         overlay = np.zeros((*boundary.shape, 4))
         overlay[..., 3] = boundary
         axes[1, i].imshow(overlay, origin='lower', extent=(0,520,0,100), interpolation='nearest')
-        axes[0, i].set_title(TITLES[i])
+        axes[0, i].set_title(titles[i])
         for ax in axes[:, i]:
             ax.set(xlabel='Sandwich x (µm)', ylabel='z (µm)', xlim=(0,520), ylim=(0,100),
                    xticks=np.arange(0,501,100))
     axes[0, 0].set_ylabel('Morphology\nz (µm)')
     axes[1, 0].set_ylabel('Selected components\nz (µm)')
-    axes[1, 0].set_title('Full target display; shapes fitted on source donors', fontsize=9)
+    if target_caption:
+        axes[1, 0].set_title(target_caption, fontsize=9)
     fig.savefig(directory / 'full_domain_grain_segmentation_check.png', dpi=600)
     plt.close(fig)
 
