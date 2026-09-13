@@ -16,8 +16,17 @@ def main():
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--code-commit', required=True)
+    parser.add_argument('--radius-um', type=float)
+    parser.add_argument('--profile-width-um', type=float)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    sphere = case.SPHERE
+    if args.radius_um is not None:
+        sphere = sphere._replace(radius_um=args.radius_um)
+    if args.profile_width_um is not None:
+        sphere = sphere._replace(interface_width_um=args.profile_width_um)
+    config['nucleation']['sphere'] = sphere._asdict()
+    config['nucleation']['bank_reused_without_resampling'] = True
     if not config['tests_passed'] or jax.config.jax_enable_x64 or jax.devices()[0].platform != 'gpu':
         raise RuntimeError('Passing compute checks and FP32 GPU are required')
     out = args.output_dir
@@ -25,7 +34,7 @@ def main():
     metadata = dict(**case.runtime_metadata(), code_commit=args.code_commit,
                     config=str(args.config.resolve()), full_pf_F=1, full_pf_G=0)
     case.write_json(out/'config.json', dict(config, reference_run=metadata))
-    problem = case.build_problem(config['fixed_inputs'])
+    problem = case.build_problem(config['fixed_inputs'], sphere_config=sphere)
     forward = jax.jit(case.build_forward(problem, config['physics']['capacity']))
     process, parameters = jnp.asarray(case.THERMAL,jnp.float32), problem['parameters']
     start = time.monotonic()
@@ -58,6 +67,8 @@ def main():
     q = np.sum(yz*yz,axis=-1)
     metadata.update(compile_seconds=compile_seconds,forward_seconds=forward_seconds,
         **health,fired_count=int(result['state'].fired.sum()),blocked_count=int(result['blocked'].sum()),
+        resolved_count=int(result['state'].resolved.sum()),
+        eta_min=float(eta.min()), eta_max=float(eta.max()),
         final_yz_temperature_max_K=float(temperature_yz.max()),
         final_yz_above_solidus_pixels=int(np.count_nonzero(temperature_yz>=1533.)),
         final_yz_q_min=float(q.min()), final_yz_q_max=float(q.max()), completed=True)

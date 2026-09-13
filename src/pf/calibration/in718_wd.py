@@ -116,10 +116,10 @@ def load_frozen(path):
     return data, bank
 
 
-def build_problem(path):
+def build_problem(path, *, sphere_config=SPHERE):
     data, bank = load_frozen(path)
     config = model_config()
-    return dict(config=config, sphere_config=SPHERE, bank=bank,
+    return dict(config=config, sphere_config=sphere_config, bank=bank,
         shape_zyx=config.grid_shape,
         initial_eta=jax.nn.one_hot(jnp.asarray(data['initial_orientation_indices']), 30,
                                   dtype=jnp.float32),
