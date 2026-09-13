@@ -27,6 +27,19 @@ class GrainAspectTest(unittest.TestCase):
         at_right, _, _ = select_grains_by_centroid(p, [20., 24.])
         self.assertFalse(at_right[j])
 
+    def test_include_outer_boundary_only_relaxes_boundary_filter(self):
+        orientation = np.zeros((12, 12), dtype=int)
+        orientation[:6, 4:8] = 1
+        orientation[8, 8] = 2
+        p = grain_regionprops(connected_grain_labels(orientation))
+        excluded, _, _ = select_grains_by_centroid(p, [0., 24.])
+        included, center, _ = select_grains_by_centroid(
+            p, [0., 24.], include_outer_boundary=True)
+        np.testing.assert_array_equal(included, center & p['shape_valid'])
+        np.testing.assert_array_equal(included & ~excluded,
+                                      center & p['shape_valid'] & p['touches_outer_boundary'])
+        self.assertGreater(included.sum(), excluded.sum())
+
     def test_four_connectivity_and_filters(self):
         orientation = np.zeros((12, 12), dtype=int)
         orientation[2, 2] = orientation[3, 3] = 1

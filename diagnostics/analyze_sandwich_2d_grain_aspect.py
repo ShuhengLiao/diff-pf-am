@@ -49,10 +49,12 @@ def grain_regionprops(grains, spacing=(2., 2.)):
                 shape_valid=(p['area'] >= 4 * np.prod(spacing)) & np.isfinite(ar) & (minor > 0))
 
 
-def select_grains_by_centroid(p, interval, scale=1., shift=0.):
+def select_grains_by_centroid(p, interval, scale=1., shift=0., include_outer_boundary=False):
     x = p['centroid_x_um'] * scale + shift
     center = (x >= interval[0]) & (x < interval[1])
-    chosen = center & p['shape_valid'] & ~p['touches_outer_boundary']
+    chosen = center & p['shape_valid']
+    if not include_outer_boundary:
+        chosen &= ~p['touches_outer_boundary']
     return chosen, center, x
 
 
@@ -63,7 +65,7 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def run(reference, output_dir):
+def run(reference, output_dir, include_outer_boundary=False):
     ref = read_npz(reference)
     bundle = read_npz(Path(str(ref['input_bundle'])))
     donor_index = list(bundle['roles']).index('central_pulse')
@@ -90,13 +92,16 @@ def run(reference, output_dir):
                   target_source=np.array('central_pulse native donor labels'),
                   target_source_archive=bundle['source_archives'][donor_index],
                   skimage_version=np.array(skimage.__version__),
-                  filtering=np.array('4-connectivity; >=4 cells; finite minor>0; exclude full-domain outer boundary'),
+                  include_outer_boundary=np.bool_(include_outer_boundary),
+                  filtering=np.array('4-connectivity; >=4 cells; finite minor>0; ' +
+                                     ('include' if include_outer_boundary else 'exclude') + ' full-domain outer boundary'),
                   orientation_definition=np.array('shape ellipse angle in radians from array axis 0 (z), skimage convention'))
     rows, summaries, distributions, grain_maps, selections = [], [], [], [], []
     for i, state in enumerate(STATES):
         grains = connected_grain_labels(maps[i])
         p = grain_regionprops(grains)
-        chosen, center, x = select_grains_by_centroid(p, interval, scale if i == 0 else 1., shift if i == 0 else 0.)
+        chosen, center, x = select_grains_by_centroid(p, interval, scale if i == 0 else 1., shift if i == 0 else 0.,
+                                                        include_outer_boundary=include_outer_boundary)
         p['centroid_native_x_um'] = p['centroid_x_um'].copy()
         p['centroid_x_um'] = x
         ar = p['aspect_ratio'][chosen]
@@ -159,7 +164,7 @@ def run(reference, output_dir):
                 ax.axvline(edge, color='#cc3377', linestyle='--', linewidth=1)
             ax.set(xlabel='Sandwich x (µm)', ylabel='z (µm)')
     axes[0, 0].set_ylabel('Full morphology\nz (µm)')
-    axes[1, 0].set_ylabel('Selected whole grains\nz (µm)')
+    axes[1, 0].set_ylabel('Selected components\nz (µm)')
     fig.savefig(output_dir / 'figures/center_grain_segmentation_check.png', dpi=600)
     plt.close(fig)
     for row in summaries:
@@ -170,5 +175,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--include-outer-boundary', action='store_true',
+                        help='Include observed components touching full-domain boundaries')
     args = parser.parse_args()
-    run(args.reference, args.output_dir)
+    run(args.reference, args.output_dir, args.include_outer_boundary)
