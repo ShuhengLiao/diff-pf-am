@@ -104,7 +104,7 @@ def simulation_metrics(path, mask, times):
                         fired=fired, blocked=blocked, resolved=resolved)
 
 
-def plot_comparison(output, arrays, radius, mean=12., std=6., labels=None):
+def plot_comparison(output, arrays, radius, mean=12., std=6., labels=None, filename='morphology_comparison.png'):
     import matplotlib.pyplot as plt
     from matplotlib import font_manager
     from figures.icces_figs.plot_style import apply_relative_frame_style
@@ -125,7 +125,7 @@ def plot_comparison(output, arrays, radius, mean=12., std=6., labels=None):
         ax.set_xlabel('y (µm)'); ax.set_ylabel('Depth (µm)')
         ax.tick_params(direction='in', top=False, right=False)
     apply_relative_frame_style(axes)
-    fig.savefig(output / 'morphology_comparison.png', dpi=600)
+    fig.savefig(output / filename, dpi=600)
     plt.close(fig)
 
 

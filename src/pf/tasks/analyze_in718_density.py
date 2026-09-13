@@ -36,7 +36,7 @@ def read(root):
     q=np.sum(eta*eta,axis=-1)[::-1]
     fullmask=np.zeros((201,201),bool);fullmask[a:b,c:d]=fixed['mask']
     def describe(v):
-        return dict(min=float(v.min()),median=float(np.median(v)),max=float(v.max()))
+        return dict(min=float(v.min()),median=float(np.median(v)),max=float(v.max()),below_0p1_fraction=float(np.mean(v<.1)))
     visual=LocalWassersteinDensity(fixed['target_boundary'][None],density_enabled=False,vertical_flip=False)
     image=np.asarray(case.observation(eta,fixed['mask'],beta=50))
     with torch.no_grad():
@@ -60,7 +60,7 @@ def read(root):
             'quantile_order':['min','median','max'],
             'samples':np.quantile(samples,[0,.5,1],axis=0).T.tolist(),
             'final':np.quantile(amplitude[-1,fired_ids],[0,.5,1]).tolist()}
-    return metrics,dict(direct=direct,hard=hard,q=q,points=np.column_stack((2*y+1,199-2*z)),target=fixed['target_boundary'])
+    return metrics,dict(direct=direct,hard=hard,q=q,points=np.column_stack((2*y+1,199-2*z)),target=fixed['target_boundary'],soft50=image)
 
 
 def main():
@@ -91,12 +91,15 @@ def main():
     fig.savefig(figdir/f'{args.filename_prefix}_q_compare.png',dpi=600);plt.close(fig)
     plot_comparison(figdir,dict(experiment=b['target'],old_hard_boundary=a['hard'],candidate_hard_boundary=b['hard']),4.,9.5,2.,
         labels=('a  Experiment','b  '+args.reference_label,'c  '+args.candidate_label))
+    plot_comparison(figdir,dict(experiment=b['target'],old_hard_boundary=a['soft50'],candidate_hard_boundary=b['soft50']),4.,9.5,2.,
+        labels=('a  Experiment','b  '+args.reference_label,'c  '+args.candidate_label),
+        filename='soft_boundary_beta50_compare.png')
     summary=dict(reference=old,candidate=new,old_reference=str(args.old_reference.resolve()),candidate_path=str(args.candidate.resolve()),
         marker_definition='Fired nuclei whose actual compact support intersects center YZ; center projected onto YZ',
         full_pf_F=0,full_pf_G=0,image_gradients_computed=False)
     case.write_json(out/'config.json',summary)
     np.savez_compressed(out/f'{args.filename_prefix}_comparison.npz',old_direct=a['direct'],new_direct=b['direct'],old_q=a['q'],new_q=b['q'],
-        old_hard=a['hard'],new_hard=b['hard'],new_fired_points_y_depth_um=b['points'])
+        old_hard=a['hard'],new_hard=b['hard'],old_soft_beta50=a['soft50'],new_soft_beta50=b['soft50'],new_fired_points_y_depth_um=b['points'])
     print(json.dumps(summary),flush=True)
 
 

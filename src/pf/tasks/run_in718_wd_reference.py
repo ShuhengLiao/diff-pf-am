@@ -37,10 +37,16 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     metadata = dict(**case.runtime_metadata(), code_commit=args.code_commit,
                     config=str(args.config.resolve()), full_pf_F=1, full_pf_G=0)
-    case.write_json(out/'config.json', dict(config, reference_run=metadata))
     problem = case.build_problem(config['fixed_inputs'], sphere_config=sphere,
         mean_undercooling_K=config['nucleation']['mean_undercooling_K'],
         std_undercooling_K=config['nucleation']['std_undercooling_K'])
+    if 'material_parameters' in config:
+        problem['parameters'] = problem['parameters']._replace(**{
+            name: jnp.asarray(config['material_parameters'][name], jnp.float32)
+            for name in ('m_g', 'kappa_g')})
+    metadata['actual_material_parameters'] = {name: float(getattr(problem['parameters'], name))
+        for name in ('m_g', 'kappa_g', 'kinetic_scale')}
+    case.write_json(out/'config.json', dict(config, reference_run=metadata))
     bank = problem['bank']
     def observe(eta, state):
         sites = eta[bank.site_linear_indices]
