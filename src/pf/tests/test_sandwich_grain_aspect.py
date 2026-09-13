@@ -1,0 +1,42 @@
+"""Checks for native connected grains and centroid-only Center selection."""
+import unittest
+import numpy as np
+from diagnostics.analyze_sandwich_2d_grain_aspect import (
+    connected_grain_labels, grain_regionprops, select_grains_by_centroid,
+)
+
+
+class GrainAspectTest(unittest.TestCase):
+    def test_components_and_full_shape_before_selection(self):
+        orientation = np.zeros((20, 30), dtype=int)
+        orientation[3:7, 3:7] = 1
+        orientation[10:14, 20:24] = 1
+        orientation[5:15, 10:14] = 2
+        grains = connected_grain_labels(orientation)
+        self.assertNotEqual(grains[4, 4], grains[11, 21])
+        p = grain_regionprops(grains)
+        j = np.flatnonzero(p['grain_id'] == grains[8, 11])[0]
+        chosen, _, x = select_grains_by_centroid(p, [22., 26.])
+        self.assertTrue(chosen[j])
+        self.assertEqual(x[j], 24.)
+        self.assertEqual(p['area_um2'][j], 160.)
+        self.assertAlmostEqual(p['aspect_ratio'][j], np.sqrt(99 / 15))
+        # Equivalent translated donor coordinates classify exactly the same grain.
+        translated, _, _ = select_grains_by_centroid(p, [130., 134.], shift=108.)
+        np.testing.assert_array_equal(chosen, translated)
+        at_right, _, _ = select_grains_by_centroid(p, [20., 24.])
+        self.assertFalse(at_right[j])
+
+    def test_four_connectivity_and_filters(self):
+        orientation = np.zeros((12, 12), dtype=int)
+        orientation[2, 2] = orientation[3, 3] = 1
+        orientation[5, 3:8] = 2
+        grains = connected_grain_labels(orientation)
+        self.assertNotEqual(grains[2, 2], grains[3, 3])
+        p = grain_regionprops(grains)
+        chosen, _, _ = select_grains_by_centroid(p, [0., 24.])
+        self.assertFalse(chosen.any())  # singleton, zero minor axis, outer boundary
+
+
+if __name__ == '__main__':
+    unittest.main()
