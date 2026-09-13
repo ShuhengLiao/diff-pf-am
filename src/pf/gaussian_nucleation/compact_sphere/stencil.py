@@ -39,6 +39,8 @@ def compact_kernel_weight(distance_um, radius_um, interface_width_um):
 
 
 def compact_sphere_offsets(model_config, sphere_config):
+    if sphere_config.single_cell:
+        return ((0, 0, 0, 1.0),)
     hx, hy, hz = (1000.0 * float(value) for value in model_config.spacing)
     support = (
         float(sphere_config.radius_um)

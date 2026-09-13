@@ -20,6 +20,7 @@ class CompactSphereConfig(NamedTuple):
     ac_substeps: int = 4
     site_chunk_size: int = 16
     insertion_alpha: float = 1.0
+    single_cell: bool = False
 
 
 class CompactSphereParameters(NamedTuple):
