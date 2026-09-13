@@ -44,7 +44,7 @@ def main():
     parser.add_argument('--max-updates', type=int, default=50)
     parser.add_argument('--q0-checkpoint', type=Path)
     parser.add_argument('--target-archive', type=Path,
-                        help='Replacement Sketch target; freeze WD0 from its original u0 callback')
+                        help='Replacement Sketch or Sandwich target; freeze WD0 in the original u0 callback')
     args = parser.parse_args()
     assert args.max_updates > 0
     args.production_code = args.baseline_run/'production'
@@ -52,7 +52,7 @@ def main():
     args.input_dir = args.baseline_run/'inputs'
     fresh_target = args.target_archive is not None
     if fresh_target:
-        assert args.task == 'sketch', 'Replacement target initialization is validated for Sketch'
+        assert args.task in ('sketch', 'sandwich'), 'Replacement target requires Sketch or Sandwich'
     else:
         args.target_archive = args.baseline_run/f'{args.task}_target_full_domain_0_520.npz'
     sys.path.insert(0, str(args.production_code.resolve()))
@@ -88,8 +88,8 @@ def main():
     module.validate_target(target)
     provenance = json.loads(str(target['provenance_json'])) if 'provenance_json' in target else {}
     target_metadata = dict(target_source=provenance.get('source_png', str(args.target_archive)),
-        target_shape=list(target['boundary'].shape) if args.task == 'sketch' else config['loss']['target_shape'],
-        target_dtype=str(target['boundary'].dtype) if args.task == 'sketch' else None,
+        target_shape=list(target['boundary'].shape) if args.task in ('sketch', 'sandwich') else config['loss']['target_shape'],
+        target_dtype=str(target['boundary'].dtype) if args.task in ('sketch', 'sandwich') else None,
         fresh_target=fresh_target)
     print(json.dumps(dict(stage='target_loaded', target=str(args.target_archive),
         q0_source=str(q0_source), baseline_WD0=baseline_wd0, **target_metadata)), flush=True)
@@ -136,7 +136,7 @@ def main():
     if fresh_target:
         wd0 = visual.scales['wd0']
         config['loss']['WD0_full'] = wd0
-        config['loss']['normalization_source'] = 'V4 original u0 initialization callback'
+        config['loss']['normalization_source'] = 'replacement target original u0 initialization callback'
         normalization = json.loads((out/'normalization.json').read_text())
         normalization.update(target=str(args.target_archive), q0_source=str(q0_source), **target_metadata)
         write_json(out/'normalization.json', normalization)
