@@ -15,7 +15,8 @@ OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
     tao_ls_armijo_nondescending=False)
 
 
-def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None):
+def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None,
+              initial_line_search_step=None):
     from petsc4py import PETSc
 
     q0 = evaluator.points[0]['q']
@@ -52,6 +53,8 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
         assert lmvm_history_size in (1, 2, 3)
         PETSc.Options()[history_key] = lmvm_history_size
     tao.setFromOptions()
+    if initial_line_search_step is not None:
+        tao.getLineSearch().setInitialStepLength(initial_line_search_step)
     if max_updates is not None:
         tao.setMaximumIterations(max_updates)
     models = []
@@ -78,6 +81,8 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
         native_max_function_evaluations=tao.getMaximumFunctionEvaluations(),
         native_tolerances=dict(zip(('gatol','grtol','gttol'), tao.getTolerances())),
         line_search_type=tao.getLineSearch().getType(),
+        initial_line_search_step=initial_line_search_step,
+        initial_step_interface='TAOLineSearch.setInitialStepLength' if initial_line_search_step is not None else 'native default',
         options={k:v for k,v in configured.items() if k.startswith(('tao_', 'mat_lmvm_'))},
         lmvm=dict(type=matrix.getType(), options_prefix=matrix.getOptionsPrefix(),
                   history_size_override=lmvm_history_size,
@@ -89,6 +94,8 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
         backward_kind=evaluator.metadata.get('physics',{}).get('backward_kind'))
     if evaluator.output:
         write_json(evaluator.output/'tao_config.json', snapshot)
+    if initial_line_search_step is not None:
+        print(json.dumps(dict(stage='tao_configuration', **snapshot)), flush=True)
 
     def read_lmvm_configuration(t):
         # The matrix may still be unallocated at u0. Only read after PETSc's own
@@ -122,6 +129,7 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
                 return  # A native failed search is not a new accepted point.
             raise NoPhysicalDisplacement('FP32 no physical displacement')
         row = dict(model_update=len(models), native_iteration=iteration, **evaluator.describe(q))
+        row['accepted_line_search_step'] = float(t.getSolutionStatus()[4]) if iteration else None
         models.append(row)
         if len(models) == 1 and evaluator.output:
             read_lmvm_configuration(t)

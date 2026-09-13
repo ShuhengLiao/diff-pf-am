@@ -14,15 +14,26 @@ from src.pf.calibration import in718_wd as case
 from src.pf.tasks.benchmark_in718_calibration import make_objective
 
 
-def material_from_u(u):
+DEFAULT_RATIO_BOUNDS = ((.25, 4.), (.25, 4.))
+
+
+def material_from_u(u, ratio_bounds=DEFAULT_RATIO_BOUNDS):
     u = jnp.asarray(u, jnp.float32)
-    s = jnp.log(jnp.float32(.25)) + u * jnp.log(jnp.float32(16.))
+    bounds = jnp.asarray(ratio_bounds, jnp.float32)
+    s = jnp.log(bounds[:, 0]) + u * jnp.log(bounds[:, 1]/bounds[:, 0])
     return jnp.asarray([case.M0, case.K0], jnp.float32) * jnp.exp(s)
 
 
-def coordinate_gradients(material, physical_gradient):
+def coordinate_gradients(material, physical_gradient, ratio_bounds=DEFAULT_RATIO_BOUNDS):
     gs = np.asarray(material, np.float32) * np.asarray(physical_gradient, np.float32)
-    return gs, gs * np.log(np.float32(16.))
+    bounds = np.asarray(ratio_bounds, np.float32)
+    return gs, gs * np.log(bounds[:, 1]/bounds[:, 0])
+
+
+def u_from_ratios(ratios, ratio_bounds=DEFAULT_RATIO_BOUNDS):
+    bounds = np.asarray(ratio_bounds, np.float32)
+    return ((np.log(np.asarray(ratios, np.float32))-np.log(bounds[:, 0])) /
+            np.log(bounds[:, 1]/bounds[:, 0])).astype(np.float32)
 
 
 def direction_check(ad, fd):

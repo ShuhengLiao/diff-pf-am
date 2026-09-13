@@ -13,7 +13,7 @@ import numpy as np
 from src.pf.calibration import in718_wd as case
 from src.pf.tasks.benchmark_in718_calibration import make_objective
 from src.pf.tasks.check_in718_material_gradient import (
-    coordinate_gradients, health_record, material_from_u, read_configuration,
+    coordinate_gradients, health_record, material_from_u, read_configuration, u_from_ratios,
 )
 
 # The existing production driver uses sibling imports when launched as a script.
@@ -37,7 +37,15 @@ def main():
     for name in ('config', 'preview-config', 'gate', 'reference-yz', 'output-dir'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--code-commit', required=True)
+    parser.add_argument('--ratio-bounds', type=float, nargs=4, default=[.25, 4., .25, 4.])
+    parser.add_argument('--initial-line-search-step', type=float)
+    parser.add_argument('--max-updates', type=int, default=300)
+    parser.add_argument('--reuse-gate', action='store_true')
     args = parser.parse_args()
+    bounds = np.asarray(args.ratio_bounds, np.float32).reshape(2, 2)
+    if not np.all((bounds[:, 0] > 0) & (bounds[:, 0] < 1) & (bounds[:, 1] > 1)):
+        raise ValueError('Material bounds must be positive and contain reference')
+    q0 = u_from_ratios([1., 1.], bounds)
     gate = json.loads(args.gate.read_text())
     if not gate['completed'] or not gate['passed']:
         raise RuntimeError('Material gradient gate did not pass')
@@ -49,6 +57,8 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     (out/'numpy').mkdir()
     runtime = case.runtime_metadata()
+    gate_f = 0 if args.reuse_gate else gate['F_only']
+    gate_g = 0 if args.reuse_gate else gate['G']
     objective, _, _, visual, _, _, _ = make_objective(config, denominator, retain_yz=True)
     def forward_only(material):
         value, aux = objective(material)
@@ -60,17 +70,16 @@ def main():
     print(json.dumps(dict(stage='compile_FG_started')), flush=True)
     compiled_g = jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(p0).compile()
     compile_seconds = time.monotonic()-compile_started
-    q0 = np.array([.5, .5], np.float32)
-    np.testing.assert_array_equal(material_from_u(q0), p0)
+    np.testing.assert_allclose(material_from_u(q0, bounds), p0, rtol=2e-7, atol=0.)
     reference = gate['reference']
-    _, g0 = coordinate_gradients(p0, reference['gradient'])
+    _, g0 = coordinate_gradients(p0, reference['gradient'], bounds)
     with np.load(args.reference_yz, allow_pickle=False) as saved:
         eta0 = saved['eta_yz'].copy()
     payloads = {q0.tobytes(): dict(eta_yz=eta0, health=health_record(reference['aux']))}
     call_seconds = dict(F=0., G=0.)
 
     def evaluate(u, need_gradient):
-        material = material_from_u(u)
+        material = material_from_u(u, bounds)
         start = time.monotonic()
         result = jax.device_get(jax.block_until_ready(
             (compiled_g if need_gradient else compiled_f)(material)))
@@ -88,7 +97,7 @@ def main():
             u=np.asarray(u).tolist(), material=np.asarray(material).tolist(),
             seconds=seconds, raw_wd=raw, counts=health['counts'])), flush=True)
         if need_gradient:
-            _, gradient = coordinate_gradients(material, physical_gradient)
+            _, gradient = coordinate_gradients(material, physical_gradient, bounds)
             if not np.isfinite(gradient).all():
                 raise FloatingPointError('Nonfinite material gradient; stop without rerun')
             _, cached = evaluator.find(u)
@@ -107,12 +116,15 @@ def main():
         experiment_commit=args.code_commit, runtime=runtime, physics=config['physics'],
         frozen_config=config, beta=50, compile_seconds=compile_seconds,
         reference_gradient_reused=True, reference_gradient_source=gate['reference_gradient_source'],
-        gate_source=str(args.gate), gate_F_only=gate['F_only'], gate_G=gate['G'],
+        gate_source=str(args.gate), gate_reused=args.reuse_gate, gate_F_only=gate_f, gate_G=gate_g,
         initial_material_gradient_physical=reference['gradient'],
         initial_gradient_u=g0.tolist(), q0_source=str(args.reference_yz),
         production_import=case.__file__,
-        controller=dict(dof=2, mapping='s=log(0.25)+u*log(16); material=reference*exp(s)',
-                        reference=[case.M0, case.K0], ratio_bounds=[.25, 4.]),
+        controller=dict(dof=2, mapping='s=log(lower)+u*log(upper/lower); material=reference*exp(s)',
+                        reference=[case.M0, case.K0], ratio_bounds=bounds.tolist(), u0=q0.tolist()),
+        initial_line_search_step=args.initial_line_search_step,
+        requested_max_updates=args.max_updates,
+        search_direction_logging='No native search-direction getter in this petsc4py; not reconstructed',
         count_convention='F counts F-only; G counts F+G; total PF forwards=F+G; gate separate',
         history_persisted=False)
     write_json(out/'config.json', evaluator.metadata)
@@ -123,7 +135,7 @@ def main():
         point = e.points[row['point_id']]
         u = point['q']
         payload = payloads[u.tobytes()]
-        material = np.asarray(material_from_u(u))
+        material = np.asarray(material_from_u(u, bounds))
         ratios = material/np.array([case.M0, case.K0], np.float32)
         iteration = row['model_update']
         row.update(u_m=float(u[0]), u_kappa=float(u[1]), m_g=float(material[0]),
@@ -145,7 +157,7 @@ def main():
         if iteration == 15:
             eta = dict(measured_at_iteration=15, F_only=e.f_count, G=e.g_count,
                 elapsed_seconds=row['wall_seconds'],
-                remaining_seconds_estimate=row['wall_seconds']/15*(300-15))
+                remaining_seconds_estimate=row['wall_seconds']/15*(args.max_updates-15))
             write_json(out/'eta.json', eta)
             print(json.dumps(dict(stage='eta_updated', **eta)), flush=True)
         write_json(out/'progress.json', progress)
@@ -160,13 +172,14 @@ def main():
         summary.update(best=best if np.isfinite(best['raw_wd']) else None,
             total_pf_forwards=evaluator.f_count+evaluator.g_count,
             total_pf_gradients=evaluator.g_count, evaluation_seconds=call_seconds,
-            gate_F_only=gate['F_only'], gate_G=gate['G'], history_persisted=False)
+            gate_F_only=gate_f, gate_G=gate_g, history_persisted=False)
         write_json(out/'summary.json', summary)
         write_json(out/'progress.json', dict(stage=stage, summary=summary))
         print(json.dumps(dict(stage=stage, **summary)), flush=True)
 
     try:
-        summary, _ = solve_tao(evaluator, max_updates=300, on_model=on_model)
+        summary, _ = solve_tao(evaluator, max_updates=args.max_updates, on_model=on_model,
+                              initial_line_search_step=args.initial_line_search_step)
     except Exception:
         if (out/'summary.json').is_file():
             finish(json.loads((out/'summary.json').read_text()), 'failed')
