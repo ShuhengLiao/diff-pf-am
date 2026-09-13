@@ -36,6 +36,7 @@ def style(axes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, required=True)
+    parser.add_argument('--previous-run', type=Path)
     args = parser.parse_args()
     root = args.run
     config = json.loads((root/'config.json').read_text())
@@ -64,6 +65,7 @@ def main():
             eta = saved['eta_yz'].copy()
             iteration, u = int(saved['iteration']), saved['u'].copy()
             logged_raw = float(saved['raw_wd'])
+            gradient_u = saved['gradient_u'].copy()
             assert str(saved['role']) == role and int(saved['schema_version']) == 1
         if eta.shape != (100, 100, 30) or eta.dtype != np.float32 or not np.isfinite(eta).all():
             raise ValueError('Invalid retained eta_YZ')
@@ -75,6 +77,7 @@ def main():
         np.testing.assert_allclose(raw, logged_raw, rtol=1e-6, atol=1e-7)
         point = next(row for row in history if int(row['model_update']) == iteration)
         metrics.update(role=role, iteration=iteration, u=u.tolist(), raw_wd=raw,
+            gradient_u=gradient_u.tolist(), interior=bool(np.all((u > 0) & (u < 1))),
             normalized_loss=raw/config['WD0'], m_g=float(point['m_g']),
             kappa_g=float(point['kappa_g']), m_ratio=float(point['m_ratio']),
             kappa_ratio=float(point['kappa_ratio']),
@@ -121,6 +124,23 @@ def main():
                               raw_wd=11.83349895477295),
         metric_definition='Existing fixed-mask hard-boundary pooled intercepts, descriptive only',
         full_pf_F=0, full_pf_G=0)
+    if args.previous_run is not None:
+        previous = json.loads((args.previous_run/'preview/metrics.json').read_text())
+        assert previous['denominator'] == config['WD0'] and previous['beta'] == 50
+        result['previous_bound_solution'] = previous['rows'][1]
+        result['previous_run'] = str(args.previous_run.resolve())
+        result['first_accepted'] = history[1] if len(history) > 1 else None
+        with np.load(args.previous_run/'preview/wd_inputs_and_q.npz', allow_pickle=False) as saved:
+            np.testing.assert_array_equal(saved['mask'], mask)
+            np.testing.assert_array_equal(saved['target_boundary'], target)
+            old_image = saved['best_soft'].copy()
+        fig, axes = plt.subplots(1, 4, figsize=(13.6, 4.), layout='constrained')
+        for ax, image, label in zip(axes, (target, arrays['initial_soft'], old_image, arrays['best_soft']),
+                ('Experiment', 'Initial', 'Previous bounds', 'New Best')):
+            panel(ax, image, label)
+        style(axes)
+        fig.savefig(out/'figures/comparison_previous_bounds.png', dpi=600)
+        plt.close(fig)
     case.write_json(out/'metrics.json', result)
     print(json.dumps(result), flush=True)
 
