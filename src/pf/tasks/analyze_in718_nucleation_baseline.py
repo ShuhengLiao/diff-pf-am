@@ -104,7 +104,7 @@ def simulation_metrics(path, mask, times):
                         fired=fired, blocked=blocked, resolved=resolved)
 
 
-def plot_comparison(output, arrays, radius, mean=12., std=6.):
+def plot_comparison(output, arrays, radius, mean=12., std=6., labels=None):
     import matplotlib.pyplot as plt
     from matplotlib import font_manager
     from figures.icces_figs.plot_style import apply_relative_frame_style
@@ -117,7 +117,7 @@ def plot_comparison(output, arrays, radius, mean=12., std=6.):
         'axes.edgecolor': '#202020', 'text.color': '#202020', 'savefig.facecolor': 'white'})
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.8), constrained_layout=True)
     for ax, key, title in zip(axes, ('experiment', 'old_hard_boundary', 'candidate_hard_boundary'),
-                             ('a  Experiment', 'b  Old r = 8 µm, 12 ± 6 K',
+                             labels or ('a  Experiment', 'b  Old r = 8 µm, 12 ± 6 K',
                               f'c  New r = {radius:g} µm, {mean:g} ± {std:g} K')):
         ax.imshow(arrays[key], cmap='gray_r', vmin=0, vmax=1, origin='upper',
                   extent=(22, 178, 150, 0), interpolation='nearest')
@@ -135,6 +135,8 @@ def main():
     parser.add_argument('--old-reference', type=Path, required=True)
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--old-label')
+    parser.add_argument('--candidate-label')
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     candidate_config = json.loads((args.candidate.parent / 'config.json').read_text())
@@ -147,7 +149,10 @@ def main():
     exp_metrics.update(component_counts(np.zeros(mask.shape, np.int32),
         mask & ~(experiment > 0), cut_boundary=mask & ~ndimage.binary_erosion(mask)))
     exp_metrics['component_count_definition'] = '4-connected boundary-free regions; open boundaries can merge grains'
-    times = candidate_crossing_times(fixed, bank)
+    old_config = json.loads((args.old_reference.parent / 'config.json').read_text())
+    times = candidate_crossing_times(fixed, bank,
+        old_config['nucleation']['mean_undercooling_K'],
+        old_config['nucleation']['std_undercooling_K'])
     old_metrics, old = simulation_metrics(args.old_reference, mask, times)
     candidate_times = candidate_crossing_times(fixed, bank,
         candidate_config['nucleation']['mean_undercooling_K'],
@@ -178,7 +183,9 @@ def main():
     figures.mkdir()
     plot_comparison(figures, arrays, radius,
         candidate_config['nucleation']['mean_undercooling_K'],
-        candidate_config['nucleation']['std_undercooling_K'])
+        candidate_config['nucleation']['std_undercooling_K'],
+        labels=('a  Experiment', args.old_label, args.candidate_label)
+            if args.old_label and args.candidate_label else None)
     print(json.dumps(summary, allow_nan=False), flush=True)
 
 

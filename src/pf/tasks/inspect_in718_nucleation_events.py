@@ -79,6 +79,10 @@ def main():
         post_insertion_macrostep_offsets=offsets.tolist(),
         assigned_center_eta_quantiles=[quantiles(sample_amplitude[:, i]) for i in range(len(offsets))],
         final_assigned_center_eta_quantiles=quantiles(amplitude[-1, fired]),
+        insertion_alpha=sphere.insertion_alpha,
+        radial_distance_um=[0, 1, 2, 3, 4, 5, 6],
+        radial_w=[compact_kernel_weight(r, sphere.radius_um, sphere.interface_width_um) for r in range(7)],
+        radial_alpha_w=[sphere.insertion_alpha*compact_kernel_weight(r, sphere.radius_um, sphere.interface_width_um) for r in range(7)],
         core_cells=int(np.count_nonzero(np.asarray(stencil.kernel_weights[0]) == 1)),
         support_cells=int(stencil.num_offsets), core_radius_um=sphere.radius_um-sphere.interface_width_um/2,
         support_radius_um=sphere.radius_um+sphere.interface_width_um/2,
@@ -109,7 +113,9 @@ def main():
     r = np.linspace(0, 8, 161)
     weights = [compact_kernel_weight(x, sphere.radius_um, sphere.interface_width_um) for x in r]
     fig, ax = plt.subplots(figsize=(4.5,3.5), constrained_layout=True)
-    ax.plot(r, weights, color='#2166ac', linewidth=2)
+    ax.plot(r, weights, color='#888888', linewidth=2, label='w')
+    ax.plot(r, np.asarray(weights)*sphere.insertion_alpha, color='#2166ac', linewidth=2, label='αw')
+    ax.legend(frameon=False)
     ax.set(xlabel='Radius (µm)', ylabel='Insertion weight', ylim=(-.03,1.05))
     apply_relative_frame_style([ax])
     fig.savefig(figures/'insertion_profile.png', dpi=600)

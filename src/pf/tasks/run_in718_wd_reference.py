@@ -18,6 +18,7 @@ def main():
     parser.add_argument('--code-commit', required=True)
     parser.add_argument('--radius-um', type=float)
     parser.add_argument('--profile-width-um', type=float)
+    parser.add_argument('--insertion-alpha', type=float)
     parser.add_argument('--record-site-history', action='store_true')
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
@@ -26,6 +27,8 @@ def main():
         sphere = sphere._replace(radius_um=args.radius_um)
     if args.profile_width_um is not None:
         sphere = sphere._replace(interface_width_um=args.profile_width_um)
+    if args.insertion_alpha is not None:
+        sphere = sphere._replace(insertion_alpha=args.insertion_alpha)
     config['nucleation']['sphere'] = sphere._asdict()
     config['nucleation']['bank_reused_without_resampling'] = True
     if not config['tests_passed'] or jax.config.jax_enable_x64 or jax.devices()[0].platform != 'gpu':

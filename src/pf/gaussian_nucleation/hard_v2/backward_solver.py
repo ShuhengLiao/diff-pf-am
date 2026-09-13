@@ -467,7 +467,7 @@ def make_hard_v2_backward_forward(
                         )
                     fire = amplitude > 0.5
                     hypothetical_eta = implant_nucleus(
-                        probe_eta, event_id, stencil
+                        probe_eta, event_id, stencil, problem["sphere_config"].insertion_alpha
                     )
                     next_eta, next_fraction = embed_hypothetical_event(
                         committed_eta,

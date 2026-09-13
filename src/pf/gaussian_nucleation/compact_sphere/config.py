@@ -19,6 +19,7 @@ class CompactSphereConfig(NamedTuple):
     q_tau: float = 0.02
     ac_substeps: int = 4
     site_chunk_size: int = 16
+    insertion_alpha: float = 1.0
 
 
 class CompactSphereParameters(NamedTuple):
@@ -61,6 +62,8 @@ def validate_compact_sphere_config(config):
         )
     if not 0.0 < float(config.q_write_max) <= 1.0:
         raise ValueError("q_write_max must lie in (0, 1]")
+    if not 0.0 < float(config.insertion_alpha) <= 1.0:
+        raise ValueError("insertion_alpha must lie in (0, 1]")
     if int(config.ac_substeps) <= 0:
         raise ValueError("ac_substeps must be positive")
     if int(config.site_chunk_size) <= 0:

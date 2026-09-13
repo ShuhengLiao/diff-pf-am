@@ -267,6 +267,7 @@ def make_hard_v2_forward(
                         stencil,
                         q_occ_max=q_occ,
                         ac_substeps=ac_substeps,
+                        insertion_alpha=problem["sphere_config"].insertion_alpha,
                     )
                     next_resolution_step = current_resolution_step.at[
                         event_id

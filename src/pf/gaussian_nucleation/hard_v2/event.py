@@ -66,8 +66,8 @@ def full_support_q(eta, event_id, stencil):
     return jnp.max(q_rows)
 
 
-def implant_nucleus(eta, event_id, stencil):
-    """Write the fixed candidate nucleus without any additional hard gate."""
+def implant_nucleus(eta, event_id, stencil, insertion_alpha=1.0):
+    """Blend with alpha*w; JAX differentiates this same state map in reverse."""
     targets = stencil.target_cell_indices[event_id]
     valid = stencil.target_valid[event_id]
     kernel = stencil.kernel_weights[event_id]
@@ -75,7 +75,7 @@ def implant_nucleus(eta, event_id, stencil):
 
     def body(index, field):
         target = targets[index]
-        weight = kernel[index]
+        weight = jnp.asarray(insertion_alpha, eta.dtype) * kernel[index]
         enabled = valid[index] & (weight > 0.0)
 
         def update(values):
@@ -106,6 +106,7 @@ def advance_continuous_event(
     *,
     q_occ_max,
     ac_substeps,
+    insertion_alpha=1.0,
 ):
     """Probe one exact crossing and commit PF only when the event fires."""
     substeps = jnp.asarray(ac_substeps, dtype=eta.dtype)
@@ -150,7 +151,7 @@ def advance_continuous_event(
     eta_next, fraction_next = jax.lax.cond(
         fire,
         lambda _: (
-            implant_nucleus(probe_eta, event_id, stencil),
+            implant_nucleus(probe_eta, event_id, stencil, insertion_alpha),
             event_fraction,
         ),
         lambda _: (committed_eta, committed_fraction),
