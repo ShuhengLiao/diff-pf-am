@@ -497,18 +497,18 @@ def make_hard_v2_backward_forward(
                     event_value,
                 )
 
-            eta_events, last_fraction, state_events, blocked_events = (
-                jax.lax.fori_loop(
-                    0,
-                    capacity,
-                    event_body,
-                    (
-                        eta,
-                        jnp.asarray(0.0, dtype=initial_eta.dtype),
-                        hard_state,
-                        blocked,
-                    ),
-                )
+            event_initial = (
+                eta,
+                jnp.asarray(0.0, dtype=initial_eta.dtype),
+                hard_state,
+                blocked,
+            )
+            # Empty steps have no active event slot; bypass the loop and its transpose.
+            eta_events, last_fraction, state_events, blocked_events = jax.lax.cond(
+                count > 0,
+                lambda values: jax.lax.fori_loop(0, capacity, event_body, values),
+                lambda values: values,
+                event_initial,
             )
             eta_next = integrate(
                 eta_events,
