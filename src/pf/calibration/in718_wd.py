@@ -116,7 +116,7 @@ def load_frozen(path):
     return data, bank
 
 
-def build_problem(path, *, sphere_config=SPHERE):
+def build_problem(path, *, sphere_config=SPHERE, mean_undercooling_K=12., std_undercooling_K=6.):
     data, bank = load_frozen(path)
     config = model_config()
     return dict(config=config, sphere_config=sphere_config, bank=bank,
@@ -124,14 +124,15 @@ def build_problem(path, *, sphere_config=SPHERE):
         initial_eta=jax.nn.one_hot(jnp.asarray(data['initial_orientation_indices']), 30,
                                   dtype=jnp.float32),
         temperature_for_process=temperature_for_process(data['centroids']),
-        parameters=parameters_from_s(jnp.zeros(2, jnp.float32)))
+        parameters=parameters_from_s(jnp.zeros(2, jnp.float32))._replace(
+            mean_undercooling_K=mean_undercooling_K, std_undercooling_K=std_undercooling_K))
 
 
-def build_forward(problem, capacity, n_steps=N_STEPS, integrator='custom_vjp'):
+def build_forward(problem, capacity, n_steps=N_STEPS, integrator='custom_vjp', observe_step=None):
     return make_hard_v2_backward_forward(problem, n_steps=n_steps, capacity=capacity,
         backward_kind='time_only', q_occ_max=.1, remat_mode='three_level',
         remat_inner_steps=32, remat_chunks_per_block=64,
-        pf_integrator=integrator, fixed_pf_parameters=problem['parameters'])
+        pf_integrator=integrator, fixed_pf_parameters=problem['parameters'], observe_step=observe_step)
 
 
 def freeze_inputs(output):
@@ -163,11 +164,11 @@ def freeze_inputs(output):
     return path, arrays, bank
 
 
-def guard_capacity(centroids, bank):
+def guard_capacity(centroids, bank, mean_undercooling_K=12., std_undercooling_K=6.):
     """Count the actual hard-V2 guard opportunities on candidate sites only."""
     temp = temperature_for_process(centroids[np.asarray(bank.site_linear_indices)])
     process = jnp.asarray(THERMAL, jnp.float32)
-    critical = truncated_gaussian_undercooling(bank.threshold_uniform, 12., 6.)
+    critical = truncated_gaussian_undercooling(bank.threshold_uniform, mean_undercooling_K, std_undercooling_K)
     initial = temp(0, process).reshape(-1)
 
     def step(carry, n):

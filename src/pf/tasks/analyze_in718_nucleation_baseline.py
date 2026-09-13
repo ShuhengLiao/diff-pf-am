@@ -46,21 +46,14 @@ def scale_decision(experiment, candidate):
     ratios = {key: candidate[key] / experiment[key]
               if candidate[key] is not None and experiment[key] not in (None, 0) else None
               for key in keys}
-    values = list(ratios.values())
-    if any(value is None or not np.isfinite(value) for value in values):
-        return 'stop_undefined_scale', ratios
-    if all(2 / 3 <= value <= 1.5 for value in values):
-        return 'near_experiment_pending_visual_check', ratios
-    if values[0] < 2 / 3 and values[1] < 2 / 3 and values[2] > 1.5:
-        return 'too_fine_radius6_only_if_current_radius4', ratios
-    return 'stop_coarse_or_mixed', ratios
+    return 'descriptive_only_not_a_nucleation_acceptance_test', ratios
 
 
-def candidate_crossing_times(fixed, bank):
+def candidate_crossing_times(fixed, bank, mean=12., std=6.):
     """Recover one-shot crossing times from site thermal history, without PF."""
     temperature = case.temperature_for_process(fixed['centroids'][np.asarray(bank.site_linear_indices)])
     process = jnp.asarray(case.THERMAL, jnp.float32)
-    critical = truncated_gaussian_undercooling(bank.threshold_uniform, 12., 6.)
+    critical = truncated_gaussian_undercooling(bank.threshold_uniform, mean, std)
     initial = temperature(0, process).reshape(-1)
 
     def step(carry, n):
@@ -111,7 +104,7 @@ def simulation_metrics(path, mask, times):
                         fired=fired, blocked=blocked, resolved=resolved)
 
 
-def plot_comparison(output, arrays, radius):
+def plot_comparison(output, arrays, radius, mean=12., std=6.):
     import matplotlib.pyplot as plt
     from matplotlib import font_manager
     from figures.icces_figs.plot_style import apply_relative_frame_style
@@ -124,8 +117,8 @@ def plot_comparison(output, arrays, radius):
         'axes.edgecolor': '#202020', 'text.color': '#202020', 'savefig.facecolor': 'white'})
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.8), constrained_layout=True)
     for ax, key, title in zip(axes, ('experiment', 'old_hard_boundary', 'candidate_hard_boundary'),
-                             ('a  Experiment', 'b  Old reference, r = 8 µm',
-                              f'c  Candidate, r = {radius:g} µm')):
+                             ('a  Experiment', 'b  Old r = 8 µm, 12 ± 6 K',
+                              f'c  New r = {radius:g} µm, {mean:g} ± {std:g} K')):
         ax.imshow(arrays[key], cmap='gray_r', vmin=0, vmax=1, origin='upper',
                   extent=(22, 178, 150, 0), interpolation='nearest')
         ax.text(.01, 1.035, title, transform=ax.transAxes, ha='left', va='bottom')
@@ -156,7 +149,10 @@ def main():
     exp_metrics['component_count_definition'] = '4-connected boundary-free regions; open boundaries can merge grains'
     times = candidate_crossing_times(fixed, bank)
     old_metrics, old = simulation_metrics(args.old_reference, mask, times)
-    new_metrics, new = simulation_metrics(args.candidate, mask, times)
+    candidate_times = candidate_crossing_times(fixed, bank,
+        candidate_config['nucleation']['mean_undercooling_K'],
+        candidate_config['nucleation']['std_undercooling_K'])
+    new_metrics, new = simulation_metrics(args.candidate, mask, candidate_times)
     decision, ratios = scale_decision(exp_metrics, new_metrics)
     health = candidate_config['reference_run']
     if (not health['finite'] or any(health[k] for k in
@@ -180,7 +176,9 @@ def main():
     case.write_json(out / 'config.json', summary)
     figures = out / 'figures'
     figures.mkdir()
-    plot_comparison(figures, arrays, radius)
+    plot_comparison(figures, arrays, radius,
+        candidate_config['nucleation']['mean_undercooling_K'],
+        candidate_config['nucleation']['std_undercooling_K'])
     print(json.dumps(summary, allow_nan=False), flush=True)
 
 

@@ -18,9 +18,10 @@ def main():
     parser.add_argument('--code-commit', required=True)
     parser.add_argument('--radius-um', type=float)
     parser.add_argument('--profile-width-um', type=float)
+    parser.add_argument('--record-site-history', action='store_true')
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
-    sphere = case.SPHERE
+    sphere = case.SPHERE._replace(**config['nucleation']['sphere'])
     if args.radius_um is not None:
         sphere = sphere._replace(radius_um=args.radius_um)
     if args.profile_width_um is not None:
@@ -34,8 +35,17 @@ def main():
     metadata = dict(**case.runtime_metadata(), code_commit=args.code_commit,
                     config=str(args.config.resolve()), full_pf_F=1, full_pf_G=0)
     case.write_json(out/'config.json', dict(config, reference_run=metadata))
-    problem = case.build_problem(config['fixed_inputs'], sphere_config=sphere)
-    forward = jax.jit(case.build_forward(problem, config['physics']['capacity']))
+    problem = case.build_problem(config['fixed_inputs'], sphere_config=sphere,
+        mean_undercooling_K=config['nucleation']['mean_undercooling_K'],
+        std_undercooling_K=config['nucleation']['std_undercooling_K'])
+    bank = problem['bank']
+    def observe(eta, state):
+        sites = eta[bank.site_linear_indices]
+        return dict(amplitude=sites[jnp.arange(bank.accepted_count), bank.orientations],
+                    q=jnp.sum(sites * sites, axis=-1),
+                    fired=state.fired[:bank.accepted_count])
+    forward = jax.jit(case.build_forward(problem, config['physics']['capacity'],
+        observe_step=observe if args.record_site_history else None))
     process, parameters = jnp.asarray(case.THERMAL,jnp.float32), problem['parameters']
     start = time.monotonic()
     compiled = forward.lower(process, parameters).compile()
@@ -51,6 +61,8 @@ def main():
     if not health['finite'] or any(health[k] for k in ('overflow_count','invalid_time_count','ordering_error_count')):
         print(json.dumps(dict(stage='reference_failed',**health)),flush=True)
         raise RuntimeError('Production health check failed; do not rerun automatically')
+    if args.record_site_history:
+        np.savez_compressed(out/'site_history.npz', **result['observations'])
     eta = np.asarray(result['eta'])
     temperature = np.asarray(result['temperature'])
     if eta.dtype != np.float32 or eta.shape != (1000000,30):
@@ -61,12 +73,14 @@ def main():
         shape_zyx=np.asarray([100,100,100],np.int32), spacing_mm=np.asarray([.002]*3),
         x_index=np.int32(50), final_time_s=np.asarray(.0015),
         fired=np.asarray(result['state'].fired), resolved=np.asarray(result['state'].resolved),
+        eligible=np.asarray(result['state'].melt_peak_margin_K >= 0),
         blocked=np.asarray(result['blocked']), **{k:np.asarray(v) for k,v in health.items()})
     np.savez_compressed(out/'reference_full.npz', eta=eta, temperature=temperature, **common)
     np.savez_compressed(out/'reference_yz.npz', eta_yz=yz, temperature_yz=temperature_yz, **common)
     q = np.sum(yz*yz,axis=-1)
     metadata.update(compile_seconds=compile_seconds,forward_seconds=forward_seconds,
         **health,fired_count=int(result['state'].fired.sum()),blocked_count=int(result['blocked'].sum()),
+        eligible_count=int(np.count_nonzero(result['state'].melt_peak_margin_K >= 0)),
         resolved_count=int(result['state'].resolved.sum()),
         eta_min=float(eta.min()), eta_max=float(eta.max()),
         final_yz_temperature_max_K=float(temperature_yz.max()),

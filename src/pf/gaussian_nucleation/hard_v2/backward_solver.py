@@ -185,6 +185,7 @@ def make_hard_v2_backward_forward(
     timing_diagnostic=False,
     stop_pf_temperature_gradient=False,
     triangular_delta=None,
+    observe_step=None,
 ):
     """Build the exact hard primal with the selected fire sensitivity.
 
@@ -532,7 +533,14 @@ def make_hard_v2_backward_forward(
             )
 
         with jax.named_scope("pf_checkpoint_scan"):
-            if remat_mode == "three_level":
+            if observe_step is not None:
+                # Read-only diagnostics of the same primal, without retaining full states.
+                def observed_step(value, step_id):
+                    updated = one_step(value, step_id)
+                    return updated, observe_step(updated[0], updated[2])
+                final, observations = jax.lax.scan(
+                    observed_step, carry, jnp.arange(n_steps, dtype=jnp.int32))
+            elif remat_mode == "three_level":
                 final = _three_level_rematerialized_scan(
                     one_step,
                     carry,
@@ -561,6 +569,7 @@ def make_hard_v2_backward_forward(
             maximum_opportunities,
         ) = final
         return {
+            **({"observations": observations} if observe_step is not None else {}),
             "eta": final_eta,
             "temperature": final_temperature,
             "state": final_state,
