@@ -36,7 +36,7 @@ def measured(function):
     return result, dict(seconds=seconds, peak_gpu_memory_mib=max(samples, default=None))
 
 
-def make_objective(config, denominator):
+def make_objective(config, denominator, *, retain_yz=False):
     sphere = case.SPHERE._replace(**config['nucleation']['sphere'])
     assert (sphere.radius_um, sphere.interface_width_um, sphere.insertion_alpha,
             sphere.single_cell) == (4., 4., 1., False)
@@ -69,6 +69,8 @@ def make_objective(config, denominator):
             'invalid_time_count', 'ordering_error_count', 'blocked')}
         aux.update(fired=result['state'].fired, resolved=result['state'].resolved,
             eligible=result['state'].melt_peak_margin_K >= 0)
+        if retain_yz:
+            aux['eta_yz'] = yz
         return value, aux
     return objective, problem, forward, visual, callback_records, traces, mask
 
