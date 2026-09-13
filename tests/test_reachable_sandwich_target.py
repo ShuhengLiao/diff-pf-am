@@ -15,7 +15,7 @@ def test_crops_and_endpoint_are_exact_outside_four_sample_seams():
     hard, mixed = builder.compose(arrays)
     assert hard.shape == mixed.shape == (101,521)
     np.testing.assert_array_equal(hard[:,:200], arrays[0][:,20:220])
-    np.testing.assert_array_equal(hard[:,200:320], arrays[1][:,80:200])
+    np.testing.assert_array_equal(hard[:,200:320], arrays[1][:,60:180])
     np.testing.assert_array_equal(hard[:,320:], arrays[2][:,300:501])
     outside = np.ones(521,bool)
     for seam in (200,320): outside[seam-2:seam+2] = False
@@ -27,19 +27,21 @@ def test_native_mapping_and_archive_roundtrip(tmp_path):
     labels = np.broadcast_to(np.arange(260)%20,(50,260)).astype(np.int16)
     donors = {n:dict(labels=labels,eta_xz=np.eye(20,dtype=np.float32)[labels],
                     colors=np.ones((20,3),np.float32),melted=np.ones((50,260),bool),source=n+'.npz')
-              for n in (*builder.SOURCES,'central_pulse')}
+              for n in set(builder.SOURCES)}
     target=builder.construct(donors)
-    expected=np.concatenate([labels[:,10:110],labels[:,40:100],labels[:,150:250]],axis=1)
+    expected=np.concatenate([labels[:,10:110],labels[:,30:90],labels[:,10:110][:,::-1]],axis=1)
     np.testing.assert_array_equal(target['native_labels_xz'],expected)
-    np.testing.assert_array_equal(target['translations_xz_px'],[[-20,0],[120,0],[20,0]])
+    np.testing.assert_array_equal(target['translations_xz_px'],[[-20,0],[140,0],[540,0]])
+    np.testing.assert_array_equal(target['scale_factors_xz'],[[1,1],[1,1],[-1,1]])
+    np.testing.assert_array_equal(target['native_labels_xz'][:,160:],target['native_labels_xz'][:,:100][:,::-1])
     path=tmp_path/'target.npz'
     np.savez_compressed(path,**target)
     with np.load(path,allow_pickle=False) as saved:
         for key,value in target.items():
             np.testing.assert_array_equal(saved[key],value)
             assert saved[key].dtype == np.asarray(value).dtype
-    reference=builder.construct(donors,'central_pulse')
-    np.testing.assert_array_equal(reference['native_labels_xz'][:,100:160],labels[:,60:120])
+    reference=builder.construct(donors,(40,160))
+    np.testing.assert_array_equal(reference['native_labels_xz'][:,100:160],labels[:,20:80])
 
 
 def test_replacement_leaves_scale_for_first_callback_and_legacy_freezes():

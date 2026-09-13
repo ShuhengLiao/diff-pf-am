@@ -9,8 +9,9 @@ import numpy as np
 
 EXTENT = (0., 520., 0., 100.)
 CUTS = (0, 200, 320, 520)
-SOURCES = ('mild_cosine', 'constant_600', 'constant_300')
-WINDOWS = ((20, 220), (80, 200), (300, 500))
+SOURCES = ('mild_cosine', 'constant_600', 'mild_cosine')
+WINDOWS = ((20, 220), (60, 180), (20, 220))
+SAMPLING_WINDOWS = (WINDOWS[0], WINDOWS[1], (300, 500))
 
 
 def read_donor(path):
@@ -43,7 +44,7 @@ def render(donor):
     return boundary.astype(np.float32), rgb.astype(np.float32)
 
 
-def compose(arrays, windows=WINDOWS, feather=4):
+def compose(arrays, windows=SAMPLING_WINDOWS, feather=4):
     """Translate donor samples; include x=520 exactly once in the last strip."""
     hard = np.concatenate([a[:,lo:hi+(i==2)] for i,(a,(lo,hi)) in
                            enumerate(zip(arrays, windows, strict=True))], axis=1)
@@ -57,17 +58,30 @@ def compose(arrays, windows=WINDOWS, feather=4):
     return hard, mixed
 
 
-def construct(donors, center='constant_600'):
-    names = (SOURCES[0], center, SOURCES[2])
-    windows = (WINDOWS[0], (120,240) if center == 'central_pulse' else WINDOWS[1], WINDOWS[2])
-    rendered = [render(donors[name]) for name in names]
-    hard, boundary = compose([a[0] for a in rendered], windows)
-    hard_rgb, rgb = compose([a[1] for a in rendered], windows)
-    labels = np.concatenate([donors[n]['labels'][:,lo//2:hi//2] for n,(lo,hi) in zip(names,windows,strict=True)],axis=1)
-    melted = np.concatenate([donors[n]['melted'][:,lo//2:hi//2] for n,(lo,hi) in zip(names,windows,strict=True)],axis=1)
+def construct(donors, center_window=WINDOWS[1]):
+    assert center_window[1]-center_window[0] == 120
+    assert all(x % 2 == 0 for x in center_window)
+    names = SOURCES
+    windows = (WINDOWS[0], center_window, WINDOWS[2])
+    sampling = (WINDOWS[0], center_window, SAMPLING_WINDOWS[2])
+    left = donors['mild_cosine']
+    # Reflect native eta/labels/melt support before rendering. The full donor
+    # supplies real seam guard cells; [150:250] below is exactly [10:110][::-1].
+    right = dict(left, **{key:left[key][:,::-1].copy() for key in ('eta_xz','labels','melted')})
+    segments = (left, donors['constant_600'], right)
+    rendered = [render(d) for d in segments]
+    hard, boundary = compose([a[0] for a in rendered], sampling)
+    hard_rgb, rgb = compose([a[1] for a in rendered], sampling)
+    labels = np.concatenate([d['labels'][:,lo//2:hi//2] for d,(lo,hi) in zip(segments,sampling,strict=True)],axis=1)
+    melted = np.concatenate([d['melted'][:,lo//2:hi//2] for d,(lo,hi) in zip(segments,sampling,strict=True)],axis=1)
+    np.testing.assert_array_equal(labels[:,160:], labels[:,:100][:,::-1])
+    np.testing.assert_array_equal(melted[:,160:], melted[:,:100][:,::-1])
     mapping = [dict(donor=n, source=donors[n]['source'], source_x_um=[lo,hi],
                     target_x_um=[a,b], translation_x_um=a-lo) for n,(lo,hi),a,b in
                zip(names,windows,CUTS[:-1],CUTS[1:],strict=True)]
+    mapping[2].update(horizontal_mirror=True, mirror_layer='native eta, labels and melt support',
+                      translation_x_um=540, coordinate_map='x_target=540-x_source',
+                      source_native_columns=[10,110])
     result = dict(schema_version=np.int32(3), target_locked=np.bool_(True),
         state_role=np.asarray('synthetic_sandwich_observation_target'),
         boundary=boundary, hard_boundary=hard, morphology_rgb_hard=hard_rgb, morphology_rgb_feathered=rgb,
@@ -79,8 +93,9 @@ def construct(donors, center='constant_600'):
         donor_names=np.array(names), source_archives=np.array([donors[n]['source'] for n in names]),
         source_windows_xz_px=np.array([[lo,hi,0,100] for lo,hi in windows]),
         donor_observation_extent_xz_um=np.asarray(EXTENT),
-        translations_xz_px=np.array([[a-lo,0] for a,(lo,hi) in zip(CUTS[:-1],windows)]),
-        scale_factors_xz=np.ones((3,2)), feather_width_px=np.int32(4),
+        translations_xz_px=np.array([[-20,0],[200-center_window[0],0],[540,0]]),
+        scale_factors_xz=np.array([[1.,1.],[1.,1.],[-1.,1.]]),
+        reflection_x=np.array([False,False,True]), feather_width_px=np.int32(4),
         provenance_json=np.asarray(json.dumps(dict(segments=mapping, source_coordinate_space='full donor physical um',
                                                    pf_calls=0, scaling=False, rotation=False))))
     from sandwich_full_domain import validate_target
@@ -120,13 +135,14 @@ def plot(target, reference, donors, output):
         ax.text(x,106,label,ha='center',va='bottom')
     save(fig,[ax],'target_geometry.png')
     fig,axes=plt.subplots(2,1,figsize=(10,5.2))
-    for ax,values,label in zip(axes,(target,reference),('600 W constant','Central pulse reference'),strict=True):
+    for ax,values in zip(axes,(target,reference),strict=True):
+        lo,hi = values['source_windows_xz_px'][1,:2]
         draw(ax,values['morphology_rgb_feathered'])
-        ax.text(0,106,label,va='bottom')
+        ax.text(0,106,f'600 W: {lo}–{hi} µm',va='bottom')
     save(fig,axes,'center_donor_comparison.png')
     fig,ax=plt.subplots(figsize=(10,2.8))
     draw(ax,render(donors['constant_600'])[1])
-    for x in WINDOWS[1]: ax.axvline(x,color='#444444',ls='--',lw=.8)
+    for x in target['source_windows_xz_px'][1,:2]: ax.axvline(x,color='#444444',ls='--',lw=.8)
     save(fig,[ax],'constant_600_donor_window.png')
 
 
@@ -136,22 +152,23 @@ def main():
     p.add_argument('--constant-600',type=Path,required=True)
     p.add_argument('--output-dir',type=Path,required=True)
     args=p.parse_args()
-    donors={n:read_donor(args.donor_dir/f) for n,f in
-            [('mild_cosine','02_mild_cosine.npz'),('constant_300','01_constant_300.npz'),('central_pulse','08_central_pulse.npz')]}
+    donors={'mild_cosine':read_donor(args.donor_dir/'02_mild_cosine.npz')}
     donors['constant_600']=read_donor(args.constant_600)
     target=construct(donors)
-    reference=construct(donors,'central_pulse')
+    reference=construct(donors,(40,160))
     out=args.output_dir
     out.mkdir(parents=True,exist_ok=False)
     (out/'numpy').mkdir(); (out/'figures').mkdir()
-    for name,data in [('reachable_sandwich_target',target),('central_pulse_reference',reference)]:
+    restored = []
+    for name,data in [('reachable_sandwich_target',target),('center_40_160_reference',reference)]:
         path=out/'numpy'/f'{name}.npz'
         np.savez_compressed(path,**data)
         with np.load(path,allow_pickle=False) as saved:
             for key,value in data.items():
                 np.testing.assert_array_equal(saved[key],value)
                 assert saved[key].dtype == np.asarray(value).dtype
-    plot(target,reference,donors,out/'figures')
+            restored.append(dict(saved))
+    plot(*restored,donors,out/'figures')
     print(json.dumps(dict(target=str(out/'numpy/reachable_sandwich_target.npz'),
         native_shape=list(target['native_labels_xz'].shape), boundary_shape=list(target['boundary'].shape),
         physical_extent=EXTENT, segments=json.loads(str(target['provenance_json']))['segments'])),flush=True)
