@@ -145,7 +145,17 @@ def run(reference, output_dir, include_outer_boundary=False):
         ax.legend(frameon=False)
         fig.savefig(output_dir / f'figures/center_aspect_ratio_{kind}.png', dpi=600)
         plt.close(fig)
-    # Display the complete native domains: the ROI lines classify centroids only.
+    plot_segmentation_check(grain_maps, selections, interval, shift,
+                            output_dir / 'figures/center_grain_segmentation_check.png')
+    for row in summaries:
+        print(row)
+
+
+def plot_segmentation_check(grain_maps, selections, interval, shift, path):
+    """Render retained components on identical Sandwich physical axes."""
+    plot_style()
+    import matplotlib.pyplot as plt
+    # Shared display coordinates; full-domain segmentation is unchanged.
     fig, axes = plt.subplots(2, 3, figsize=(13, 5.4), layout='constrained')
     rng = np.random.default_rng(0)
     for i, grains in enumerate(grain_maps):
@@ -158,17 +168,16 @@ def run(reference, output_dir, include_outer_boundary=False):
         rgb[~np.isin(grains, selections[i])] = .93
         rgb[boundary] = 0
         axes[1, i].imshow(rgb, origin='lower', extent=extent, interpolation='nearest')
-        axes[0, i].set_title(TITLES[i])
+        axes[0, i].set_title('Target (mapped donor)' if i == 0 else TITLES[i])
         for ax in axes[:, i]:
             for edge in interval:
                 ax.axvline(edge, color='#cc3377', linestyle='--', linewidth=1)
-            ax.set(xlabel='Sandwich x (µm)', ylabel='z (µm)')
-    axes[0, 0].set_ylabel('Full morphology\nz (µm)')
+            ax.set(xlabel='Sandwich x (µm)', ylabel='z (µm)',
+                   xlim=(0, 520), ylim=(0, 100), xticks=np.arange(0, 501, 100))
+    axes[0, 0].set_ylabel('Morphology\nz (µm)')
     axes[1, 0].set_ylabel('Selected components\nz (µm)')
-    fig.savefig(output_dir / 'figures/center_grain_segmentation_check.png', dpi=600)
+    fig.savefig(path, dpi=600)
     plt.close(fig)
-    for row in summaries:
-        print(row)
 
 
 if __name__ == '__main__':
