@@ -296,13 +296,18 @@ def hard_axis_cld(
     *,
     bandwidth=1.0,
 ):
-    """Exact axis chords from binary face fields on a full rectangular ROI."""
+    """Exact axis chords from binary face fields on a full rectangular ROI.
+
+    Raw chords retain ROI-endpoint segments and use the units of ``spacing``.
+    Existing histogram outputs remain available under ``axis0`` / ``axis1``.
+    """
     fields = hard_face_fields(orientation_ids, roi_mask)
     roi = fields["cell_weight"].astype(bool)
     if not roi.all():
         raise ValueError("hard_axis_cld currently requires a full rectangular ROI")
     centers = np.asarray(bin_centers, dtype=np.float64)
     outputs = []
+    raw_chords = []
     for axis in (0, 1):
         if axis == 1:
             edges = fields["edge_axis1"]
@@ -315,6 +320,7 @@ def hard_axis_cld(
             cuts = np.r_[0.0, np.flatnonzero(line) + 1.0, float(cell_count)]
             chords.extend((np.diff(cuts) * float(spacing[axis])).tolist())
         chord_array = np.asarray(chords, dtype=np.float64)
+        raw_chords.append(chord_array)
         outputs.append(
             (
                 _gaussian_histogram(
@@ -325,7 +331,8 @@ def hard_axis_cld(
                 ),
             )
         )
-    return {"axis0": outputs[0], "axis1": outputs[1]}
+    return {"axis0": outputs[0], "axis1": outputs[1],
+            "raw_chords_axis0": raw_chords[0], "raw_chords_axis1": raw_chords[1]}
 
 
 def hard_masked_correlations(field, mask, *, radius=None):
