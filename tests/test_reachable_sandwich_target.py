@@ -66,3 +66,6 @@ def test_launcher_forwards_one_fresh_sandwich_50_update_job(tmp_path):
     result=subprocess.run(command,check=True,text=True,capture_output=True)
     assert result.stdout.splitlines() == [str(root),'baseline','python','commit','sandwich',
                                          'petsc','','torch','0','50','',str(target)]
+    result=subprocess.run(command+['existing-runtime'],check=True,text=True,capture_output=True)
+    assert result.stdout.splitlines() == [str(root),'baseline','python','commit','sandwich',
+                                         'petsc','existing-runtime','torch','0','50','',str(target)]
