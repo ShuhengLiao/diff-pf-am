@@ -54,6 +54,36 @@ class GrainAspectTest(unittest.TestCase):
         np.testing.assert_allclose(rgb[~visible], .93)
         np.testing.assert_array_equal(grains, original)
 
+    def test_full_domain_pools_all_donors_without_candidate_roi(self):
+        from diagnostics.analyze_sandwich_full_domain_grain_aspect import full_domain_properties
+        stripes = np.tile(np.arange(260)//10, (50, 1))
+        x = 2*np.arange(260)+1
+        segment = np.searchsorted([166, 351], x, side='right')
+        shifts = np.array([-74., 108., 116.])
+        ref = dict(segment_boundaries_px=np.array([0,166,351,521]),
+                   scale_factors_xz=np.ones((3,2)),
+                   translations_xz_px=np.column_stack((shifts+8, np.zeros(3))),
+                   donor_observation_extent_xz_um=np.array([8,506,0,100]),
+                   target_donor_index_x=segment,
+                   donor_native_x_index=((x-shifts[segment]-1)/2).astype(int),
+                   donor_native_z_index=np.broadcast_to(np.arange(50)[:,None], (50,260)),
+                   labels_xz=np.stack([stripes]*4))
+        bundle = dict(roles=np.array(['mild_cosine','central_pulse','constant_300']),
+                      labels_xz=np.stack([stripes]*3))
+        tables, maps, donor_maps = full_domain_properties(ref, bundle)
+        for p in tables[1:]:
+            self.assertEqual(p['selected'].sum(), 26)
+            self.assertTrue(p['selected'].all())  # all stripes touch outer boundary
+        p = tables[0]
+        self.assertEqual(len(np.unique(p['grain_id'])), len(p['grain_id']))
+        for name, (lo,hi) in zip(bundle['roles'], [(0,166),(166,351),(351,520)]):
+            selected = p['selected'] & (p['source']==name)
+            self.assertTrue(selected.any())
+            self.assertTrue(((p['centroid_x_um'][selected]>=lo) &
+                             (p['centroid_x_um'][selected]<hi)).all())
+        self.assertEqual(maps.shape, (3,50,260))
+        self.assertGreater(donor_maps.min(), 0)
+
     def test_four_connectivity_and_filters(self):
         orientation = np.zeros((12, 12), dtype=int)
         orientation[2, 2] = orientation[3, 3] = 1
