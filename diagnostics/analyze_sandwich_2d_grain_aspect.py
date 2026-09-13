@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 import skimage
 from skimage.measure import label, regionprops_table
-from skimage.segmentation import find_boundaries
 
 from diagnostics.analyze_sandwich_texture import read_npz, plot_style
 
@@ -146,29 +145,59 @@ def run(reference, output_dir, include_outer_boundary=False):
         fig.savefig(output_dir / f'figures/center_aspect_ratio_{kind}.png', dpi=600)
         plt.close(fig)
     plot_segmentation_check(grain_maps, selections, interval, shift,
-                            output_dir / 'figures/center_grain_segmentation_check.png')
+                            output_dir / 'figures/center_grain_segmentation_check.png', ref,
+                            read_npz(Path(str(ref['target_archive'])), ('boundary', 'boundary_extent_xz_um')))
     for row in summaries:
         print(row)
 
 
-def plot_segmentation_check(grain_maps, selections, interval, shift, path):
-    """Render retained components on identical Sandwich physical axes."""
+def target_component_view(grains, selected, colors, reference):
+    """Map donor component colors to its constructed Center; display only.
+
+    Components and their moments remain those of the full native donor.
+    Other donors are deliberately not assigned central_pulse grain IDs.
+    """
+    mapped = grains[reference['donor_native_z_index'],
+                    reference['donor_native_x_index'][None, :]]
+    visible = ((reference['target_donor_index_x'][None, :] == 1)
+               & np.isin(mapped, selected))
+    rgb = np.full((*mapped.shape, 3), .93)
+    rgb[visible] = colors[mapped[visible]]
+    return rgb, visible
+
+
+def plot_segmentation_check(grain_maps, selections, interval, shift, path, reference, target):
+    """Use the constructed design Target background and its saved donor mapping."""
     plot_style()
     import matplotlib.pyplot as plt
+    from src.pf.calibration.boundary import hard_boundary_from_ids, EDGE_CENTERED_RENDERER
     # Shared display coordinates; full-domain segmentation is unchanged.
     fig, axes = plt.subplots(2, 3, figsize=(13, 5.4), layout='constrained')
     rng = np.random.default_rng(0)
     for i, grains in enumerate(grain_maps):
         offset = shift if i == 0 else 0.
         extent = (offset, offset + 520, 0, 100)
-        boundary = find_boundaries(grains, connectivity=1, mode='inner')
-        axes[0, i].imshow(~boundary, cmap='gray', origin='lower', extent=extent, interpolation='nearest', vmin=0, vmax=1)
+        boundary = np.asarray(hard_boundary_from_ids(
+            grains, boundary_renderer=EDGE_CENTERED_RENDERER))
+        if i == 0:
+            extent = tuple(target['boundary_extent_xz_um'])
+            axes[0, i].imshow(1 - target['boundary'], cmap='gray', origin='lower',
+                              extent=extent, interpolation='nearest', vmin=0, vmax=1)
+        else:
+            axes[0, i].imshow(1 - boundary, cmap='gray', origin='lower', extent=extent,
+                              interpolation='nearest', vmin=0, vmax=1)
         colors = rng.uniform(.2, .95, (int(grains.max()) + 1, 3))
-        rgb = colors[grains]
-        rgb[~np.isin(grains, selections[i])] = .93
-        rgb[boundary] = 0
+        if i == 0:
+            rgb, _ = target_component_view(grains, selections[i], colors, reference)
+        else:
+            rgb = colors[grains]
+            rgb[~np.isin(grains, selections[i])] = .93
         axes[1, i].imshow(rgb, origin='lower', extent=extent, interpolation='nearest')
-        axes[0, i].set_title('Target (mapped donor)' if i == 0 else TITLES[i])
+        displayed_boundary = target['boundary'] if i == 0 else boundary
+        overlay = np.zeros((*displayed_boundary.shape, 4))
+        overlay[..., 3] = displayed_boundary
+        axes[1, i].imshow(overlay, origin='lower', extent=extent, interpolation='nearest')
+        axes[0, i].set_title(TITLES[i])
         for ax in axes[:, i]:
             for edge in interval:
                 ax.axvline(edge, color='#cc3377', linestyle='--', linewidth=1)
@@ -176,6 +205,7 @@ def plot_segmentation_check(grain_maps, selections, interval, shift, path):
                    xlim=(0, 520), ylim=(0, 100), xticks=np.arange(0, 501, 100))
     axes[0, 0].set_ylabel('Morphology\nz (µm)')
     axes[1, 0].set_ylabel('Selected components\nz (µm)')
+    axes[1, 0].set_title('Center display; shapes fitted on full donor', fontsize=9)
     fig.savefig(path, dpi=600)
     plt.close(fig)
 

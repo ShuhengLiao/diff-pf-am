@@ -2,7 +2,7 @@
 import unittest
 import numpy as np
 from diagnostics.analyze_sandwich_2d_grain_aspect import (
-    connected_grain_labels, grain_regionprops, select_grains_by_centroid,
+    connected_grain_labels, grain_regionprops, select_grains_by_centroid, target_component_view,
 )
 
 
@@ -39,6 +39,20 @@ class GrainAspectTest(unittest.TestCase):
         np.testing.assert_array_equal(included & ~excluded,
                                       center & p['shape_valid'] & p['touches_outer_boundary'])
         self.assertGreater(included.sum(), excluded.sum())
+
+    def test_target_display_uses_saved_mapping_only_in_center(self):
+        grains = np.array([[1, 2, 2, 3], [1, 2, 3, 3]])
+        original = grains.copy()
+        colors = np.arange(12).reshape(4, 3) / 12
+        reference = dict(donor_native_z_index=np.array([[0]*4, [1]*4]),
+                         donor_native_x_index=np.array([3, 1, 2, 0]),
+                         target_donor_index_x=np.array([0, 1, 1, 2]))
+        rgb, visible = target_component_view(grains, [2], colors, reference)
+        np.testing.assert_array_equal(visible, [[False, True, True, False],
+                                               [False, True, False, False]])
+        np.testing.assert_allclose(rgb[visible], np.tile(colors[2], (3, 1)))
+        np.testing.assert_allclose(rgb[~visible], .93)
+        np.testing.assert_array_equal(grains, original)
 
     def test_four_connectivity_and_filters(self):
         orientation = np.zeros((12, 12), dtype=int)
