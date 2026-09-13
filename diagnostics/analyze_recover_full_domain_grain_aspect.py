@@ -53,7 +53,7 @@ def run(input_bundle, output_dir):
     write_csv(output_dir/'csv/full_domain_grain_properties.csv',rows)
     write_csv(output_dir/'csv/full_domain_aspect_summary.csv',summaries)
     plot_outputs(tables,maps,dict(boundary=bundle['target_boundary']),bins,probabilities,output_dir/'figures',
-                 titles=('Target','Initial u0',f'Best u{best}'),target_caption=None)
+                 titles=('Target','Initial u0',f'Best u{best}'),target_caption=None,x_label='x (µm)')
     for row in summaries:
         print(row)
 

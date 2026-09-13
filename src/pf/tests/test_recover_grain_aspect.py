@@ -35,6 +35,7 @@ class RecoverGrainAspectTest(unittest.TestCase):
             with patch('diagnostics.analyze_recover_full_domain_grain_aspect.plot_outputs') as plot:
                 run(bundle,root/'result')
                 self.assertEqual(plot.call_args.kwargs['titles'],('Target','Initial u0','Best u54'))
+                self.assertEqual(plot.call_args.kwargs['x_label'],'x (µm)')
             with np.load(root/'result/numpy/full_domain_grain_aspect.npz') as a:
                 for state in ['Target','u0','u54']:
                     self.assertEqual(a[state+'_selected'].sum(),20)

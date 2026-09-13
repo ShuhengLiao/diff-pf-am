@@ -62,9 +62,11 @@ def full_domain_properties(ref, bundle):
 
 
 def plot_outputs(tables, maps, target, bins, probabilities, directory,
-                 titles=TITLES, target_caption="Full target display; shapes fitted on source donors"):
+                 titles=TITLES, target_caption="Full target display; shapes fitted on source donors",
+                 x_label="Sandwich x (µm)"):
     plot_style()
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
     from src.pf.calibration.boundary import hard_boundary_from_ids, EDGE_CENTERED_RENDERER
 
     distributions = [p['aspect_ratio'][p['selected']] for p in tables]
@@ -79,6 +81,7 @@ def plot_outputs(tables, maps, target, bins, probabilities, directory,
                         color=COLORS[i], label=titles[i], linewidth=1.5)
         ax.set(xlabel='2D grain aspect ratio', xlim=(1., bins[-1]),
                ylabel='Probability per bin' if kind == 'hist' else 'Cumulative probability')
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
         ax.legend(frameon=False)
         fig.savefig(directory / f'full_domain_aspect_ratio_{kind}.png', dpi=600)
         plt.close(fig)
@@ -98,7 +101,7 @@ def plot_outputs(tables, maps, target, bins, probabilities, directory,
         axes[1, i].imshow(overlay, origin='lower', extent=(0,520,0,100), interpolation='nearest')
         axes[0, i].set_title(titles[i])
         for ax in axes[:, i]:
-            ax.set(xlabel='Sandwich x (µm)', ylabel='z (µm)', xlim=(0,520), ylim=(0,100),
+            ax.set(xlabel=x_label, ylabel='z (µm)', xlim=(0,520), ylim=(0,100),
                    xticks=np.arange(0,501,100))
     axes[0, 0].set_ylabel('Morphology\nz (µm)')
     axes[1, 0].set_ylabel('Selected components\nz (µm)')
