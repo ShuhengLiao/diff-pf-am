@@ -50,6 +50,21 @@ def build_calls(config,denominator,beta):
     return f,g
 
 
+def validate_selection(selected):
+    beta, denominator = selected['beta'], selected['denominator']
+    assert beta in (5., 10., 20.) and denominator > 0
+    if beta == 20.:
+        preview = json.loads(Path(selected['denominator_source']).read_text())
+        archived = next(r['reference_denominator'] for r in preview['rows'] if r['beta'] == 20)
+        assert denominator == archived
+        config = selected['frozen_config']
+        n = config['nucleation']
+        assert (n['proposal_density_m3'], n['accepted_count'], n['mean_undercooling_K'],
+                n['std_undercooling_K']) == (7e13, 156, 9.5, 2.)
+        assert n['sphere']['single_cell'] is False
+    return selected['frozen_config'], beta, denominator
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--selection',type=Path,required=True)
@@ -57,8 +72,8 @@ def main():
     p.add_argument('--code-commit',required=True)
     args=p.parse_args()
     selected=json.loads(args.selection.read_text())
-    config,beta,denominator=selected['frozen_config'],selected['beta'],selected['denominator']
-    assert beta in (5.,10.) and denominator>0
+    config,beta,denominator=validate_selection(selected)
+    started=time.monotonic()
     out=args.output
     out.mkdir(exist_ok=False)
     (out/'numpy').mkdir()
@@ -94,7 +109,9 @@ def main():
             return value,value*denominator,gu
         return value,value*denominator
     # Changed beta requires one new reference F+G; beta50 gradients are not reused.
+    reference_started=time.monotonic()
     value,raw,gradient=evaluate(q0,True)
+    reference_seconds=time.monotonic()-reference_started
     np.testing.assert_allclose(value,1.,rtol=1e-6,atol=1e-7)
     with np.load(selected['reference_yz'],allow_pickle=False) as z:
         np.testing.assert_allclose(payloads[q0.tobytes()][0],z['eta_yz'],rtol=1e-6,atol=1e-7)
@@ -104,7 +121,7 @@ def main():
     e.metadata.update(task='IN718 lower-beta calibration',WD0=denominator,beta=beta,
         frozen_config=config,physics=config['physics'],experiment_commit=args.code_commit,
         runtime=case.runtime_metadata(),production_import=case.__file__,compile_seconds=compile_seconds,
-        reference_F_plus_G=1,reference_gradient_reused=False,selection=str(args.selection),
+        reference_F_plus_G=1,reference_seconds=reference_seconds,reference_gradient_reused=False,selection=str(args.selection),
         q0_source=selected['reference_yz'],controller=dict(ratio_bounds=BOUNDS,u0=q0.tolist(),
         mapping='s=log(lower)+u*log(upper/lower); material=reference*exp(s)'),
         renderer_gradient_definition='L2 norm of d(raw WD)/dEta_YZ from the same image reverse pass',
@@ -119,7 +136,7 @@ def main():
         material=np.asarray(material_from_u(u,BOUNDS))
         ratios=material/np.asarray([case.M0,case.K0],np.float32)
         row.update(u_m=float(u[0]),u_kappa=float(u[1]),m_g=float(material[0]),kappa_g=float(material[1]),
-            m_ratio=float(ratios[0]),kappa_ratio=float(ratios[1]),
+            m_ratio=float(ratios[0]),kappa_ratio=float(ratios[1]),ratio=float(ratios[1]/ratios[0]),
             gradient_u_m=float(point['gradient'][0]),gradient_u_kappa=float(point['gradient'][1]),
             renderer_gradient_l2=norm,total_F_only=calls['F_only'],total_F_plus_G=calls['F_plus_G'],
             **health['counts'])
@@ -149,7 +166,8 @@ def main():
             save_yz(out/'numpy/final.npz',eta,point['q'],point['value'],point['raw_wd'],
                 point['gradient'],'final',rows[-1]['model_update'])
             summary.update(best=best,total_F_only=calls['F_only'],total_F_plus_G=calls['F_plus_G'],
-                total_pf_forwards=sum(calls.values()),history_persisted=False)
+                total_pf_forwards=sum(calls.values()),total_pf_gradients=calls['F_plus_G'],
+                total_wall_seconds=time.monotonic()-started,history_persisted=False)
             write_json(out/'summary.json',summary)
 
 
