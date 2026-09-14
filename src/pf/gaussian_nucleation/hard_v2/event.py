@@ -10,7 +10,13 @@ def exact_crossing(g0_K, g1_K):
 
 
 def exact_crossing_fraction(g0_K, g1_K):
-    return -g0_K / (g1_K - g0_K)
+    tau = -g0_K / (g1_K - g0_K)
+    # GPU FP32 reciprocal multiplication can put a/a one ULP above 1.
+    # A finite crossing ending at g1=0 is exactly at the step endpoint.
+    # Correct only its primal rounding; retain the original timing derivative.
+    endpoint = jnp.isfinite(g0_K) & (g0_K < 0.0) & (g1_K == 0.0)
+    exact_endpoint = tau + jax.lax.stop_gradient(jnp.ones_like(tau) - tau)
+    return jnp.where(endpoint, exact_endpoint, tau)
 
 
 def _eligible(melt_peak_margin_K, g0_K, g1_K, already_resolved):

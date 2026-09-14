@@ -1,4 +1,4 @@
-"""Frozen four-task production from original q0 with native TAO BQNLS."""
+"""Frozen full-domain TAO BQNLS, including accepted-control warm restarts."""
 import argparse
 import importlib
 import json
@@ -35,6 +35,26 @@ def configure_normalization(visual, baseline_wd0, fresh_target):
         visual.freeze_count = 1
 
 
+def read_restart_state(state_path, normalization_path):
+    """Restore an accepted control and its original, frozen objective scale."""
+    with np.load(state_path, allow_pickle=False) as data:
+        state = {key: data[key].copy() for key in
+                 ('q', 'gradient_q', 'wd_raw', 'wd_normalized', 'update')}
+        assert int(data['schema_version']) == 1 and int(state['update']) > 0
+        assert bool(data['finite'])
+        for key in ('overflow_count', 'invalid_time_count', 'ordering_error_count'):
+            assert np.all(data[key] == 0), key
+    for key in ('q', 'gradient_q'):
+        assert state[key].shape == (100,) and state[key].dtype == np.float32
+        assert np.isfinite(state[key]).all()
+    assert np.all((state['q'] >= 0) & (state['q'] <= 1))
+    normalization = json.loads(Path(normalization_path).read_text())
+    wd0 = normalization['WD0_full']
+    assert np.isfinite(wd0) and wd0 > 0 and normalization['normalization_freeze_count'] == 1
+    np.testing.assert_allclose(state['wd_normalized'], state['wd_raw']/wd0, rtol=1e-6, atol=1e-7)
+    return state, normalization
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=('sketch', 'sandwich', 'recover', 'mirror'), required=True)
@@ -43,9 +63,15 @@ def main():
     parser.add_argument('--experiment-commit', required=True)
     parser.add_argument('--max-updates', type=int, default=50)
     parser.add_argument('--q0-checkpoint', type=Path)
+    parser.add_argument('--restart-state', type=Path)
+    parser.add_argument('--restart-normalization', type=Path)
     parser.add_argument('--target-archive', type=Path,
-                        help='Replacement Sketch or Sandwich target; freeze WD0 in the original u0 callback')
+                        help='Replacement target; freeze WD0 at u0 unless restarting with its original scale')
     args = parser.parse_args()
+    if bool(args.restart_state) != bool(args.restart_normalization):
+        parser.error('--restart-state and --restart-normalization must be supplied together')
+    if args.restart_state and args.q0_checkpoint:
+        parser.error('Restart state and q0 checkpoint are mutually exclusive')
     assert args.max_updates > 0
     args.production_code = args.baseline_run/'production'
     args.source_dir = args.baseline_run/'source'
@@ -70,15 +96,21 @@ def main():
     config = json.loads((args.baseline_run/'output/reports/config.json').read_text())
     baseline_wd0 = config['loss']['WD0_full']
     wd0 = None if fresh_target else baseline_wd0
-    q0_source = args.q0_checkpoint or args.baseline_run/'output/numpy/w00.npz'
-    if args.q0_checkpoint:
+    restart = None
+    q0_source = args.restart_state or args.q0_checkpoint or args.baseline_run/'output/numpy/w00.npz'
+    if args.restart_state:
+        restart, original_normalization = read_restart_state(args.restart_state, args.restart_normalization)
+        q0, wd0 = restart['q'], original_normalization['WD0_full']
+    elif args.q0_checkpoint:
         q0 = read_q0_checkpoint(q0_source, baseline_wd0)
     else:
         old = run.mirror.read(q0_source)
         q0 = old['q'].copy()
         assert int(old['update']) == 0 and float(old['wd_raw']) == baseline_wd0
         np.testing.assert_allclose(old['power_W'], 150., rtol=0, atol=1e-4)
-    np.testing.assert_array_equal(q0, np.full(100, .1875, np.float32))
+    if restart is None:
+        np.testing.assert_array_equal(q0, np.full(100, .1875, np.float32))
+    prefix = 'r' if restart is not None else 'u'
     assert q0.dtype == np.float32
     assert config['physics'] == run.reference.PHYSICS
     assert config['controller']['mapping'] == 'P=800*(B@q)'
@@ -98,14 +130,22 @@ def main():
     for name in ('numpy/morphology', 'numpy/gradient', 'checkpoints', 'figures'):
         (out/name).mkdir(parents=True)
     visual = module.make_visual(run, target, out/'normalization.json')
-    configure_normalization(visual, baseline_wd0, fresh_target)
-    if not fresh_target:
+    configure_normalization(visual, wd0 if restart is not None else baseline_wd0,
+                            fresh_target and restart is None)
+    if restart is not None:
+        config['loss']['WD0_full'] = wd0
+        config['loss']['normalization_source'] = str(args.restart_normalization)
+        write_json(out/'normalization.json', dict(original_normalization,
+            source=str(args.restart_normalization), restart_state=str(args.restart_state),
+            target=str(args.target_archive), normalization_freeze_count=1))
+    elif not fresh_target:
         write_json(out/'normalization.json', dict(WD0_full=wd0,
             source=str(args.baseline_run/'output/reports/normalization.json'), normalization_freeze_count=1))
     print(json.dumps(dict(stage='compiling', task=args.task, WD0=wd0)), flush=True)
     compile_start = time.monotonic()
     exp = module.build_experiment(run, args, target, visual)
-    np.testing.assert_allclose(800*(exp['controls']['basis_matrix']@q0), 150., rtol=0, atol=1e-4)
+    if restart is None:
+        np.testing.assert_allclose(800*(exp['controls']['basis_matrix']@q0), 150., rtol=0, atol=1e-4)
     compile_seconds = time.monotonic()-compile_start
     run.base._atomic_savez(out/'numpy/controller.npz', **exp['controls'])
     counts = dict(initialization_G=1, thermal_only=0, thermal_seconds=0.)
@@ -118,8 +158,13 @@ def main():
         result = jax.device_get(result)
         (value, aux), gradient = result if need_gradient else (result, None)
         assert aux['boundary_full'].shape == (101, 521) and visual.freeze_count == 1
+        health = {key: np.asarray(aux[key]).tolist() for key in run.reference.HEALTH}
         for key in run.reference.HEALTH:
-            assert bool(aux[key]) if key == 'finite' else np.all(aux[key] == 0), key
+            healthy = bool(aux[key]) if key == 'finite' else np.all(aux[key] == 0)
+            if not healthy:
+                write_json(out/'failed_evaluation.json', dict(health=health,
+                    failed_check=key, need_gradient=need_gradient))
+                raise AssertionError(key)
         raw = float(aux['wd_raw'])
         assert np.isfinite([float(value), raw]).all()
         if need_gradient:
@@ -133,30 +178,41 @@ def main():
 
     print(json.dumps(dict(stage='initialization_gradient', task=args.task, G=1, F=0)), flush=True)
     value, raw, grad = evaluate(q0, True)
-    if fresh_target:
+    if fresh_target and restart is None:
         wd0 = visual.scales['wd0']
         config['loss']['WD0_full'] = wd0
         config['loss']['normalization_source'] = 'replacement target original u0 initialization callback'
         normalization = json.loads((out/'normalization.json').read_text())
         normalization.update(target=str(args.target_archive), q0_source=str(q0_source), **target_metadata)
         write_json(out/'normalization.json', normalization)
-    np.testing.assert_allclose(raw, wd0, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(value, 1., rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(raw, float(restart['wd_raw']) if restart is not None else wd0,
+                               rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(value, float(restart['wd_normalized']) if restart is not None else 1.,
+                               rtol=1e-6, atol=1e-7)
+    if restart is not None:
+        np.testing.assert_allclose(grad, restart['gradient_q'], rtol=1e-5, atol=1e-7)
+        print(json.dumps(dict(stage='restart_gradient_verified',
+            maximum_absolute_difference=float(np.max(np.abs(grad-restart['gradient_q']))))), flush=True)
     e = Evaluator(lambda q:evaluate(q, False), lambda q:evaluate(q, True),
                   q0, value, raw, grad, out, max_f=None, max_g=None)
     e.g_count = 1
     e.started = started
     e.points[0].update(gradient_value=value, gradient_raw_wd=raw)
     e.metadata.update(task=args.task, WD0=wd0, baseline_run=str(args.baseline_run),
-        q0_source=str(q0_source), continuation_method='continuous rerun from q0',
+        q0_source=str(q0_source), state_prefix=prefix,
+        continuation_method='warm restart with fresh TAO history' if restart is not None else 'continuous rerun from q0',
         target=str(args.target_archive), experiment_commit=args.experiment_commit,
         production_import=str(run.__file__), physics=config['physics'], loss=config['loss'],
         controller=config['controller'], compile_seconds=compile_seconds,
         initialization_G=1, starting_history='empty', numpy_version=np.__version__,
         jax_version=jax.__version__, torch_version=visual.torch.__version__, **target_metadata)
+    if restart is not None:
+        e.metadata.update(original_accepted_state=str(args.restart_state),
+            original_update=int(restart['update']), original_u0=str(args.restart_state.parent/'u00.npz'),
+            original_normalization=str(args.restart_normalization), original_WD0=wd0)
     write_json(out/'config.json', e.metadata)
     print(json.dumps(dict(stage='initialization_passed', task=args.task, raw_wd=raw,
-        normalized_wd=value, gradient_finite=True, G=1, F=0)), flush=True)
+        state_label=f'{prefix}0', normalized_wd=value, gradient_finite=True, G=1, F=0)), flush=True)
     best_raw, best_value, best_update = np.inf, np.inf, 0
 
     def on_model(evaluator, row):
@@ -179,15 +235,16 @@ def main():
             state_role=np.asarray('initial' if index == 0 else 'accepted'),
             maximum_temperature_xz=maximum.reshape(exp['shape'])[:,50].copy())
         eta = saved.pop('eta')
-        run.base._atomic_savez(out/f'numpy/u{index:02d}.npz', **saved)
-        roles = ['final'] + (['u00'] if index == 0 else []) + ([f'u{index:02d}'] if index and index % 10 == 0 else []) + (['best'] if improved else [])
+        saved['state_label'] = np.asarray(f'{prefix}{index}')
+        run.base._atomic_savez(out/f'numpy/{prefix}{index:02d}.npz', **saved)
+        roles = ['final'] + ([f'{prefix}00'] if index == 0 else []) + ([f'{prefix}{index:02d}'] if index and index % 10 == 0 else []) + (['best'] if improved else [])
         for role in roles:
-            state_role = 'initial' if role == 'u00' else role if role in ('best','final') else 'accepted'
+            state_role = 'initial' if role == f'{prefix}00' else role if role in ('best','final') else 'accepted'
             run.base._atomic_savez(out/f'numpy/morphology/{role}.npz', **dict(saved,
                 eta=eta, maximum_temperature=maximum, state_role=np.asarray(state_role)))
             small_checkpoint(out/f'checkpoints/{role}.npz', point)
         x, g = point['q'], point['gradient']
-        row.update(best_raw_wd=best_raw, best_normalized_wd=best_value,
+        row.update(state_label=f'{prefix}{index}', best_raw_wd=best_raw, best_normalized_wd=best_value,
             best_update=best_update, projected_gradient=float(np.max(np.abs(x-np.clip(x-g, 0, 1)))),
             active_bounds=int(np.sum(((x <= 0) & (g > 0)) | ((x >= 1) & (g < 0)))),
             q_min=float(x.min()), q_max=float(x.max()),
@@ -197,7 +254,23 @@ def main():
         evaluator.metadata.update(best_update=best_update, **counts)
         write_json(out/'progress.json', dict(row, stage='model_complete'))
 
-    summary, models = solve_tao(e, max_updates=args.max_updates, on_model=on_model)
+    # petsc4py lacks a getter for the in-progress step; use PETSc's public C API.
+    import ctypes
+    get_step = ctypes.CDLL(PETSc.__file__).TaoLineSearchGetStepLength
+    get_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
+    get_step.restype = ctypes.c_int
+
+    def save_trial(tao, point, need_gradient):
+        step = ctypes.c_double()
+        assert get_step(tao.getLineSearch().handle, ctypes.byref(step)) == 0
+        native_q = point.getArray(readonly=True).copy()
+        run.base._atomic_savez(out/'checkpoints/current_trial.npz',
+            q=np.asarray(native_q, np.float32), native_q=native_q,
+            step_length=np.float64(step.value), need_gradient=np.bool_(need_gradient),
+            schema_version=np.int32(1))
+
+    summary, models = solve_tao(e, max_updates=args.max_updates, on_model=on_model,
+                               before_evaluate=save_trial)
     summary.update(best_update=best_update, improvement_percent=100*(raw-best_raw)/raw, **counts)
     from plot_full_domain_tao import plot_task, horizon_summary
     if args.max_updates > 50:

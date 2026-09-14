@@ -16,7 +16,7 @@ OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
 
 
 def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None,
-              initial_line_search_step=None):
+              initial_line_search_step=None, before_evaluate=None):
     from petsc4py import PETSc
 
     q0 = evaluator.points[0]['q']
@@ -30,13 +30,19 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
     tao.setVariableBounds((lower, upper))
 
     def objective(t, point):
+        if before_evaluate is not None:
+            before_evaluate(t, point, False)
         return evaluator.value(point.getArray(readonly=True))
 
     def grad(t, point, output):
+        if before_evaluate is not None:
+            before_evaluate(t, point, True)
         _, g = evaluator.value_and_grad(point.getArray(readonly=True))
         output.getArray()[:] = g
 
     def objective_gradient(t, point, output):
+        if before_evaluate is not None:
+            before_evaluate(t, point, True)
         value, g = evaluator.value_and_grad(point.getArray(readonly=True))
         output.getArray()[:] = g
         return value

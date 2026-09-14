@@ -33,6 +33,7 @@ def plot_task(out, task, target_path):
 
     out = Path(out)
     summary = json.loads((out/'summary.json').read_text())
+    prefix = summary.get('state_prefix', 'u')
     models = list(csv.DictReader((out/'models.csv').open()))
     extended = summary.get('max_model_updates', 50) > 50
     horizon = horizon_summary(models) if extended else None
@@ -58,13 +59,14 @@ def plot_task(out, task, target_path):
     if extended and not horizon['late_best_improved'] and not fresh_sketch:
         return
 
-    initial = read(out/'numpy/u00.npz')
-    best = read(out/f'numpy/u{summary["best_update"]:02d}.npz')
+    initial = read(out/f'numpy/{prefix}00.npz')
+    best = read(out/f'numpy/{prefix}{summary["best_update"]:02d}.npz')
     target = read(target_path)
     fig, axes = plt.subplots(1, 3, figsize=(14, 2.35))
     for ax, data, label in zip(axes[:2], (initial,best),
-            ('Initial','Designed Best' if fresh_sketch else 'TAO Best'), strict=True):
-        if task == 'sandwich':
+            ('Restart r0' if prefix == 'r' else 'Initial',
+             'Designed Best' if fresh_sketch else 'TAO Best'), strict=True):
+        if task == 'sandwich' and prefix != 'r':
             ids = data['eta_xz'].argmax(-1)
             ax.imshow(data['colors'][ids], origin='lower', extent=EXTENT, interpolation='nearest', aspect='equal')
             edges = np.asarray(hard_boundary_from_ids(ids, boundary_renderer=EDGE_CENTERED_RENDERER))
@@ -91,9 +93,9 @@ def plot_task(out, task, target_path):
     indices = sorted({0, final, summary['best_update']} | set(range(10,final+1,10)))
     fig, ax = plt.subplots(figsize=(7,3.5))
     for i in indices:
-        state = read(out/f'numpy/u{i:02d}.npz')
+        state = read(out/f'numpy/{prefix}{i:02d}.npz')
         roles = [s for s,j in [('Initial',0),('Best',summary['best_update']),('Final',final)] if i == j]
-        ax.plot(control['basis_tau'], state['power_W'], label=f'u{i}'+(' ('+', '.join(roles)+')' if roles else ''))
+        ax.plot(control['basis_tau'], state['power_W'], label=f'{prefix}{i}'+(' ('+', '.join(roles)+')' if roles else ''))
     ax.set(xlabel='Normalized scan time', ylabel='Power (W)', xlim=(0,1), ylim=(0,800))
     ax.legend(frameon=False, ncol=2, fontsize=8)
     save(fig, [ax], out/'figures/power.png')

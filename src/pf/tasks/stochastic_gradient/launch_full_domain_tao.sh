@@ -12,6 +12,8 @@ gpu=${9:-0}
 max_updates=${10:-50}
 q0_checkpoint=${11:-}
 target_archive=${12:-}
+restart_state=${13:-}
+restart_normalization=${14:-}
 set -u
 export CUDA_VISIBLE_DEVICES="$gpu" JAX_ENABLE_X64=0 JAX_PLATFORMS=cuda,cpu
 export XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 TF_GPU_ALLOCATOR=cuda_malloc_async
@@ -36,6 +38,8 @@ fi
 extra_args=()
 if test -n "$q0_checkpoint"; then extra_args+=(--q0-checkpoint "$q0_checkpoint"); fi
 if test -n "$target_archive"; then extra_args+=(--target-archive "$target_archive"); fi
+if test -n "$restart_state"; then extra_args+=(--restart-state "$restart_state"); fi
+if test -n "$restart_normalization"; then extra_args+=(--restart-normalization "$restart_normalization"); fi
 "$python_bin" "$root/code/run_full_domain_tao.py" --task "$task" --baseline-run "$baseline" --output-dir "$root/output" --experiment-commit "$commit" --max-updates "$max_updates" "${extra_args[@]}" 2>&1 | tee "$root/logs/run.log"
 run_exit_code=${PIPESTATUS[0]}
 printf '%s\n' "$run_exit_code" > "$root/logs/run.exit"
