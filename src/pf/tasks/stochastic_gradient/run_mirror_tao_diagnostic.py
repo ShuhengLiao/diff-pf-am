@@ -16,7 +16,7 @@ OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
 
 
 def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None,
-              initial_line_search_step=None, before_evaluate=None):
+              initial_line_search_step=None, before_evaluate=None, variable_bounds=None):
     from petsc4py import PETSc
 
     q0 = evaluator.points[0]['q']
@@ -24,6 +24,9 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
     lower, upper, gradient = x.duplicate(), x.duplicate(), x.duplicate()
     lower.set(0.)
     upper.set(1.)
+    if variable_bounds is not None:
+        lower.getArray()[:] = variable_bounds[0]
+        upper.getArray()[:] = variable_bounds[1]
     tao = PETSc.TAO().create(comm=PETSc.COMM_SELF)
     tao.setType('bqnls')
     tao.setSolution(x)
@@ -98,6 +101,8 @@ def solve_tao(evaluator, max_updates=None, on_model=None, lmvm_history_size=None
             'fresh_target','controller','experiment_commit','production_import')},
         production_precision=evaluator.metadata.get('physics',{}).get('precision'),
         backward_kind=evaluator.metadata.get('physics',{}).get('backward_kind'))
+    if variable_bounds is not None:
+        snapshot["variable_bounds"] = dict(lower=lower.getArray().tolist(), upper=upper.getArray().tolist())
     if evaluator.output:
         write_json(evaluator.output/'tao_config.json', snapshot)
     if initial_line_search_step is not None:

@@ -38,8 +38,13 @@ def write_csv(path, rows):
 
 class Evaluator:
     def __init__(self, forward, gradient, q, value, raw_wd, grad, output=None,
-                 max_f=30, max_g=5):
+                 max_f=30, max_g=5, variable_bounds=None):
         self.forward, self.gradient = forward, gradient
+        bounds = (0., 1.) if variable_bounds is None else variable_bounds
+        self.lower_bound = np.broadcast_to(np.asarray(bounds[0], np.float32), np.shape(q)).copy()
+        self.upper_bound = np.broadcast_to(np.asarray(bounds[1], np.float32), np.shape(q)).copy()
+        if not np.all(self.lower_bound < self.upper_bound):
+            raise ValueError("Invalid optimizer bounds")
         self.max_f, self.max_g = max_f, max_g
         self.f_count = self.g_count = self.cache_hits = self.requests = 0
         self.started = time.monotonic()
@@ -64,7 +69,7 @@ class Evaluator:
         x = np.asarray(q, dtype=np.float32).copy()
         if x.shape != self.points[0]['q'].shape or not np.isfinite(x).all():
             raise ValueError('Invalid production q32')
-        if np.any((x < 0) | (x > 1)):
+        if np.any((x < self.lower_bound) | (x > self.upper_bound)):
             raise ValueError('Optimizer supplied an out-of-bounds point')
         self.requests += 1
         index, point = self.find(x)
