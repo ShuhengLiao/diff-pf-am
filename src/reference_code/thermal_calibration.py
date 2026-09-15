@@ -59,15 +59,23 @@ def cal_melt(T):
     return melt.reshape(Nz, Ny, Nx).max(axis=-1)          # (Nz,Ny) y-z cross-section
 
 
-def predict_pool(p, P, V, tmax=1.0e-3, nt=120):
+def predict_pool(p, P, V, tmax=1.0e-3, nt=120, *, return_field=False):
     '''Melt-pool cross-section as the MAX-OVER-TIME analytical melt as the laser crosses the domain
     (+ trailing): a uniform single track, so every x-slice is the full quasi-steady pool. Returns the
     (Nz,Ny) cross-section — wider/deeper than a single mid-pass snapshot (cal_melt); used for the bars.'''
     acc = onp.zeros(Nz * Ny * Nx, dtype=onp.float32)
+    maximum_temperature = None
     for tt in onp.linspace(1e-6, tmax, nt):
         Tt = onp.array(get_T(float(tt), p, P, V))[:, 0]
         acc = onp.maximum(acc, 0.5 * (1 + onp.tanh(1e2 * (Tt / T_MELT - 1))))
-    return acc.reshape(Nz, Ny, Nx).max(axis=-1)           # uniform track -> full pool
+        if return_field:
+            section = Tt.reshape(Nz, Ny, Nx).max(axis=-1)
+            maximum_temperature = (section if maximum_temperature is None
+                                   else onp.maximum(maximum_temperature, section))
+    prediction = acc.reshape(Nz, Ny, Nx).max(axis=-1)    # uniform track -> full pool
+    if return_field:
+        return prediction, maximum_temperature
+    return prediction
 
 
 def cal_bound_T(T):
@@ -87,20 +95,38 @@ def geom_um(M):
     return depth, width, area
 
 
-def calibrate(target, P, V, n_iter=100):
+def calibration_loss(p, target, P, V):
+    '''The retained snapshot melt loss and boundary-temperature penalty.'''
+    T = get_T(T_EVAL, p, P, V)
+    pred = cal_melt(T)
+    Tz, Ty = cal_bound_T(T)
+    loss_melt = np.sum((target - pred)**2) / np.sum(target**2)
+    loss_reg = 1e5 * (jax.nn.relu(Tz - T_MELT) + jax.nn.relu(Ty - T_MELT))
+    return loss_melt + loss_reg
+
+
+def calibrate(target, P, V, n_iter=100, *, callback=None):
+    '''Return final parameters and losses aligned with states p0 through pN.
+
+    Optional callback(step, parameters, loss, gradient) runs before each update
+    and at the final state, where gradient is None. It can save progress or stop
+    a run without changing the Adam state or update rule.
+    '''
     def obj(p):
-        T = get_T(T_EVAL, p, P, V)
-        pred = cal_melt(T)
-        Tz, Ty = cal_bound_T(T)
-        loss_melt = np.sum((target - pred)**2) / np.sum(target**2)
-        loss_reg = 1e5 * (jax.nn.relu(Tz - T_MELT) + jax.nn.relu(Ty - T_MELT))
-        return loss_melt + loss_reg
+        return calibration_loss(p, target, P, V)
     vg = jax.jit(jax.value_and_grad(obj))
     p = np.array([0.5, 0.5, 0.5]); opt = optax.adam(5e-3); st = opt.init(p)
-    hist = [float(obj(p))]
+    hist = []
     for i in range(n_iter):
-        l, g = vg(p); upd, st = opt.update(g, st); p = optax.apply_updates(p, upd)
+        l, g = vg(p)
         hist.append(float(l))
+        if callback is not None:
+            callback(i, p, l, g)
+        upd, st = opt.update(g, st); p = optax.apply_updates(p, upd)
+    final_loss = float(jax.jit(obj)(p))
+    hist.append(final_loss)
+    if callback is not None:
+        callback(n_iter, p, final_loss, None)
     return p, hist
 
 
