@@ -51,12 +51,24 @@ def switched(record):
 
 
 def main():
-    args = parser(__doc__).parse_args()
+    cli = parser(__doc__)
+    cli.add_argument("--protocol", type=Path)
+    cli.add_argument("--case", choices=("dense", "sparse", "competition", "boundary"), default="dense")
+    args = cli.parse_args()
+    protocol = json.loads(args.protocol.resolve().read_text()) if args.protocol else None
+    if protocol is not None:
+        assert protocol["status"] == "complete" and args.case != "dense"
+        assert protocol["event_cases"][args.case] is not None
+    else:
+        assert args.case == "dense"
     args.output_dir = args.output_dir.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=False)
-    directions = fixed_directions(2, 12, SEED)
+    directions = (np.asarray(protocol["e_directions"]) if protocol else fixed_directions(2, 12, SEED))
+    sensitivity_ids = protocol["e_sensitivity_ids"] if protocol else list(range(1, 13))
     metadata = dict(
-        seed=SEED, directions=directions.tolist(), epsilon=EPSILON,
+        case_id=args.case, seed=None if protocol else SEED,
+        directions=directions.tolist(), epsilon=EPSILON,
+        sensitivity_direction_ids=sensitivity_ids,
         fd_steps=[EPSILON/2, EPSILON, 2*EPSILON],
         input_parameterization="x=(log(mean_undercooling/8 K), log(std_undercooling/4 K))",
         scalar_projection="dot(cos(0.07*arange(eta.size))/sqrt(eta.size), eta_out-eta_out_at_x0)",
@@ -64,7 +76,7 @@ def main():
         backward="production time_only: no fire-decision tangent; ordinary event-time AD",
         fixed="incoming full PF and hard state, temperature/power background, bank and random draws; no frozen list of events inside the window",
         precision="float32", production_steps=PRODUCTION_STEPS,
-        metric_note="cosine is between the twelve sampled directional-derivative vectors, not a claim about the entire control-space gradient")
+        metric_note="cosine compares sampled FD and AD directional-derivative vectors in the two-parameter space")
     meta_path = args.output_dir / "fig2e_event_metadata.json"
     write_json(meta_path, metadata)  # Freeze protocol before computing any derivative.
     problem, parameters, solver = load_physics(args)
@@ -85,62 +97,78 @@ def main():
     power = jnp.full(134, 150., dtype=jnp.float32)
     holder = {}
 
-    def count_scan(step, initial, n_steps, **kwargs):
-        def advance(state, index):
-            updated = step(state, index)
-            count = jnp.sum(updated[2].fired & (~state[2].fired), dtype=jnp.int32)
-            return updated, count
-        final, counts = jax.lax.scan(advance, initial, jnp.arange(n_steps, dtype=jnp.int32))
-        holder["counts"] = counts
-        return final
+    if protocol is not None:
+        from fig2_case_inputs import load_fixture
+        fixture_path = Path(protocol["fixtures"][args.case]["path"])
+        incoming, baseline_eta, start = load_fixture(fixture_path, problem)
+        assert baseline_eta is not None
+        baseline_eta = jnp.asarray(baseline_eta)
+        window = protocol["event_cases"][args.case]
+        assert start == window["start"]
+        metadata.update(block_start_step=start, block_end_step=start+BLOCK_STEPS,
+                        baseline_window_fired_count=window["fired"],
+                        baseline_window_blocked_count=window["blocked"],
+                        window_selection=protocol["selection"],
+                        remote_fixture=str(fixture_path),
+                        fixture_fields=protocol["fixtures"][args.case]["fields"])
+        write_json(meta_path, metadata)
+    else:
+        def count_scan(step, initial, n_steps, **kwargs):
+            def advance(state, index):
+                updated = step(state, index)
+                count = jnp.sum(updated[2].fired & (~state[2].fired), dtype=jnp.int32)
+                return updated, count
+            final, counts = jax.lax.scan(advance, initial, jnp.arange(n_steps, dtype=jnp.int32))
+            holder["counts"] = counts
+            return final
 
-    def timeline(p):
-        result = normal_forward(p, parameters)
-        return holder["counts"], result["overflow_count"], result["invalid_time_count"], result["ordering_error_count"]
+        def timeline(p):
+            result = normal_forward(p, parameters)
+            return holder["counts"], result["overflow_count"], result["invalid_time_count"], result["ordering_error_count"]
 
-    with patch.object(solver, "_three_level_rematerialized_scan", count_scan):
-        compiled_timeline = jax.jit(timeline).lower(power).compile()
-    counts, overflow, invalid, ordering = jax.device_get(compiled_timeline(power))
-    assert overflow == invalid == ordering == 0
-    holder.clear()
-    windows = np.asarray(counts[:len(counts)//BLOCK_STEPS*BLOCK_STEPS]).reshape(-1, BLOCK_STEPS).sum(axis=1)
-    start = int(np.argmax(windows))*BLOCK_STEPS
-    assert int(windows.max()) > 0, "No fired event exists in the fixed baseline"
-    metadata.update(block_start_step=start, block_end_step=start+BLOCK_STEPS,
-                    baseline_window_fired_count=int(windows.max()),
-                    baseline_total_fired_count=int(np.sum(counts)))
-    write_json(meta_path, metadata)
-    print(json.dumps(dict(event="event_window_frozen", start=start, fired=int(windows.max()))), flush=True)
-    del compiled_timeline
+        with patch.object(solver, "_three_level_rematerialized_scan", count_scan):
+            compiled_timeline = jax.jit(timeline).lower(power).compile()
+        counts, overflow, invalid, ordering = jax.device_get(compiled_timeline(power))
+        assert overflow == invalid == ordering == 0
+        holder.clear()
+        windows = np.asarray(counts[:len(counts)//BLOCK_STEPS*BLOCK_STEPS]).reshape(-1, BLOCK_STEPS).sum(axis=1)
+        start = int(np.argmax(windows))*BLOCK_STEPS
+        assert int(windows.max()) > 0, "No fired event exists in the fixed baseline"
+        metadata.update(block_start_step=start, block_end_step=start+BLOCK_STEPS,
+                        baseline_window_fired_count=int(windows.max()),
+                        baseline_total_fired_count=int(np.sum(counts)))
+        write_json(meta_path, metadata)
+        print(json.dumps(dict(event="event_window_frozen", start=start, fired=int(windows.max()))), flush=True)
+        del compiled_timeline
 
-    def capture_scan(step, initial, n_steps, **kwargs):
-        def advance(state, index):
-            return step(state, index), None
-        incoming, _ = jax.lax.scan(advance, initial, jnp.arange(start, dtype=jnp.int32))
-        final, _ = jax.lax.scan(advance, incoming, jnp.arange(start, start+BLOCK_STEPS, dtype=jnp.int32))
-        holder["incoming"] = incoming
-        return final
+        def capture_scan(step, initial, n_steps, **kwargs):
+            def advance(state, index):
+                return step(state, index), None
+            incoming, _ = jax.lax.scan(advance, initial, jnp.arange(start, dtype=jnp.int32))
+            final, _ = jax.lax.scan(advance, incoming, jnp.arange(start, start+BLOCK_STEPS, dtype=jnp.int32))
+            holder["incoming"] = incoming
+            return final
 
-    def capture(p):
-        result = normal_forward(p, parameters)
-        return holder["incoming"], result["eta"]
+        def capture(p):
+            result = normal_forward(p, parameters)
+            return holder["incoming"], result["eta"]
 
-    with patch.object(solver, "_three_level_rematerialized_scan", capture_scan):
-        compiled_capture = jax.jit(capture).lower(power).compile()
-    incoming, baseline_eta = jax.block_until_ready(compiled_capture(power))
-    holder.clear()
-    del compiled_capture
-    leaves = jax.tree_util.tree_leaves(incoming)
-    fixture = {f"incoming_{i:02d}":np.asarray(v) for i,v in enumerate(leaves)}
-    fixture.update(baseline_outgoing_eta=np.asarray(baseline_eta), schema_version=np.asarray(1, np.int32),
-                   state_roles=np.asarray(["incoming", "baseline_outgoing"]),
-                   shape_zyx=np.asarray(problem["shape_zyx"], np.int32),
-                   directions=directions, epsilon=np.asarray(EPSILON))
-    fixture_path = args.output_dir / "event_block_fixture.npz"
-    np.savez_compressed(fixture_path, **fixture)
-    metadata["remote_fixture"] = str(fixture_path)
-    metadata["fixture_fields"] = {k:dict(shape=list(v.shape), dtype=str(v.dtype)) for k,v in fixture.items()}
-    del fixture
+        with patch.object(solver, "_three_level_rematerialized_scan", capture_scan):
+            compiled_capture = jax.jit(capture).lower(power).compile()
+        incoming, baseline_eta = jax.block_until_ready(compiled_capture(power))
+        holder.clear()
+        del compiled_capture
+        leaves = jax.tree_util.tree_leaves(incoming)
+        fixture = {f"incoming_{i:02d}":np.asarray(v) for i,v in enumerate(leaves)}
+        fixture.update(baseline_outgoing_eta=np.asarray(baseline_eta), schema_version=np.asarray(1, np.int32),
+                       state_roles=np.asarray(["incoming", "baseline_outgoing"]),
+                       shape_zyx=np.asarray(problem["shape_zyx"], np.int32),
+                       directions=directions, epsilon=np.asarray(EPSILON))
+        fixture_path = args.output_dir / "event_block_fixture.npz"
+        np.savez_compressed(fixture_path, **fixture)
+        metadata["remote_fixture"] = str(fixture_path)
+        metadata["fixture_fields"] = {k:dict(shape=list(v.shape), dtype=str(v.dtype)) for k,v in fixture.items()}
+        del fixture
     stencil = build_compact_sphere_stencil(problem["config"], problem["bank"], problem["sphere_config"])
     accepted = int(problem["bank"].accepted_count)
     sites = stencil.site_linear_indices[:accepted]
@@ -230,18 +258,21 @@ def main():
     for index, direction in enumerate(directions, 1):
         fd = {}
         cases = {}
-        for label, h in (("half", EPSILON/2), ("main", EPSILON), ("double", EPSILON*2)):
+        scales = [("main", EPSILON)]
+        if index in sensitivity_ids:
+            scales += [("half", EPSILON/2), ("double", EPSILON*2)]
+        for label, h in scales:
             plus_loss, plus_aux = jax.device_get(forward(jnp.asarray(h*direction, dtype=jnp.float32)))
             minus_loss, minus_aux = jax.device_get(forward(jnp.asarray(-h*direction, dtype=jnp.float32)))
-            assert np.isfinite(plus_loss) and np.isfinite(minus_loss)
+            assert np.isfinite(plus_loss) and np.isfinite(minus_loss), (args.case, index, h, plus_loss, minus_loss)
             fd[label] = float((float(plus_loss)-float(minus_loss))/(2*h))
             cases[label] = dict(epsilon=h, loss_plus=float(plus_loss), loss_minus=float(minus_loss),
                 plus=changes(base, topology_record(plus_aux)), minus=changes(base, topology_record(minus_aux)))
-        rows.append(dict(direction_id=index, epsilon=EPSILON,
+        rows.append(dict(case_id=args.case, direction_id=index, epsilon=EPSILON, sensitivity_checked=index in sensitivity_ids,
                          fd=fd["main"], ad=float(np.asarray(gradient, float)@direction),
-                         fd_half=fd["half"], fd_double=fd["double"],
-                         fd_half_minus_main=fd["half"]-fd["main"],
-                         fd_double_minus_main=fd["double"]-fd["main"],
+                         fd_half=fd.get("half", ""), fd_double=fd.get("double", ""),
+                         fd_half_minus_main=fd["half"]-fd["main"] if "half" in fd else "",
+                         fd_double_minus_main=fd["double"]-fd["main"] if "double" in fd else "",
                          event_switching=switched(cases["main"]["plus"]) or switched(cases["main"]["minus"])))
         details.append(dict(direction_id=index, steps=cases))
         write_csv(args.output_dir / "fig2e_nucleation_surrogate.csv", rows)
@@ -251,15 +282,16 @@ def main():
     metadata["metrics"] = derivative_metrics([r["fd"] for r in rows], [r["ad"] for r in rows])
     metadata["switching_directions"] = [r["direction_id"] for r in rows if r["event_switching"]]
     metadata["switching_directions_by_step"] = {
-        label: [d["direction_id"] for d in details if
-                switched(d["steps"][label]["plus"]) or switched(d["steps"][label]["minus"])]
+        label: [d["direction_id"] for d in details if label in d["steps"] and
+                (switched(d["steps"][label]["plus"]) or switched(d["steps"][label]["minus"]))]
         for label in ("half", "main", "double")}
-    fd_vector = np.asarray([r["fd"] for r in rows])
+    checked_rows = [r for r in rows if r["sensitivity_checked"]]
+    fd_vector = np.asarray([r["fd"] for r in checked_rows])
     fd_norm = np.linalg.norm(fd_vector)
     metadata["step_sensitivity"] = {
-        label: dict(max_absolute_change=float(np.max(np.abs(delta))),
+        label: dict(direction_ids=sensitivity_ids, max_absolute_change=float(np.max(np.abs(delta))),
                     relative_l2_change=float(np.linalg.norm(delta)/fd_norm) if fd_norm else None)
-        for label, delta in ((label, np.asarray([r[f"fd_{label}"] for r in rows])-fd_vector)
+        for label, delta in ((label, np.asarray([r[f"fd_{label}"] for r in checked_rows])-fd_vector)
                              for label in ("half", "double"))}
     metadata["zero_directions"] = {
         "fd": [r["direction_id"] for r in rows if r["fd"] == 0],
