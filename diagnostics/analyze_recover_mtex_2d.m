@@ -14,7 +14,7 @@ inputDir = fullfile(outputDir,'input');
 meta = jsondecode(fileread(fullfile(inputDir,'metadata.json')));
 cs = {'notIndexed', crystalSymmetry('m-3m','mineral','PF')};
 verify_rotations(meta, cs{2});
-[fixture, ~, fixtureIds, fixtureTable] = reconstruct(fullfile(inputDir,'fixture_mtex.csv'),cs);
+[fixture, ~, fixtureIds, fixtureTable] = reconstruct_mtex_pf_grains(fullfile(inputDir,'fixture_mtex.csv'),cs);
 assert(length(fixture) == meta.fixture_count);
 % MTEX's Voronoi MEX introduces sub-nanometre coordinate roundoff.
 assert(max(abs(sort(fixture.area) - sort(accumarray(fixtureTable.grainId,4)))) < 0.01);
@@ -30,7 +30,7 @@ states = {'Target','u0','u54'};
 expectedAll = [402,509,423]; expectedSelected = [327,431,367];
 boundaries = cell(1,3); properties = cell(1,3);
 for s = 1:3
-    [grains, ebsd, pfIds, raw] = reconstruct(fullfile(inputDir,meta.input_files{s}),cs);
+    [grains, ebsd, pfIds, raw] = reconstruct_mtex_pf_grains(fullfile(inputDir,meta.input_files{s}),cs);
     assert(height(raw)==13000 && length(grains)==expectedAll(s));
     assert(max(abs([min(grains.allV.x),max(grains.allV.x), ...
         min(grains.allV.y),max(grains.allV.y)]-[0,520,0,100])) < 0.01);
@@ -115,28 +115,6 @@ disp(summary);
 fprintf('MATLAB %s; MTEX %s; analysis complete.\n',version,getMTEXpref('version'));
 end
 
-function [grains,ebsd,pfIds,raw] = reconstruct(filename,cs)
-raw = readtable(filename);
-ebsd = EBSD.load(filename,'CS',cs,'interface','generic','ColumnNames', ...
-    {'x','y','Euler1','Euler2','Euler3','phase','pf_id'},'Columns',1:7, ...
-    'delimiter',',','header',1,'Bunge');
-% EBSD.load gridifies and reorders the raster; join by physical centers.
-[found,order] = ismember([ebsd.x(:),ebsd.y(:)],[raw.x_um,raw.z_um],'rows');
-assert(all(found) && numel(unique(order))==height(raw));
-raw = raw(order,:);
-ebsd.grainId = ebsd.prop.pf_id;
-assert(all(ebsd.grainId(:)==raw.grainId));
-expectedRotation = rotation.byEuler(raw.Euler1_deg*degree,raw.Phi_deg*degree,raw.Euler2_deg*degree);
-assert(max(angle(ebsd.rotations(:),expectedRotation))<1e-6, ...
-    'Imported Euler angles changed.');
-ebsd.scanUnit = 'um';
-[grains,ebsd] = calcGrains(ebsd,'grainId','minPixel',1);
-pairs = unique([ebsd.grainId(:),raw.grainId],'rows');
-assert(size(pairs,1)==length(grains) && numel(unique(pairs(:,2)))==length(grains), ...
-    'MTEX changed PF membership.');
-[found,index] = ismember(grains.id,pairs(:,1)); assert(all(found));
-pfIds = pairs(index,2);
-end
 
 function verify_rotations(meta,cs)
 angles = meta.euler_degrees;
