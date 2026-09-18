@@ -122,7 +122,7 @@ def make_visual(run, target, normalization_path):
     return FullDomainWD()
 
 
-def build_experiment(run, args, target, visual):
+def build_experiment(run, args, target, visual, *, compile_gradient=True):
     import jax
     import jax.numpy as jnp
     from src.pf.orientations import build_orientation_bank
@@ -154,7 +154,8 @@ def build_experiment(run, args, target, visual):
 
     q0 = jnp.asarray(q0)
     forward = jax.jit(objective).lower(q0).compile()
-    gradient = jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(q0).compile()
+    gradient = (jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(q0).compile()
+                if compile_gradient else None)
     colors = np.asarray(build_orientation_bank(20, seed=1).ipf_z_colors)
     return dict(problem=problem, shape=(50,100,260), controls=controls,
         forward_compiled=forward, gradient_compiled=gradient, full_maximum=maximum,
