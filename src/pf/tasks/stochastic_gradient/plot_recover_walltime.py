@@ -13,7 +13,7 @@ import numpy as np
 
 COLORS = dict(gradient='#22A7B8', bo='#454F56', ga='#90999F')
 LABELS = dict(gradient='Gradient', bo='BO', ga='GA')
-BUDGET = 50400.
+BUDGET = 7200.
 WD0 = 15.696443557739258
 
 
@@ -39,11 +39,9 @@ def read_rows(path):
 
 def history_curve(folder):
     config = json.loads((folder / 'summary.json').read_text())
-    models = read_rows(folder / 'models.csv')
-    limit = int(next(r['evaluation'] for r in models if int(r['model_update']) == 50))
     offset = config['compile_seconds']
     rows = [r for r in read_rows(folder / 'evaluations.csv')
-            if int(r['evaluation']) <= limit and float(r['wall_seconds']) + offset <= BUDGET]
+            if float(r['wall_seconds']) + offset <= BUDGET]
     return ([0.] + [float(r['wall_seconds']) + offset for r in rows] + [BUDGET],
             [1.] + [float(r['raw_wd']) / WD0 for r in rows] + [float(rows[-1]['raw_wd']) / WD0])
 
@@ -119,7 +117,7 @@ def main():
                 label=LABELS[method], linewidth=1., linestyle='--' if method == 'ga' else '-')
         plot_rows.extend(dict(method=method, wall_seconds=t, best_normalized_loss=float(v))
                          for t, v in zip(seconds, best))
-    ax.set(xlabel='Wall time (h)', ylabel='Best normalized loss', xlim=(0, 14))
+    ax.set(xlabel='Wall time (h)', ylabel='Best normalized loss', xlim=(0, 2))
     ax.legend(frameon=False)
     save(fig, args.output / 'loss_walltime')
     with (args.output / 'loss_walltime.csv').open('w', newline='') as stream:

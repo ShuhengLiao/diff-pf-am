@@ -1,4 +1,4 @@
-"""Frozen Recover forward evaluations shared by the 14-hour BO and GA runs."""
+"""Frozen Recover forward evaluations shared by the 2-hour BO and GA runs."""
 import argparse
 import csv
 import importlib.metadata
@@ -11,7 +11,7 @@ import time
 import numpy as np
 
 WD0 = 15.696443557739258
-BUDGET_SECONDS = 50400.0
+BUDGET_SECONDS = 7200.0
 DIMENSION = 100
 
 
