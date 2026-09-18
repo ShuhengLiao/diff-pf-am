@@ -22,5 +22,8 @@ def optimize(ctx):
 
 if __name__ == '__main__':
     started = time.monotonic()
+    import os
+    if 'RECOVER_STARTED_EPOCH' in os.environ:
+        started -= max(0., time.time() - float(os.environ['RECOVER_STARTED_EPOCH']))
     from recover_walltime_common import execute
     execute('ga', started, optimize)

@@ -97,7 +97,8 @@ def setup(method, args, started):
                   production_import=str(run.__file__), experiment_commit=args.experiment_commit,
                   physical_gpu=os.environ['CUDA_VISIBLE_DEVICES'], versions=versions,
                   compile_seconds=time.monotonic() - compile_start,
-                  timing='monotonic from method entry; includes imports, setup, compilation and all evaluations',
+                  timing='monotonic elapsed; includes imports, setup, compilation and all evaluations',
+                  started_epoch=float(os.environ.get('RECOVER_STARTED_EPOCH', time.time() - (time.monotonic() - started))),
                   vgg_device='cpu', cpu_threads=4)
     if method == 'bo':
         config['algorithm'] = dict(model='SingleTaskGP default covariance and priors',

@@ -20,6 +20,9 @@ if test -s "$root/logs/gpu_before.txt"; then
     echo "STOP: GPU$gpu occupied"
     exit 3
 fi
+if ! test -f "$root/logs/run.started"; then date +%s > "$root/logs/run.started"; fi
+export RECOVER_STARTED_EPOCH
+RECOVER_STARTED_EPOCH=$(cat "$root/logs/run.started")
 "$python_bin" "$root/code/run_recover_${method}_walltime.py" \
     --baseline-run "$root/baseline" --target-archive "$root/baseline/recover_target.npz" \
     --output-dir "$root/output" --experiment-commit "$commit" 2>&1 | tee "$root/logs/run.log"
