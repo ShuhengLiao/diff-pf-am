@@ -6,11 +6,16 @@ method=$3
 gpu=$4
 torch_home=$5
 commit=$6
+petsc_deps=${7:-}
 set -u
 export CUDA_VISIBLE_DEVICES="$gpu" JAX_ENABLE_X64=0 JAX_PLATFORMS=cuda,cpu
 export XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 TF_GPU_ALLOCATOR=cuda_malloc_async
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
 export PYTHONPATH="$root/code:$root/baseline/production"
+if test -n "$petsc_deps"; then
+    export PYTHONPATH="$PYTHONPATH:$petsc_deps/python"
+    export LD_LIBRARY_PATH="$petsc_deps/blas:${LD_LIBRARY_PATH:-}"
+fi
 export TORCH_HOME="$torch_home" MPLBACKEND=Agg MPLCONFIGDIR="$root/cache/mpl" PYTHONUNBUFFERED=1
 mkdir -p "$root/logs" "$root/cache/mpl"
 cd "$root/baseline/production" || exit 2

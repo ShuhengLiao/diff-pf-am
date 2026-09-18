@@ -1,4 +1,4 @@
-"""Frozen Recover forward evaluations shared by the 2-hour BO and GA runs."""
+"""Frozen Recover forward evaluations shared by the 2-hour BO, GA and FD runs."""
 import argparse
 import csv
 import importlib.metadata
@@ -87,7 +87,7 @@ def setup(method, args, started):
     assert exp['gradient_compiled'] is None
     versions = {name: importlib.metadata.version(name)
                 for name in ('numpy', 'scipy', 'jax', 'jaxlib', 'torch', 'torchvision',
-                             'botorch' if method == 'bo' else 'pymoo')}
+                             {'bo': 'botorch', 'ga': 'pymoo', 'fd': 'petsc4py'}[method])}
     config = dict(task='recover', method=method, seed=0, budget_seconds=BUDGET_SECONDS,
                   dimension=DIMENSION, bounds=[0., 1.], q0=.1875,
                   mapping='P=800*(B@q)', WD0=WD0, loss='WD_full/WD0_full',
@@ -105,12 +105,19 @@ def setup(method, args, started):
                                    acquisition='LogExpectedImprovement, minimize',
                                    output_transform='Standardize(m=1)', device='cpu',
                                    num_restarts=5, raw_samples=128, acquisition_maxiter=200)
-    else:
+    elif method == 'ga':
         config['algorithm'] = dict(name='pymoo GA', pop_size=20, n_offsprings=20,
                                    operators='library default SBX, PM, tournament and fitness survival',
                                    termination='wall time only', evaluations='sequential')
+    else:
+        config.update(initial_candidates=1, initial_sampling='q0')
+        config['algorithm'] = dict(name='TAO BQNLS', gradient='coordinate finite differences',
+                                   h=.001, boundary='backward near upper bound',
+                                   denominator='actual signed FP32 displacement',
+                                   evaluations='sequential', max_updates=100)
     write_json(out / 'config.json', config)
-    run.base._atomic_savez(out / 'numpy/initial_candidates.npz', q=initial_candidates(),
+    candidates = np.full((1, DIMENSION), .1875, np.float32) if method == 'fd' else initial_candidates()
+    run.base._atomic_savez(out / 'numpy/initial_candidates.npz', q=candidates,
                            schema_version=np.int32(1))
     return dict(args=args, run=run, full=full, exp=exp, visual=visual, config=config,
                 started=started, budget=BUDGET_SECONDS, rows=[], best=None,
@@ -160,6 +167,9 @@ def evaluate(ctx, q):
         np.testing.assert_allclose(raw, WD0, rtol=1.e-5, atol=1.e-6)
         print(json.dumps(dict(stage='q0_passed', raw_wd=raw, expected=WD0)), flush=True)
     row, improved = record_result(ctx, q, raw, completed - ctx['started'], completed - start)
+    if ctx['config']['method'] == 'fd':
+        row.update(evaluation_kind=ctx.get('evaluation_kind', 'center_or_line_search'),
+                   fd_coordinate=ctx.get('fd_coordinate'))
     path = ctx['args'].output_dir / 'evaluations.csv'
     with path.open('a', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(row))
@@ -193,6 +203,7 @@ def finish(ctx, reason, error=None):
                   best_normalized_loss=None if ctx['best'] is None else ctx['best'] / WD0)
     write_json(ctx['args'].output_dir / 'summary.json', result)
     print(json.dumps(result), flush=True)
+    return result
 
 
 def execute(method, started, optimize):

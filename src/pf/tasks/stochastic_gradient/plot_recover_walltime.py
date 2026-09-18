@@ -11,8 +11,8 @@ from matplotlib import font_manager
 from matplotlib.collections import LineCollection
 import numpy as np
 
-COLORS = dict(gradient='#22A7B8', bo='#454F56', ga='#90999F')
-LABELS = dict(gradient='Gradient', bo='BO', ga='GA')
+COLORS = dict(gradient='#22A7B8', bo='#454F56', ga='#90999F', fd='#8874A5')
+LABELS = dict(gradient='Gradient', bo='BO', ga='GA', fd='FD')
 BUDGET = 7200.
 WD0 = 15.696443557739258
 
