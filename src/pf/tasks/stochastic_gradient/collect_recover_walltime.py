@@ -21,7 +21,7 @@ def main():
         transport = job.get('ssh_command', 'ssh')
         for relative in ('logs', 'output'):
             subprocess.run(['rsync', '-a', '--partial', '-e', transport,
-                            '--exclude=numpy/morphology/',
+                            '--exclude=output/numpy/morphology/',
                             f"{job['host']}:{job['remote_root']}/{relative}", str(local) + '/'], check=True)
         if (local / 'output/evaluations.csv').exists():
             command.extend(['--run', str(local / 'output')])
