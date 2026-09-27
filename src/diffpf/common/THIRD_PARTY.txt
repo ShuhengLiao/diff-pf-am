@@ -1,0 +1,12 @@
+Wasserstein Distortion
+Copyright 2025 Yueyu Hu, Jona Ballé
+https://github.com/balle-lab/wasserstein-distortion
+Revision: 32e3da1b22b2a42c3f8a1cd6d1909732b47b284f
+Files: _wasserstein_distortion.py, wasserstein_distortion.LICENSE
+License: Apache-2.0
+Modification: VGG16 weights are loaded from an explicit, checksum-verified local file.
+The loss statistics and reduction in wd.py follow this implementation.
+
+VGG16 weights: torchvision.models.VGG16_Weights.IMAGENET1K_V1
+https://download.pytorch.org/models/vgg16-397923af.pth
+Weights are prepared separately and are not included in the Python distribution.

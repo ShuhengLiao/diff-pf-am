@@ -1,0 +1,6 @@
+{
+  "model": "torchvision.models.VGG16_Weights.IMAGENET1K_V1",
+  "url": "https://download.pytorch.org/models/vgg16-397923af.pth",
+  "filename": "vgg16-397923af.pth",
+  "sha256": "397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0"
+}

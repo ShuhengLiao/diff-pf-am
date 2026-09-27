@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "files": {
+    "exp0.npy": {
+      "sha256": "2e7e45c40d8dc29a4f3e69e0790e2e0b0a4db6ae86949c5a0638251201605580",
+      "bytes": 80128
+    },
+    "exp1.npy": {
+      "sha256": "0de9106c63016eb2245bc60def0069149312cc2c5be6a6d128ee6af39f924c4c",
+      "bytes": 80128
+    },
+    "exp2.npy": {
+      "sha256": "ea164d4e12670c415142d3f67f22207211463d98743e0834896b02d08bfaba45",
+      "bytes": 80128
+    },
+    "exp3.npy": {
+      "sha256": "93c24486b5c7852ab5be86f9f6d08920c81faaf861b6c1d8562f587ad6234920",
+      "bytes": 80128
+    },
+    "exp4.npy": {
+      "sha256": "fd29c24978980d0ae01cb1ed95718c069764f99d42e09a21b5ff5a4d08f20718",
+      "bytes": 80128
+    }
+  }
+}

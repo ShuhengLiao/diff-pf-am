@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "files": {
+    "fixed_inputs.npz": {
+      "sha256": "461f9fc9627ed5953e70138526c36743c25bffaa4534f9ae34b50d9d28ed698a",
+      "bytes": 5144652
+    },
+    "orientations.npz": {
+      "sha256": "91e908cbfa88885cc3bf9c6f2f3e22a6f4fbc3741faeca80a8f1a9c0d0da3e3b",
+      "bytes": 5971
+    },
+    "recover_target.npz": {
+      "sha256": "9b0c0d0760c6ed73863d5d95bc1f4905cf1888ea5909e49f4767ccca1ea506aa",
+      "bytes": 1053121
+    },
+    "sandwich_target.npz": {
+      "sha256": "c4e54f0c03f64f2fcb26ccdb5a7e18d776bab9a5cedb8fcb9ec58f966f517ef8",
+      "bytes": 263799
+    }
+  }
+}

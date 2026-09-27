@@ -1,90 +1,14 @@
-# Python
+.venv/
+.venv-*/
+.wheel-check/
+.deps/
+.native-*/
 __pycache__/
 *.py[cod]
 *.egg-info/
-.ipynb_checkpoints/
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-coverage.xml
-htmlcov/
 build/
 dist/
-
-# OS / editor / tooling
-.DS_Store
-.nepertmp
-.claude/
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# Virtual environments / local config
-.venv/
-venv/
-env/
-.env
-.env.*
-
-# Large presentation source (the PDF is kept)
-diff_PF.pptx
-
-# Data / generated outputs
-data/
-logs/
-log/
-results/
-result/
 outputs/
-output/
-runs/
-run/
-tmp/
-temp/
-*.log
-*.out
-*.err
-
-# Experiment tracking / model artifacts
-wandb/
-mlruns/
-lightning_logs/
-tensorboard/
-checkpoints/
-*.ckpt
-*.pt
-*.pth
-*.h5
-*.hdf5
-*.onnx
-*.npy
-*.npz
-
-# Archives / packaged artifacts
-*.zip
-*.tar
-*.tar.gz
-*.tgz
-*.rar
-*.7z
-
-# Local-only appendix files (NOT shared with students)
-src/example2_backends.py
-src/example2_visualize.py
-src/example2_studies.py
-src/example2_stats_design.py
-src/example2_stats_target.py
-src/example2_stats_ablation.py
-src/microstructure_stats.py
-src/ml_similarity.py
-src/verify_gradient.py
-
-# Agents
-CLAUDE.md
-AGENTS.md
-*.md
-
-reference_codes
-diagnostics
+inputs/weights/*.pth
+.DS_Store

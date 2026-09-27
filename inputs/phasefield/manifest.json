@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "files": {
+    "fixed_inputs.npz": {
+      "sha256": "63e15576b3a65e7e105367836e4054ff20e2d1a8b4f1e98972f96107b4e0f876",
+      "bytes": 2776088
+    },
+    "orientations.npz": {
+      "sha256": "62150782549d0e09746b763f28653d82f15c94dd7e4855c00ddb240bb28cee8c",
+      "bytes": 8133
+    }
+  }
+}
