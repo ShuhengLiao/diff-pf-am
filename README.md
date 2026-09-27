@@ -25,7 +25,7 @@ Run the following commands from the repository root. Each run writes to a new ou
 
 ### Thermal calibration from experimental melt pool geometry
 
-Calibrate heat-source parameters against an AM-Bench IN718 melt pool section using Adam, then evaluate four additional processing conditions.
+Calibrate heat-source parameters against an AM-Bench melt pool section using Adam, then evaluate four additional processing conditions.
 
 ```bash
 uv run --no-sync python -m tasks.thermal_calibration.run \
@@ -39,7 +39,7 @@ The fitted parameters are saved in `outputs/thermal/thermal_parameters.json`.
 
 ### Phase-field calibration from experimental grain structures
 
-Calibrate the IN718 phase-field parameters $m_g$ and $\kappa_g$ against experimental grain morphology using BQNLS.
+Calibrate the phase-field parameters $m_g$ and $\kappa_g$ against experimental grain morphology using BQNLS.
 
 ```bash
 uv run --no-sync python -m tasks.phasefield_calibration.run \
@@ -54,7 +54,7 @@ The default uses frozen calibrated thermal parameters. To use a new thermal cali
 
 ### Design from a simulated target
 
-Optimize 100 B-spline coefficients defining the SS316L laser power history to approach a target generated from simulation, starting from a different initial grain structure.
+Optimize 100 B-spline coefficients defining the laser power history to approach a target generated from simulation, starting from a different initial grain structure.
 
 ```bash
 uv run --no-sync python -m tasks.power_design.run_recover \
@@ -67,7 +67,7 @@ uv run --no-sync python -m tasks.power_design.plot \
 
 ### Design from an assembled target
 
-Optimize the SS316L laser power history to approach an assembled target with columnar-to-equiaxed transition features on both sides and a predominantly columnar center.
+Optimize the laser power history to approach an assembled target with columnar-to-equiaxed transition features on both sides and a predominantly columnar center.
 
 ```bash
 uv run --no-sync python -m tasks.power_design.run_sandwich \
@@ -113,8 +113,6 @@ If you find this code useful, please cite our work.
 }
 ```
 
-## Acknowledgements
+## License
 
-- NIST AM-Bench provides the [melt pool measurements](https://doi.org/10.18434/mds2-2718) and [grain microstructure data](https://doi.org/10.18434/mds2-2775).
-- The phase-field formulation follows [Yang et al.](https://doi.org/10.1038/s41524-021-00524-6), with SS316L parameters from [Xie et al.](https://doi.org/10.1007/s00366-026-02290-9).
-- The visual loss uses [Wasserstein Distortion](https://github.com/balle-lab/wasserstein-distortion) and pretrained VGG16 weights from torchvision. Source and license details are in [THIRD_PARTY.txt](src/core/THIRD_PARTY.txt) and the [included Apache-2.0 license](src/core/wasserstein_distortion.LICENSE).
+The project code is licensed under the [Apache License 2.0](LICENSE). Third-party code, data, and model weights retain their respective terms. Third-party code notices are preserved in [THIRD_PARTY.txt](src/core/THIRD_PARTY.txt).
