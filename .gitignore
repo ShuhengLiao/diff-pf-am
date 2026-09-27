@@ -10,5 +10,5 @@ __pycache__/
 build/
 dist/
 outputs/
-inputs/weights/*.pth
+data/weights/*.pth
 .DS_Store

@@ -18,7 +18,7 @@ def test_imports_have_no_workstation_or_old_repository_paths(release):
                 assert not (node.module or "").startswith(("src.", "reference."))
             if isinstance(node, ast.Import):
                 assert not any(a.name.startswith(("src.", "reference.")) for a in node.names)
-    assert not any(p.is_symlink() for tree in ("src", "inputs", "tests")
+    assert not any(p.is_symlink() for tree in ("src", "data", "tests")
                    for p in (release / tree).rglob("*"))
 
 
@@ -37,8 +37,8 @@ def test_entry_import_and_help_outside_checkout(module, tmp_path):
 
 def test_frozen_input_checksums(release):
     from diffpf.common.io import verify_inputs
-    for task in ("thermal", "phasefield", "design"):
-        verify_inputs(release / "inputs" / task)
+    for task in ("ambench/thermal", "ambench/phasefield", "design"):
+        verify_inputs(release / "data" / task)
 
 
 def test_bspline_preserves_constant_power():

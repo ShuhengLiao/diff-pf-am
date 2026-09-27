@@ -9,7 +9,7 @@ from diffpf.common.integrator import (make_fractional_subcycled_ac_integrator,
 
 
 def configuration(release, shape):
-    factors = np.load(release / "inputs/phasefield/orientations.npz")["shape_factors"]
+    factors = np.load(release / "data/ambench/phasefield/orientations.npz")["shape_factors"]
     return GaussianModelConfig(shape, (.002,)*3, 2e-7, 30, orientation_shape_factors=factors)
 
 
