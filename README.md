@@ -1,6 +1,6 @@
-![Laser power optimization toward an assembled microstructure target](assets/hero/hero.gif)
-
 # Differentiable phase-field simulation for inverse microstructure calibration and design in additive manufacturing
+
+![Laser power optimization toward an assembled microstructure target](assets/hero/hero.gif)
 
 ## Overview
 
@@ -10,33 +10,14 @@ This repository contains the code for *Differentiable phase-field simulation for
 
 ## Installation
 
-The simulation examples use Linux, an NVIDIA GPU with a CUDA 12-compatible driver, and FP32. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the repository. Python 3.10.12 is selected by `.python-version`, and dependencies are pinned in `uv.lock`.
+Requires Linux, an NVIDIA GPU, [uv](https://docs.astral.sh/uv/getting-started/installation/), and the system build dependencies for PETSc.
 
 ```bash
 git clone https://github.com/ShuhengLiao/diff-pf-am.git
 cd diff-pf-am
-```
-
-For thermal calibration:
-
-```bash
-uv sync --locked --extra cuda
-```
-
-For all examples, PETSc also needs a C compiler, `make`, BLAS, and LAPACK. On Ubuntu or Debian:
-
-```bash
-sudo apt-get install build-essential libopenblas-dev liblapack-dev
 uv sync --locked --all-extras
-```
-
-Prepare the VGG16 weights for phase-field calibration and power design:
-
-```bash
 uv run --no-sync python -m utils.prepare_weights --output-dir data/weights
 ```
-
-This downloads and verifies the weights once. The examples use frozen initial structures, so Neper is not required to run them.
 
 ## Examples
 
