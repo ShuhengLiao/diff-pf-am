@@ -1,8 +1,0 @@
-# Python 3.10.12, Linux x86_64, NVIDIA GPU. Numerical paper versions.
-numpy==2.2.6
-scipy==1.15.3
-jax[cuda12]==0.6.2
-jaxlib==0.6.2
-optax==0.2.8
-matplotlib==3.10.9
-contourpy==1.3.2

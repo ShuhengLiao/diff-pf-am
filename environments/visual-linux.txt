@@ -1,6 +1,0 @@
--r thermal-linux.txt
-# Install these from https://download.pytorch.org/whl/cu128 when matching the recorded run.
-torch==2.11.0
-torchvision==0.26.0
-typing-extensions>=4.12
-# PETSc is a separate native CPU build. See build-petsc.sh.

@@ -1,3 +1,0 @@
-# Cython and wheel versions from the recorded PETSc build environment.
-Cython==3.3.0
-wheel==0.48.0

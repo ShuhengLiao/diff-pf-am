@@ -165,7 +165,8 @@ def main():
     if args.max_updates < 0:
         parser.error("--max-updates must be nonnegative")
     os.environ["JAX_PLATFORMS"] = "cpu" if args.device == "cpu" else "cuda"
-    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    from utils.runtime import configure_environment
+    configure_environment()
     run(args)
 
 

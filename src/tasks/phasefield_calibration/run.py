@@ -166,7 +166,8 @@ def main():
     args = parser.parse_args()
     if args.max_updates < 0:
         parser.error("--max-updates must be nonnegative")
-    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    from utils.runtime import configure_environment
+    configure_environment()
     run(args)
 
 

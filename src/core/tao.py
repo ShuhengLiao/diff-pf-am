@@ -18,7 +18,7 @@ def require_petsc():
         from petsc4py import PETSc
     except ImportError as exc:
         raise RuntimeError("This experiment requires PETSc and petsc4py 3.25.5. "
-                           "Build the native dependency with environments/build-petsc.sh.") from exc
+                           "Install with uv sync --locked --extra tao. A C compiler, make, BLAS and LAPACK are required.") from exc
     if PETSc.Sys.getVersion() != (3, 25, 5):
         raise RuntimeError("Paper TAO settings were verified with PETSc 3.25.5")
     return PETSc
