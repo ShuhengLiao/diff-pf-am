@@ -21,21 +21,16 @@ uv run --no-sync python -m utils.prepare_weights --output-dir data/weights
 
 ## Examples
 
-Run the following commands from the repository root. Each run writes to a new output directory. The plotting commands read saved results without rerunning the simulation.
+Run these commands from the repository root.
 
 ### Thermal calibration from experimental melt pool geometry
 
-Calibrate heat-source parameters against an AM-Bench melt pool section using Adam, then evaluate four additional processing conditions.
+Calibrate heat source parameters against an AM-Bench melt pool section using Adam.
 
 ```bash
 uv run --no-sync python -m tasks.thermal_calibration.run \
   --input-dir data/ambench/thermal --output-dir outputs/thermal
-
-uv run --no-sync python -m tasks.thermal_calibration.plot \
-  --results outputs/thermal --output-dir outputs/thermal/plots
 ```
-
-The fitted parameters are saved in `outputs/thermal/thermal_parameters.json`.
 
 ### Phase-field calibration from experimental grain structures
 
@@ -45,40 +40,29 @@ Calibrate the phase-field parameters $m_g$ and $\kappa_g$ against experimental g
 uv run --no-sync python -m tasks.phasefield_calibration.run \
   --input-dir data/ambench/phasefield \
   --weights data/weights/vgg16-397923af.pth --output-dir outputs/phasefield
-
-uv run --no-sync python -m tasks.phasefield_calibration.plot \
-  --results outputs/phasefield --output-dir outputs/phasefield/plots
 ```
-
-The default uses frozen calibrated thermal parameters. To use a new thermal calibration, add `--thermal-parameters outputs/thermal/thermal_parameters.json` to the run command.
 
 ### Design from a simulated target
 
-Optimize 100 B-spline coefficients defining the laser power history to approach a target generated from simulation, starting from a different initial grain structure.
+Optimize the laser power history, represented by 100 B-spline coefficients, to approach a simulated target from a different initial grain structure.
 
 ```bash
 uv run --no-sync python -m tasks.power_design.run_recover \
   --input-dir data/design \
   --weights data/weights/vgg16-397923af.pth --output-dir outputs/recover
-
-uv run --no-sync python -m tasks.power_design.plot \
-  --results outputs/recover --output-dir outputs/recover/plots
 ```
 
 ### Design from an assembled target
 
-Optimize the laser power history to approach an assembled target with columnar-to-equiaxed transition features on both sides and a predominantly columnar center.
+Optimize the laser power history to approach an assembled target with a predominantly columnar center and transitions to equiaxed grains on both sides.
 
 ```bash
 uv run --no-sync python -m tasks.power_design.run_sandwich \
   --input-dir data/design \
   --weights data/weights/vgg16-397923af.pth --output-dir outputs/sandwich
-
-uv run --no-sync python -m tasks.power_design.plot \
-  --results outputs/sandwich --output-dir outputs/sandwich/plots
 ```
 
-Phase-field calibration and both design examples save accepted states in `states/`, the lowest-loss state in `best.npz`, and the last accepted state in `final.npz`. Add `--max-updates 3` to any run command for a shorter run with the same simulation settings.
+Add `--max-updates 3` to a run command for a short run with the same simulation settings.
 
 ## Repository structure
 
@@ -115,4 +99,4 @@ If you find this code useful, please cite our work.
 
 ## License
 
-The project code is licensed under the [Apache License 2.0](LICENSE). Third-party code, data, and model weights retain their respective terms. Third-party code notices are preserved in [THIRD_PARTY.txt](src/core/THIRD_PARTY.txt).
+The project code is licensed under the [Apache License 2.0](LICENSE). External code, data, and model weights retain their respective terms. Attribution notices are preserved in [THIRD_PARTY.txt](src/core/THIRD_PARTY.txt).
