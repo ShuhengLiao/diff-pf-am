@@ -1,7 +1,7 @@
 """Typed state and fixed model settings used by the two phase-field tasks."""
 from typing import NamedTuple
 import jax
-from common.materials import IN718
+from core.materials import IN718
 
 class GaussianMaterialConfig(NamedTuple):
     L0: float = IN718["L0"]

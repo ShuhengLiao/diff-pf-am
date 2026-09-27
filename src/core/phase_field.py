@@ -2,7 +2,7 @@
 import jax
 import jax.numpy as np
 
-from common.model import GaussianModelConfig as ModelConfig, CompactSphereParameters as ModelParameters
+from core.model import GaussianModelConfig as ModelConfig, CompactSphereParameters as ModelParameters
 
 def normalized_anisotropy_coefficients(shape_factors, epsilon):
     raw_coefficients = 1.0 + epsilon * np.asarray(shape_factors)

@@ -2,7 +2,7 @@
 import jax
 import jax.numpy as jnp
 
-from common.nucleation.state import HardNucleationState
+from core.nucleation.state import HardNucleationState
 
 
 def exact_crossing(g0_K, g1_K):

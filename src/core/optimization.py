@@ -5,9 +5,10 @@ import time
 
 import numpy as np
 
-from common.evaluator import Evaluator
-from common.io import read_npz, save_npz, write_json, runtime_metadata, json_value
-from common.tao import solve_tao
+from core.evaluator import Evaluator
+from utils.io import read_npz, save_npz, write_json, json_value
+from utils.runtime import runtime_metadata
+from core.tao import solve_tao
 
 
 def check_replayed_gradient(actual, expected):

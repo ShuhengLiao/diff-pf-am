@@ -8,10 +8,10 @@ class WassersteinLoss:
     """Reuse only the existing host callback and main-scalar custom VJP."""
 
     def __init__(self, target, weights_path, scales=None, *, density_enabled=False, vertical_flip=True):
-        from common.prepare_weights import verify_weights
+        from utils.prepare_weights import verify_weights
         weights_path = verify_weights(weights_path)
         import torch
-        from common._wasserstein_distortion import (
+        from core._wasserstein_distortion import (
             MultiscaleTruncatedVGG16, WassersteinDistortionFeature,
         )
 

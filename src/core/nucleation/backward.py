@@ -3,7 +3,7 @@
 import jax
 import jax.numpy as jnp
 
-from common.nucleation.event import hard_fire_raw
+from core.nucleation.event import hard_fire_raw
 
 
 LOCAL_FD_EPS = jnp.asarray((1.0, 1.0, 1.0, 0.01), dtype=jnp.float32)

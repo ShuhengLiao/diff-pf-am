@@ -6,8 +6,8 @@ from pathlib import Path
 def plot(results, output):
     import numpy as np
     import matplotlib.pyplot as plt
-    from common.io import read_npz
-    from common.plotting import style, save, rows
+    from utils.io import read_npz
+    from utils.plotting import style, save, rows
     style()
     history = read_npz(results / "history.npz")
     steps = [int(row["update"]) for row in rows(results / "history.csv")]

@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 from urllib.request import urlopen
 
-from common.io import sha256, write_json
+from utils.io import sha256, write_json
 
 URL = "https://download.pytorch.org/models/vgg16-397923af.pth"
 SHA256 = "397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0"
@@ -16,7 +16,7 @@ def verify_weights(path):
     if not path.is_file():
         raise FileNotFoundError(
             f"Missing VGG16 weights: {path}. Prepare them with "
-            "python -m common.prepare_weights --output-dir PATH")
+            "python -m utils.prepare_weights --output-dir PATH")
     if sha256(path) != SHA256:
         raise ValueError(f"VGG16 IMAGENET1K_V1 checksum differs: {path}")
     return path

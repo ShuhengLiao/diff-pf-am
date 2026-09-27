@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from common.model import (
+from core.model import (
     validate_compact_sphere_config,
 )
 

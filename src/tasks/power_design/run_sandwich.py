@@ -15,15 +15,16 @@ REMAT_CHUNKS_PER_BLOCK = 64
 
 
 def run(args):
-    from common.tao import require_petsc
+    from core.tao import require_petsc
     require_petsc()
     import numpy as np
-    from common.io import read_npz, verify_inputs, sha256, require_fp32
-    from common.control import _build_basis
-    from common.wd import WassersteinLoss
-    from common.power import (build_problem, build_calls, section_temperature_maximum,
+    from utils.io import read_npz, verify_inputs, sha256
+    from utils.runtime import require_fp32
+    from core.control import _build_basis
+    from core.wd import WassersteinLoss
+    from core.power import (build_problem, build_calls, section_temperature_maximum,
                                      saved_state_fields)
-    from common.optimization import run_tao
+    from core.optimization import run_tao
 
     require_fp32(gpu=True)
     records = verify_inputs(args.input_dir)

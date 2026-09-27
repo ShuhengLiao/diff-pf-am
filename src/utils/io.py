@@ -1,9 +1,7 @@
 """Explicit input paths and atomic, dtype-preserving result files."""
 import csv
 import hashlib
-import importlib.metadata
 import json
-import platform
 from pathlib import Path
 
 import numpy as np
@@ -73,31 +71,3 @@ def verify_inputs(root):
         if sha256(path) != expected["sha256"]:
             raise ValueError(f"Frozen input checksum differs: {path}")
     return records
-
-
-def runtime_metadata(packages):
-    import jax
-    return dict(python=platform.python_version(),
-                versions={name: importlib.metadata.version(name) for name in packages},
-                devices=[str(device) for device in jax.devices()],
-                x64=bool(jax.config.x64_enabled))
-
-
-def require_fp32(*, gpu=False):
-    import jax
-    if jax.config.x64_enabled:
-        raise RuntimeError("Paper runs require JAX_ENABLE_X64=0 before Python starts")
-    if gpu and not any(device.platform == "gpu" for device in jax.devices()):
-        raise RuntimeError("Full phase-field experiments require the Linux NVIDIA GPU environment. "
-                           "Use the CPU environment for bounded migration checks and plotting.")
-
-
-def load_bank(arrays):
-    import jax.numpy as jnp
-    from common.model import CompactSphereBank
-    return CompactSphereBank(**{
-        name: jnp.asarray(arrays["bank_" + name])
-        if name in ("site_linear_indices", "threshold_uniform", "orientations", "priority")
-        else arrays["bank_" + name].item()
-        for name in CompactSphereBank._fields
-    })

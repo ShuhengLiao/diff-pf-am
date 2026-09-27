@@ -9,7 +9,7 @@ from tasks.phasefield_calibration import settings as s
 
 def material_from_u(u):
     import jax.numpy as jnp
-    from common.materials import IN718
+    from core.materials import IN718
     u = jnp.asarray(u, jnp.float32)
     bounds = jnp.asarray(s.RATIO_BOUNDS, jnp.float32)
     exponent = jnp.log(bounds[:, 0]) + u * jnp.log(bounds[:, 1] / bounds[:, 0])
@@ -19,11 +19,11 @@ def material_from_u(u):
 def build_problem(inputs, orientations, thermal_parameters=s.THERMAL_PARAMETERS):
     import jax
     import jax.numpy as jnp
-    from common.io import load_bank
-    from common.materials import IN718 as m
-    from common.model import (GaussianModelConfig, GaussianMaterialConfig,
+    from core.nucleation.bank import load_bank
+    from core.materials import IN718 as m
+    from core.model import (GaussianModelConfig, GaussianMaterialConfig,
         GaussianNucleationConfig, CompactSphereConfig, CompactSphereParameters)
-    from common.thermal import make_get_T
+    from core.thermal import make_get_T
 
     config = GaussianModelConfig(s.SHAPE_ZYX, s.SPACING_MM, s.DT, s.NUM_ORIENTATIONS,
         material=GaussianMaterialConfig(m["L0"], m["Qg"], m["gas_const"], m["solidus_temperature"]),
@@ -51,7 +51,7 @@ def build_problem(inputs, orientations, thermal_parameters=s.THERMAL_PARAMETERS)
 
 def observation(eta, mask):
     import jax.numpy as jnp
-    from common.observation import soft_boundary_from_eta, EDGE_CENTERED_RENDERER
+    from core.observation import soft_boundary_from_eta, EDGE_CENTERED_RENDERER
     image = soft_boundary_from_eta(eta, beta=s.BETA, eps=1e-3,
                                    boundary_renderer=EDGE_CENTERED_RENDERER)
     image = jnp.flip(image, axis=0)
@@ -62,7 +62,7 @@ def observation(eta, mask):
 def build_calls(problem, visual, mask, thermal_parameters, *, n_steps=s.N_STEPS):
     import jax
     import jax.numpy as jnp
-    from common.solver import make_hard_v2_backward_forward
+    from core.solver import make_hard_v2_backward_forward
 
     forward = make_hard_v2_backward_forward(problem, n_steps=n_steps, capacity=s.CAPACITY,
         backward_kind="time_only", q_occ_max=.1, remat_mode="three_level",
@@ -103,13 +103,14 @@ def build_calls(problem, visual, mask, thermal_parameters, *, n_steps=s.N_STEPS)
 
 def run(args):
     # Match the production import order of PETSc and JAX shared libraries.
-    from common.tao import require_petsc
+    from core.tao import require_petsc
     require_petsc()
     import jax
     import numpy as np
-    from common.io import read_npz, verify_inputs, sha256, require_fp32
-    from common.wd import WassersteinLoss
-    from common.optimization import run_tao
+    from utils.io import read_npz, verify_inputs, sha256
+    from utils.runtime import require_fp32
+    from core.wd import WassersteinLoss
+    from core.optimization import run_tao
 
     require_fp32(gpu=True)
     records = verify_inputs(args.input_dir)

@@ -11,8 +11,8 @@ from tasks.thermal_calibration import settings as s
 def build_calculation(centroids):
     import jax
     import jax.numpy as jnp
-    from common.materials import IN718 as material
-    from common.thermal import make_get_T
+    from core.materials import IN718 as material
+    from core.thermal import make_get_T
 
     temperatures = {case: make_get_T(
         centroids, power, velocity, alpha=material["thermal_diffusivity"],
@@ -44,9 +44,9 @@ def run(args):
     import jax.numpy as jnp
     import numpy as np
     import optax
-    from common.grid import cell_centers
-    from common.io import (read_npz, save_npz, write_json, write_csv,
-                                 verify_inputs, runtime_metadata, require_fp32, json_value)
+    from core.grid import cell_centers
+    from utils.io import read_npz, save_npz, write_json, write_csv, verify_inputs, json_value
+    from utils.runtime import runtime_metadata, require_fp32
 
     require_fp32()
     inputs = verify_inputs(args.input_dir)
@@ -124,7 +124,7 @@ def run(args):
     write_json(out / "thermal_parameters.json", dict(parameter_names=["eta", "phi1", "phi2"],
                                                      parameters=np.asarray(parameters).tolist()))
     # The paper uses a time maximum for held-out geometry, not the calibration snapshot.
-    from common.materials import IN718
+    from core.materials import IN718
     case_rows = []
     times = np.linspace(*s.PREDICTION_TIMES[:2], s.PREDICTION_TIMES[2])
     for case, (power, speed) in s.CASES.items():

@@ -5,11 +5,11 @@ import numpy as np
 def build_problem(data, orientations):
     import jax
     import jax.numpy as jnp
-    from common.materials import SS316L as m
-    from common.model import (GaussianModelConfig, GaussianMaterialConfig,
+    from core.materials import SS316L as m
+    from core.model import (GaussianModelConfig, GaussianMaterialConfig,
         GaussianNucleationConfig, CompactSphereConfig, CompactSphereParameters)
-    from common.io import load_bank
-    from common.thermal import make_differentiable_temperature
+    from core.nucleation.bank import load_bank
+    from core.thermal import make_differentiable_temperature
 
     shape = (50, 100, 260)
     if data["initial_orientation_indices"].shape != (1300000,) or data["centroids"].shape != (1300000, 3):
@@ -37,10 +37,10 @@ def original_crossing_fraction(g0, g1):
 def build_calls(problem, visual, *, n_steps, basis, beta, inner_steps, chunks_per_block):
     import jax
     import jax.numpy as jnp
-    from common.control import power_from_q
-    from common.integrator import make_fixed_material_integrator
-    from common.observation import soft_boundary_from_eta, EDGE_CENTERED_RENDERER
-    from common.solver import make_hard_v2_backward_forward
+    from core.control import power_from_q
+    from core.integrator import make_fixed_material_integrator
+    from core.observation import soft_boundary_from_eta, EDGE_CENTERED_RENDERER
+    from core.solver import make_hard_v2_backward_forward
 
     primal = make_hard_v2_backward_forward(problem, n_steps=n_steps, capacity=16,
         backward_kind="time_only", q_occ_max=.1, remat_mode="three_level",
@@ -89,7 +89,7 @@ def section_temperature_maximum(centroids, n_steps):
     """A separate temperature-only pass for saved morphology display masks."""
     import jax
     import jax.numpy as jnp
-    from common.thermal import make_differentiable_temperature
+    from core.thermal import make_differentiable_temperature
 
     points = centroids.reshape(50, 100, 260, 3)[:, 50:51].reshape(-1, 3)
     temperature = make_differentiable_temperature(points, 134, kernel="separable",

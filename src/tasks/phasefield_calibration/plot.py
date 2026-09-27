@@ -6,7 +6,7 @@ from pathlib import Path
 def plot(results, output):
     import numpy as np
     import matplotlib.pyplot as plt
-    from common.plotting import style, save, accepted_states, boundary_comparison
+    from utils.plotting import style, save, accepted_states, boundary_comparison
     style()
     states = accepted_states(results)
     updates = [int(a["update"]) for a in states]

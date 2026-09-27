@@ -2,7 +2,7 @@
 import jax
 import jax.numpy as jnp
 
-from common.phase_field import make_allen_cahn_rhs
+from core.phase_field import make_allen_cahn_rhs
 
 
 def _fractional_allen_cahn_substep(

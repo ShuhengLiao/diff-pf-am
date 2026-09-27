@@ -2,7 +2,7 @@
 import jax
 import jax.numpy as jnp
 import jax.numpy as np
-from common.materials import (DENSITY_KG_PER_MM3, HEAT_CAPACITY_J_PER_KG_K,
+from core.materials import (DENSITY_KG_PER_MM3, HEAT_CAPACITY_J_PER_KG_K,
     THERMAL_DIFFUSIVITY_MM2_PER_S, AMBIENT_TEMPERATURE_K, ABSORBED_POWER_FRACTION,
     HEAT_AXES_MM, LASER_START_X_MM, TRACK_LENGTH_MM, DT_S)
 

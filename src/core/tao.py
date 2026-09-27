@@ -3,8 +3,8 @@ import json
 import tempfile
 from pathlib import Path
 import numpy as np
-from common.evaluator import EvaluationBudgetReached, NoPhysicalDisplacement
-from common.io import write_json, write_csv
+from core.evaluator import EvaluationBudgetReached, NoPhysicalDisplacement
+from utils.io import write_json, write_csv
 
 OPTIONS = dict(tao_bnk_max_cg_its=0, tao_ls_type='armijo', tao_ls_max_funcs=10,
     tao_ls_armijo_memory_size=5, tao_ls_armijo_reference_policy=1,

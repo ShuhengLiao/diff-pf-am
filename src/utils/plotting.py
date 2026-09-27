@@ -7,7 +7,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from common.io import read_npz
+from utils.io import read_npz
 
 
 def style():

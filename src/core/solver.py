@@ -5,17 +5,17 @@ from math import prod
 import jax
 import jax.numpy as jnp
 
-from common.integrator import (
+from core.integrator import (
     make_fractional_subcycled_ac_custom_vjp_integrator,
     make_fractional_subcycled_ac_integrator,
 )
-from common.nucleation.stencil import (
+from core.nucleation.stencil import (
     build_compact_sphere_stencil,
 )
-from common.nucleation.threshold import (
+from core.nucleation.threshold import (
     truncated_gaussian_undercooling,
 )
-from common.nucleation.backward import (
+from core.nucleation.backward import (
     LOCAL_FD_EPS,
     embed_hypothetical_event,
     hard_fire_local_fd_amplitude,
@@ -23,14 +23,14 @@ from common.nucleation.backward import (
     hard_fire_time_only_amplitude,
     hard_fire_triangular_joint_amplitude,
 )
-from common.nucleation.event import (
+from core.nucleation.event import (
     exact_crossing,
     exact_crossing_fraction,
     full_support_q,
     implant_nucleus,
     should_resolve_raw,
 )
-from common.nucleation.state import (
+from core.nucleation.state import (
     HardNucleationState,
     initialize_hard_state,
 )

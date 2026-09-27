@@ -17,4 +17,4 @@ tao = ["petsc4py==3.25.5"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"common" = ["*.LICENSE", "THIRD_PARTY.txt"]
+"core" = ["*.LICENSE", "THIRD_PARTY.txt"]
