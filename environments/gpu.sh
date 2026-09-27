@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: bash environments/gpu.sh python -m diffpf.tasks... [arguments]
+# Usage: bash environments/gpu.sh python -m tasks... [arguments]
 set -euo pipefail
 export JAX_ENABLE_X64=0
 export XLA_PYTHON_CLIENT_PREALLOCATE=false

@@ -12,14 +12,9 @@ dependencies = ["numpy==2.2.6", "scipy==1.15.3", "jax==0.6.2", "optax==0.2.8", "
 [project.optional-dependencies]
 visual = ["torch==2.11.0", "torchvision==0.26.0", "typing-extensions>=4.12"]
 tao = ["petsc4py==3.25.5"]
-test = ["pytest>=8", "build>=1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"diffpf.common" = ["*.LICENSE", "THIRD_PARTY.txt"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-markers = ["gpu: full paper grids on a CUDA GPU", "visual: requires the prepared VGG weights", "tao: requires PETSc"]
+"common" = ["*.LICENSE", "THIRD_PARTY.txt"]
