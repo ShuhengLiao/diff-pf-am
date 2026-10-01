@@ -1,6 +1,25 @@
-# Differentiable phase-field simulation for inverse microstructure calibration and design in additive manufacturing
+<h1 align="center">Differentiable phase-field simulation for inverse microstructure calibration and design in additive manufacturing</h1>
 
-![Laser power optimization toward an assembled microstructure target](assets/hero/hero.gif)
+<p align="center">
+  <strong>Code for thermal calibration, phase-field calibration, and laser power design.</strong>
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> &nbsp;|&nbsp;
+  <a href="#installation">Installation</a> &nbsp;|&nbsp;
+  <a href="#quickstart">Quickstart</a> &nbsp;|&nbsp;
+  <a href="#citation">Citation</a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.10.12-3776AB?logo=python&amp;logoColor=white" alt="Python 3.10.12"/>
+  <img src="https://img.shields.io/badge/JAX-0.6.2-5E97F6" alt="JAX 0.6.2"/>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache 2.0"/></a>
+</p>
+
+<p align="center">
+  <img src="assets/hero/hero.gif" alt="Laser power optimization toward an assembled microstructure target" width="1000"/>
+</p>
 
 ## Overview
 
@@ -19,44 +38,33 @@ uv sync --locked --all-extras
 uv run --no-sync python -m utils.prepare_weights --output-dir data/weights
 ```
 
-## Examples
+## Quickstart
 
 Run these commands from the repository root.
 
-### Thermal calibration from experimental melt pool geometry
-
-Calibrate heat source parameters against an AM-Bench melt pool section using Adam.
-
 ```bash
+# Thermal calibration from experimental melt pool geometry
+# Calibrate heat source parameters against an AM-Bench melt pool section using Adam.
 uv run --no-sync python -m tasks.thermal_calibration.run \
   --input-dir data/ambench/thermal --output-dir outputs/thermal
-```
 
-### Phase-field calibration from experimental grain structures
-
-Calibrate the phase-field parameters $m_g$ and $\kappa_g$ against experimental grain morphology using BQNLS.
-
-```bash
+# Phase-field calibration from experimental grain structures
+# Calibrate the phase-field parameters m_g and kappa_g against experimental
+# grain morphology using BQNLS.
 uv run --no-sync python -m tasks.phasefield_calibration.run \
   --input-dir data/ambench/phasefield \
   --weights data/weights/vgg16-397923af.pth --output-dir outputs/phasefield
-```
 
-### Design from a simulated target
-
-Optimize the laser power history, represented by 100 B-spline coefficients, to approach a simulated target from a different initial grain structure.
-
-```bash
+# Design from a simulated target
+# Optimize the laser power history, represented by 100 B-spline coefficients,
+# to approach a simulated target from a different initial grain structure.
 uv run --no-sync python -m tasks.power_design.run_recover \
   --input-dir data/design \
   --weights data/weights/vgg16-397923af.pth --output-dir outputs/recover
-```
 
-### Design from an assembled target
-
-Optimize the laser power history to approach an assembled target with a predominantly columnar center and transitions to equiaxed grains on both sides.
-
-```bash
+# Design from an assembled target
+# Optimize the laser power history to approach an assembled target with a
+# predominantly columnar center and transitions to equiaxed grains on both sides.
 uv run --no-sync python -m tasks.power_design.run_sandwich \
   --input-dir data/design \
   --weights data/weights/vgg16-397923af.pth --output-dir outputs/sandwich
@@ -75,7 +83,7 @@ data/
 ├── ambench/    Thermal and phase-field calibration inputs
 ├── design/     Frozen structures, orientations, nucleation arrays, and targets
 └── weights/    Downloaded VGG16 weights
-assets/         Overview image and hero GIF
+assets/         Overview image, hero GIF, and institutional logos
 pyproject.toml  Environment and dependency definitions
 uv.lock         Locked dependencies
 ```
@@ -100,3 +108,13 @@ If you find this code useful, please cite our work.
 ## License
 
 The project code is licensed under the [Apache License 2.0](LICENSE). External code, data, and model weights retain their respective terms. Attribution notices are preserved in [THIRD_PARTY.txt](src/core/THIRD_PARTY.txt).
+
+## Acknowledgements
+
+<p align="center">
+  <a href="https://www.cuhk.edu.hk/"><img src="assets/affiliations/cuhk.png" alt="The Chinese University of Hong Kong" height="48"/></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://www.mit.edu/"><img src="assets/affiliations/mit.png" alt="Massachusetts Institute of Technology" height="48"/></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://hkust.edu.hk/"><img src="assets/affiliations/hkust.svg" alt="The Hong Kong University of Science and Technology" height="48"/></a>
+</p>
