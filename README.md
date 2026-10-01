@@ -26,10 +26,9 @@ This repository contains the code for *Differentiable phase-field simulation for
 
 ## Highlights
 
-- **Nucleation gradients.** Retain hard seed insertion and compute surrogate gradients through continuous nucleation times with the current insertion decisions fixed.
-- **Morphology comparison.** Compare corresponding regions across spatial scales using local statistics of pretrained visual features.
-- **Experimental calibration.** Fit thermal and grain evolution parameters to experimental melt pool geometry and grain morphology.
-- **Laser power design.** Optimize laser power histories in a high-dimensional design space to approach simulated and assembled grain morphology targets.
+- **Unified framework.** Differentiable simulation supports model calibration and microstructure inverse design in additive manufacturing.
+- **Surrogate gradients for nucleation.** Retain hard seed insertion and compute surrogate gradients through continuous nucleation times with the current insertion decisions fixed.
+- **Morphology loss.** Compare simulated and target grain morphology using local multiscale feature statistics from a pretrained visual model.
 
 ## Installation
 
