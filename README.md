@@ -75,6 +75,12 @@ src/
 ├── core/       Physical models, losses, gradients, and optimization
 ├── utils/      I/O, runtime setup, plotting, and weight preparation
 └── tasks/      Experiment programs and settings
+data/
+├── ambench/
+├── design/
+└── weights/
+assets/
+README.md
 pyproject.toml  Environment and dependency definitions
 uv.lock         Locked dependencies
 .python-version Python version
