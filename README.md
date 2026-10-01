@@ -1,10 +1,6 @@
 <h1 align="center">Differentiable phase-field simulation for inverse microstructure calibration and design in additive manufacturing</h1>
 
 <p align="center">
-  <strong>Code for thermal calibration, phase-field calibration, and laser power design.</strong>
-</p>
-
-<p align="center">
   <a href="#overview">Overview</a> &nbsp;|&nbsp;
   <a href="#installation">Installation</a> &nbsp;|&nbsp;
   <a href="#quickstart">Quickstart</a> &nbsp;|&nbsp;
@@ -112,9 +108,9 @@ The project code is licensed under the [Apache License 2.0](LICENSE). External c
 ## Acknowledgements
 
 <p align="center">
-  <a href="https://www.cuhk.edu.hk/"><img src="assets/affiliations/cuhk.png" alt="The Chinese University of Hong Kong" height="48"/></a>
-  &nbsp;&nbsp;&nbsp;
-  <a href="https://www.mit.edu/"><img src="assets/affiliations/mit.png" alt="Massachusetts Institute of Technology" height="48"/></a>
-  &nbsp;&nbsp;&nbsp;
-  <a href="https://hkust.edu.hk/"><img src="assets/affiliations/hkust.svg" alt="The Hong Kong University of Science and Technology" height="48"/></a>
+  <a href="https://www.cuhk.edu.hk/"><img src="assets/affiliations/cuhk.png" alt="The Chinese University of Hong Kong" height="64" align="middle"/></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.mit.edu/"><img src="assets/affiliations/mit.png" alt="Massachusetts Institute of Technology" height="40" align="middle"/></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://hkust.edu.hk/"><img src="assets/affiliations/hkust.svg" alt="The Hong Kong University of Science and Technology" height="64" align="middle"/></a>
 </p>
