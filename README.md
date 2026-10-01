@@ -2,6 +2,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> &nbsp;|&nbsp;
+  <a href="#highlights">Highlights</a> &nbsp;|&nbsp;
   <a href="#installation">Installation</a> &nbsp;|&nbsp;
   <a href="#quickstart">Quickstart</a> &nbsp;|&nbsp;
   <a href="#citation">Citation</a>
@@ -22,6 +23,13 @@
 This repository contains the code for *Differentiable phase-field simulation for inverse microstructure calibration and design in additive manufacturing*. The experiments cover thermal calibration, phase-field calibration, and laser power design for simulated and assembled microstructure targets.
 
 ![Forward simulation and backward gradient computation](assets/overview.png)
+
+## Highlights
+
+- **Nucleation gradients.** Retain hard seed insertion and compute surrogate gradients through continuous nucleation times with the current insertion decisions fixed.
+- **Morphology comparison.** Compare corresponding regions across spatial scales using local statistics of pretrained visual features.
+- **Experimental calibration.** Fit thermal and grain evolution parameters to experimental melt pool geometry and grain morphology.
+- **Laser power design.** Optimize laser power histories in a high-dimensional design space to approach simulated and assembled grain morphology targets.
 
 ## Installation
 
