@@ -75,13 +75,9 @@ src/
 ├── core/       Physical models, losses, gradients, and optimization
 ├── utils/      I/O, runtime setup, plotting, and weight preparation
 └── tasks/      Experiment programs and settings
-data/
-├── ambench/    Thermal and phase-field calibration inputs
-├── design/     Frozen structures, orientations, nucleation arrays, and targets
-└── weights/    Downloaded VGG16 weights
-assets/         Overview image, hero GIF, and institutional logos
 pyproject.toml  Environment and dependency definitions
 uv.lock         Locked dependencies
+.python-version Python version
 ```
 
 Material constants are in [src/core/materials.py](src/core/materials.py). Calibration settings are in the [thermal](src/tasks/thermal_calibration/settings.py) and [phase-field](src/tasks/phasefield_calibration/settings.py) task directories. Design settings are defined directly in [run_recover.py](src/tasks/power_design/run_recover.py) and [run_sandwich.py](src/tasks/power_design/run_sandwich.py).
