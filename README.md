@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/hero/hero.gif" alt="Laser power optimization toward a spatially graded grain structure" width="1000"/>
+  <img src="assets/hero/hero.gif" alt="Laser power optimization toward a spatially graded grain structure" width="90%"/>
 </p>
 
 ## Overview
