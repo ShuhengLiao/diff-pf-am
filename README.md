@@ -116,6 +116,15 @@ pyproject.toml            Project dependencies
 uv.lock                   Locked environment
 ```
 
+## Related projects
+
+The following open-source projects provide complementary tools for differentiable simulation and additive manufacturing.
+
+- [**JAX-FEM**](https://github.com/deepmodeling/jax-fem) — Differentiable finite element analysis and inverse design.
+- [**JAX-AM**](https://github.com/CMSL-HKUST/jax-am) — Differentiable multiphysics simulation for additive manufacturing.
+- [**AM Thermomechanical Solver**](https://github.com/ShuhengLiao/AM_Thermomechanical_Solver) — GPU-accelerated thermomechanical simulation for residual stress prediction.
+- [**JAX-PF**](https://github.com/SuperkakaSCU/JAX-PF) — Differentiable phase-field simulation and microstructure optimization.
+
 ## Citation
 
 If you use this code in your research, please cite our manuscript.
