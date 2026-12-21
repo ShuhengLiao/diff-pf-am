@@ -34,14 +34,7 @@ We calibrate thermal and phase-field models for IN718 against AM Bench experimen
 
 ## Installation
 
-The full framework requires Linux, an NVIDIA GPU, [uv](https://docs.astral.sh/uv/getting-started/installation/) and the build dependencies for PETSc.
-
-<details>
-<summary>PETSc build requirements</summary>
-
-Install a C compiler, Make, BLAS and LAPACK before running `uv sync`. The project builds PETSc and petsc4py from source.
-
-</details>
+The full framework requires Linux, an NVIDIA GPU and [uv](https://docs.astral.sh/uv/getting-started/installation/). The project builds PETSc and petsc4py from source, so install a C compiler, Make, BLAS and LAPACK before running `uv sync`.
 
 Clone the repository and install the dependencies.
 
@@ -122,8 +115,6 @@ assets/                   README figures and animations
 pyproject.toml            Project dependencies
 uv.lock                   Locked environment
 ```
-
-[Material properties](src/core/materials.py) are shared across tasks. The [thermal](src/tasks/thermal_calibration/settings.py) and [phase-field](src/tasks/phasefield_calibration/settings.py) models have separate calibration settings. The [reference](src/tasks/power_design/run_reference.py) and [graded](src/tasks/power_design/run_graded.py) design scripts define the laser power controls and use three levels of checkpointing with 32 steps per segment and 2,048 steps per block.
 
 ## Citation
 
