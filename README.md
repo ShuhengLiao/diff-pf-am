@@ -24,7 +24,7 @@ This repository provides a differentiable phase-field framework for model calibr
 
 We calibrate thermal and phase-field models for IN718 against AM Bench experiments and design laser power histories for prescribed grain morphologies in 316L stainless steel.
 
-![Temperature field, nucleation sites and resulting grain structure during a constant power scan](assets/overview.png)
+![Temperature, nucleation and grain structure simulation followed by VGG-16 morphology comparison, reverse differentiation and parameter updates](assets/overview.png)
 
 ## Highlights
 
