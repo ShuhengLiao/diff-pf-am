@@ -30,7 +30,13 @@ def read_restart(path, experiment):
         raise ValueError("Use final.npz, best.npz or an accepted state saved by this package")
     if int(saved["schema_version"]) != 1:
         raise ValueError("Unsupported restart schema")
-    if json.loads(str(saved["experiment_json"])) != json_value(experiment):
+    previous = json.loads(str(saved["experiment_json"]))
+    current = json_value(experiment)
+    # The per-run update limit does not change the calibration problem.
+    if current["name"] == "phasefield_calibration":
+        for record in (previous, current):
+            record.get("settings", {}).pop("MAX_UPDATES", None)
+    if previous != current:
         raise ValueError("Restart inputs or scientific settings differ")
     for name in ("q", "gradient"):
         if saved[name].dtype != np.float32 or not np.isfinite(saved[name]).all():

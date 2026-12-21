@@ -1,4 +1,4 @@
-"""Recover a simulated target from a different initial grain structure."""
+"""Design a laser power history for a reference target with a known power history."""
 import argparse
 import os
 from pathlib import Path
@@ -32,11 +32,11 @@ def run(args):
     orientations = read_npz(args.input_dir / "orientations.npz")
     target = read_npz(args.input_dir / TARGET_FILE)
     if str(target["schema_name"]) != "simulation_full_domain_pf_target" or str(target["task"]) != "recover":
-        raise ValueError("Expected the frozen Recover simulation target")
+        raise ValueError("Expected the frozen reference target")
     if target["boundary"].shape != (101, 521) or not bool(target["target_locked"]):
-        raise ValueError("Recover target shape or lock differs")
+        raise ValueError("Reference target shape or lock differs")
     if float(target["boundary_beta"]) != BETA or not bool(target["vgg_vertical_flip"]):
-        raise ValueError("Recover observation settings differ")
+        raise ValueError("Reference target observation settings differ")
     problem = build_problem(data, orientations)
     _, _, basis, _ = _build_basis(N_COEFFICIENTS)
     basis = basis.astype(np.float32)

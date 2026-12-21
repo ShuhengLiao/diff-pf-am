@@ -1,4 +1,4 @@
-"""Design power for the frozen Sandwich target assembled from simulations."""
+"""Design a laser power history for a spatially graded grain structure."""
 import argparse
 import os
 from pathlib import Path
@@ -8,7 +8,7 @@ N_COEFFICIENTS = 100
 INITIAL_POWER_W = 150.0
 BETA = 10.0
 WD0 = 18.350147247314453
-MAX_UPDATES = 50
+MAX_UPDATES = 100
 TARGET_FILE = "sandwich_target.npz"
 REMAT_INNER_STEPS = 32
 REMAT_CHUNKS_PER_BLOCK = 64
@@ -32,11 +32,11 @@ def run(args):
     orientations = read_npz(args.input_dir / "orientations.npz")
     target = read_npz(args.input_dir / TARGET_FILE)
     if int(target["schema_version"]) != 3 or not bool(target["target_locked"]):
-        raise ValueError("Expected the frozen Sandwich target schema")
+        raise ValueError("Expected the frozen graded target schema")
     if target["boundary"].shape != (101, 521) or not np.isfinite(target["boundary"]).all():
-        raise ValueError("Sandwich target boundary differs")
+        raise ValueError("Graded target boundary differs")
     if float(target["boundary_beta"]) != BETA or not bool(target["vgg_vertical_flip"]):
-        raise ValueError("Sandwich observation settings differ")
+        raise ValueError("Graded target observation settings differ")
     problem = build_problem(data, orientations)
     _, _, basis, _ = _build_basis(N_COEFFICIENTS)
     basis = basis.astype(np.float32)

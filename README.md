@@ -15,98 +15,128 @@
 </p>
 
 <p align="center">
-  <img src="assets/hero/hero.gif" alt="Laser power optimization toward an assembled microstructure target" width="1000"/>
+  <img src="assets/hero/hero.gif" alt="Laser power optimization toward a spatially graded grain structure" width="1000"/>
 </p>
 
 ## Overview
 
-This repository contains the code for *Differentiable phase-field simulation for inverse microstructure calibration and design in additive manufacturing*. The experiments cover thermal calibration, phase-field calibration, and laser power design for simulated and assembled microstructure targets.
+This repository provides a differentiable phase-field framework for model calibration and microstructure design in metal additive manufacturing. The framework combines thermal simulation, discrete nucleation and grain evolution with gradient-based optimization.
 
-![Forward simulation and backward gradient computation](assets/overview.png)
+We calibrate thermal and phase-field models for IN718 against AM Bench experiments and design laser power histories for prescribed grain morphologies in 316L stainless steel.
+
+![Temperature field, nucleation sites and resulting grain structure during a constant power scan](assets/overview.png)
 
 ## Highlights
 
-- **Unified framework.** Differentiable simulation supports model calibration and microstructure inverse design in additive manufacturing.
-- **Surrogate gradients for nucleation.** Retain hard seed insertion and compute surrogate gradients through continuous nucleation times with the current insertion decisions fixed.
-- **Morphology loss.** Compare simulated and target grain morphology using local multiscale feature statistics from a pretrained visual model.
+- **Large-scale differentiable phase-field simulation.** Compute gradients through three-dimensional phase-field simulations with 1.3 million cells and over 14,000 time steps on a single consumer GPU.
+- **Nucleation timing sensitivity.** Account for how changes in process inputs shift nucleation times, improving gradient accuracy while preserving discrete nucleation events.
+- **Inverse microstructure design.** Design laser power histories directly from target grain maps to control the spatial distribution of columnar and equiaxed grains.
 
 ## Installation
 
-Requires Linux, an NVIDIA GPU, [uv](https://docs.astral.sh/uv/getting-started/installation/), and the system build dependencies for PETSc.
+The full framework requires Linux, an NVIDIA GPU, [uv](https://docs.astral.sh/uv/getting-started/installation/) and the build dependencies for PETSc.
+
+<details>
+<summary>PETSc build requirements</summary>
+
+Install a C compiler, Make, BLAS and LAPACK before running `uv sync`. The project builds PETSc and petsc4py from source.
+
+</details>
+
+Clone the repository and install the dependencies.
 
 ```bash
 git clone https://github.com/ShuhengLiao/diff-pf-am.git
 cd diff-pf-am
 uv sync --locked --all-extras
-uv run --no-sync python -m utils.prepare_weights --output-dir data/weights
+```
+
+Download the pretrained VGG-16 weights.
+
+```bash
+uv run --no-sync python -m utils.prepare_weights \
+    --output-dir data/weights
 ```
 
 ## Quickstart
 
-Run these commands from the repository root.
+Run the following examples from the repository root.
+
+### Thermal model calibration
+
+Calibrate the heat source parameters against the measured melt pool profile of IN718.
 
 ```bash
-# Thermal calibration from experimental melt pool geometry
-# Calibrate heat source parameters against an AM-Bench melt pool section using Adam.
 uv run --no-sync python -m tasks.thermal_calibration.run \
-  --input-dir data/ambench/thermal --output-dir outputs/thermal
-
-# Phase-field calibration from experimental grain structures
-# Calibrate the phase-field parameters m_g and kappa_g against experimental
-# grain morphology using BQNLS.
-uv run --no-sync python -m tasks.phasefield_calibration.run \
-  --input-dir data/ambench/phasefield \
-  --weights data/weights/vgg16-397923af.pth --output-dir outputs/phasefield
-
-# Design from a simulated target
-# Optimize the laser power history, represented by 100 B-spline coefficients,
-# to approach a simulated target from a different initial grain structure.
-uv run --no-sync python -m tasks.power_design.run_recover \
-  --input-dir data/design \
-  --weights data/weights/vgg16-397923af.pth --output-dir outputs/recover
-
-# Design from an assembled target
-# Optimize the laser power history to approach an assembled target with a
-# predominantly columnar center and transitions to equiaxed grains on both sides.
-uv run --no-sync python -m tasks.power_design.run_sandwich \
-  --input-dir data/design \
-  --weights data/weights/vgg16-397923af.pth --output-dir outputs/sandwich
+    --input-dir data/ambench/thermal \
+    --output-dir outputs/thermal
 ```
 
-Add `--max-updates 3` to a run command for a short run with the same simulation settings.
+### Phase-field model calibration
+
+Calibrate the phase-field coefficients against experimental grain morphology measured by EBSD.
+
+```bash
+uv run --no-sync python -m tasks.phasefield_calibration.run \
+    --input-dir data/ambench/phasefield \
+    --weights data/weights/vgg16-397923af.pth \
+    --output-dir outputs/phasefield
+```
+
+### Design toward a target with a known power history
+
+Infer a laser power history from a reference grain map starting from a different initial grain structure.
+
+```bash
+uv run --no-sync python -m tasks.power_design.run_reference \
+    --input-dir data/design \
+    --weights data/weights/vgg16-397923af.pth \
+    --output-dir outputs/reference
+```
+
+### Design toward a spatially graded grain structure
+
+Design a laser power history to produce a predominantly columnar center with more equiaxed grains on either side.
+
+```bash
+uv run --no-sync python -m tasks.power_design.run_graded \
+    --input-dir data/design \
+    --weights data/weights/vgg16-397923af.pth \
+    --output-dir outputs/graded
+```
 
 ## Repository structure
 
 ```text
 src/
-├── core/       Physical models, losses, gradients, and optimization
-├── utils/      I/O, runtime setup, plotting, and weight preparation
-└── tasks/      Experiment programs and settings
+├── core/                 Physical models and differentiable solvers
+├── tasks/                Calibration and process design
+└── utils/                Data handling and visualization
+
 data/
-├── ambench/
-├── design/
-└── weights/
-assets/
-README.md
-pyproject.toml  Environment and dependency definitions
-uv.lock         Locked dependencies
-.python-version Python version
+├── ambench/              Experimental calibration data
+├── design/               Initial structures and design targets
+└── weights/              Pretrained model weights
+
+assets/                   README figures and animations
+pyproject.toml            Project dependencies
+uv.lock                   Locked environment
 ```
 
-Material constants are in [src/core/materials.py](src/core/materials.py). Calibration settings are in the [thermal](src/tasks/thermal_calibration/settings.py) and [phase-field](src/tasks/phasefield_calibration/settings.py) task directories. Design settings are defined directly in [run_recover.py](src/tasks/power_design/run_recover.py) and [run_sandwich.py](src/tasks/power_design/run_sandwich.py).
+[Material properties](src/core/materials.py) are shared across tasks. The [thermal](src/tasks/thermal_calibration/settings.py) and [phase-field](src/tasks/phasefield_calibration/settings.py) models have separate calibration settings. The [reference](src/tasks/power_design/run_reference.py) and [graded](src/tasks/power_design/run_graded.py) design scripts define the laser power controls and use three levels of checkpointing with 32 steps per segment and 2,048 steps per block.
 
 ## Citation
 
-If you find this code useful, please cite our work.
+If you use this code in your research, please cite our manuscript.
 
 ```bibtex
-@article{liao_differentiable_phase_field,
+@unpublished{liao_differentiable_phase_field,
   title = {Differentiable phase-field simulation for inverse microstructure
            calibration and design in additive manufacturing},
   author = {Liao, Shuheng and Zhao, Dazhi and Xie, Ziyuan and
             Hart, A. John and Xue, Tianju},
-  journal = {arXiv preprint},
-  note = {arXiv identifier to be added}
+  year = {2026},
+  note = {Manuscript}
 }
 ```
 
@@ -114,12 +144,12 @@ If you find this code useful, please cite our work.
 
 The project code is licensed under the [Apache License 2.0](LICENSE). External code, data, and model weights retain their respective terms. Attribution notices are preserved in [THIRD_PARTY.txt](src/core/THIRD_PARTY.txt).
 
-## Acknowledgements
+## Affiliations
 
 <p align="center">
   <a href="https://www.cuhk.edu.hk/"><img src="assets/affiliations/cuhk.png" alt="The Chinese University of Hong Kong" height="64" align="middle"/></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.mit.edu/"><img src="assets/affiliations/mit.png" alt="Massachusetts Institute of Technology" height="40" align="middle"/></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.mit.edu/"><img src="assets/affiliations/mit.png" alt="Massachusetts Institute of Technology" height="42" align="middle"/></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://hkust.edu.hk/"><img src="assets/affiliations/hkust.svg" alt="The Hong Kong University of Science and Technology" height="64" align="middle"/></a>
 </p>

@@ -1,4 +1,4 @@
-"""Shared SS316L forward calculation for Recover and Sandwich."""
+"""Shared SS316L forward calculation for both laser power design tasks."""
 import numpy as np
 
 

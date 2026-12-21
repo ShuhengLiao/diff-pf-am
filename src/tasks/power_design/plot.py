@@ -1,4 +1,4 @@
-"""Plot saved Recover or Sandwich results without re-running the forward model."""
+"""Plot saved laser power design results without rerunning the forward model."""
 import argparse
 from pathlib import Path
 
